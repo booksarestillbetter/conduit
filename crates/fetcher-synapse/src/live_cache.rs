@@ -13,6 +13,14 @@ use crate::client::SynapseClient;
 use crate::proto::v2::torrent_list_event::Event;
 use crate::proto::v2::{TorrentDelta, TorrentSummary};
 
+/// Force a full reconnect (and therefore a fresh snapshot) on this cadence even when the
+/// stream looks perfectly healthy. A single delta carrying multiple torrents' changes
+/// (`Event::UpdatedBatch`) that the daemon sends but this client doesn't yet know how to
+/// decode -- or any other silently-dropped update -- otherwise leaves a torrent's cached
+/// field stuck at a stale value forever, since the daemon only resends a field when it next
+/// changes, not on a schedule. This is cheap insurance against exactly that class of bug.
+const PERIODIC_RESYNC_INTERVAL: Duration = Duration::from_secs(300);
+
 /// Thread-safe in-memory cache of all active swarms synchronized via sparse delta streams.
 #[derive(Clone)]
 pub struct SynapseLiveCache {
@@ -79,6 +87,7 @@ async fn run_delta_sync_loop(
 
     loop {
         debug!("Connecting to Synapse live delta stream at {}", client.endpoint());
+        let mut periodic_resync_due = false;
         match client.subscribe_torrents(250, 100).await {
             Ok(mut stream) => {
                 info!("Connected to Synapse live delta stream");
@@ -86,33 +95,54 @@ async fn run_delta_sync_loop(
                 backoff = Duration::from_secs(1);
 
                 let mut snapshot_buffer: Vec<TorrentSummary> = Vec::new();
+                let resync_deadline = tokio::time::sleep(PERIODIC_RESYNC_INTERVAL);
+                tokio::pin!(resync_deadline);
 
-                while let Ok(Some(event)) = stream.message().await {
-                    match event.event {
-                        Some(Event::Snapshot(chunk)) => {
-                            snapshot_buffer.extend(chunk.items);
-                            if chunk.is_last_chunk {
-                                let mut map = HashMap::with_capacity(snapshot_buffer.len());
-                                for t in snapshot_buffer.drain(..) {
-                                    map.insert(t.hash.clone(), t);
+                loop {
+                    let next = tokio::select! {
+                        biased;
+                        _ = &mut resync_deadline => {
+                            periodic_resync_due = true;
+                            break;
+                        }
+                        msg = stream.message() => msg,
+                    };
+                    match next {
+                        Ok(Some(event)) => match event.event {
+                            Some(Event::Snapshot(chunk)) => {
+                                snapshot_buffer.extend(chunk.items);
+                                if chunk.is_last_chunk {
+                                    let mut map = HashMap::with_capacity(snapshot_buffer.len());
+                                    for t in snapshot_buffer.drain(..) {
+                                        map.insert(t.hash.clone(), t);
+                                    }
+                                    *torrents.write() = map;
+                                    debug!("Applied full torrent snapshot ({} swarms)", torrents.read().len());
                                 }
-                                *torrents.write() = map;
-                                debug!("Applied full torrent snapshot ({} swarms)", torrents.read().len());
                             }
-                        }
-                        Some(Event::Added(t)) => {
-                            torrents.write().insert(t.hash.clone(), t);
-                        }
-                        Some(Event::Updated(delta)) => {
-                            apply_delta(&mut torrents.write(), delta);
-                        }
-                        Some(Event::RemovedHash(hash)) => {
-                            torrents.write().remove(&hash);
-                        }
-                        None => {}
+                            Some(Event::Added(t)) => {
+                                torrents.write().insert(t.hash.clone(), t);
+                            }
+                            Some(Event::Updated(delta)) => {
+                                apply_delta(&mut torrents.write(), delta);
+                            }
+                            Some(Event::UpdatedBatch(batch)) => {
+                                apply_batch(&mut torrents.write(), batch.deltas);
+                            }
+                            Some(Event::RemovedHash(hash)) => {
+                                torrents.write().remove(&hash);
+                            }
+                            None => {}
+                        },
+                        _ => break,
                     }
                 }
-                warn!("Synapse delta stream ended, will reconnect");
+
+                if periodic_resync_due {
+                    debug!("Periodic Synapse live-cache resync due; reconnecting for a fresh snapshot");
+                } else {
+                    warn!("Synapse delta stream ended, will reconnect");
+                }
                 connected.store(false, Ordering::Release);
             }
             Err(e) => {
@@ -121,6 +151,11 @@ async fn run_delta_sync_loop(
             }
         }
 
+        if periodic_resync_due {
+            // A planned, healthy resync -- reconnect right away, not subject to error backoff.
+            backoff = Duration::from_secs(1);
+            continue;
+        }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(max_backoff);
     }
@@ -154,6 +189,93 @@ fn apply_delta(torrents: &mut HashMap<String, TorrentSummary>, delta: TorrentDel
         }
         if delta.error_message.is_some() {
             t.error_message = delta.error_message;
+        }
+    }
+}
+
+/// Applies every delta in a coalesced `Event::UpdatedBatch` -- the daemon sends this instead
+/// of several individual `Event::Updated` messages whenever more than one torrent changes in
+/// the same flush window (see `TorrentListEvent.event`'s `updated_batch` variant). Before this
+/// variant existed in Conduit's vendored proto, a batch like this decoded as `event: None` and
+/// every delta inside it was silently dropped -- see the module doc comment on
+/// `PERIODIC_RESYNC_INTERVAL` for the symptom this caused.
+fn apply_batch(torrents: &mut HashMap<String, TorrentSummary>, deltas: Vec<TorrentDelta>) {
+    for delta in deltas {
+        apply_delta(torrents, delta);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary(hash: &str) -> TorrentSummary {
+        TorrentSummary {
+            hash: hash.to_string(),
+            rate_upload: 131072,
+            peers_connected: 4,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn apply_delta_only_touches_fields_the_delta_carries() {
+        let mut torrents = HashMap::new();
+        torrents.insert("aa".to_string(), summary("aa"));
+
+        apply_delta(
+            &mut torrents,
+            TorrentDelta {
+                hash: "aa".to_string(),
+                peers_connected: Some(0),
+                rate_upload: Some(0),
+                ..Default::default()
+            },
+        );
+
+        let t = &torrents["aa"];
+        assert_eq!(t.rate_upload, 0, "rate_upload should follow the delta down to 0");
+        assert_eq!(t.peers_connected, 0);
+    }
+
+    /// Regression test for the stale-upload-rate bug: a single `Event::Updated` per changed
+    /// torrent works today, but a batch covering several torrents at once must update every
+    /// one of them, not just the first or none at all.
+    #[test]
+    fn apply_batch_updates_every_torrent_in_the_batch() {
+        let mut torrents = HashMap::new();
+        torrents.insert("aa".to_string(), summary("aa"));
+        torrents.insert("bb".to_string(), summary("bb"));
+        torrents.insert("cc".to_string(), summary("cc"));
+
+        apply_batch(
+            &mut torrents,
+            vec![
+                TorrentDelta {
+                    hash: "aa".to_string(),
+                    rate_upload: Some(0),
+                    peers_connected: Some(0),
+                    ..Default::default()
+                },
+                TorrentDelta {
+                    hash: "bb".to_string(),
+                    rate_upload: Some(0),
+                    peers_connected: Some(0),
+                    ..Default::default()
+                },
+                TorrentDelta {
+                    hash: "cc".to_string(),
+                    rate_upload: Some(0),
+                    peers_connected: Some(0),
+                    ..Default::default()
+                },
+            ],
+        );
+
+        for hash in ["aa", "bb", "cc"] {
+            let t = &torrents[hash];
+            assert_eq!(t.rate_upload, 0, "{hash} should have been corrected by the batch");
+            assert_eq!(t.peers_connected, 0, "{hash} should have been corrected by the batch");
         }
     }
 }

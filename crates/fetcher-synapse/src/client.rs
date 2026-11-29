@@ -205,7 +205,10 @@ impl SynapseClient {
         let req = self.request(SetLocationRequest {
             hash: hash.to_string(),
             new_download_dir: new_download_dir.to_string(),
-            move_existing_files,
+            // The field is `optional` so a client can distinguish "don't move files" from
+            // "defer to the daemon's default" -- Conduit's caller always has an explicit
+            // intent, so always send it rather than relying on the unset-means-move default.
+            move_existing_files: Some(move_existing_files),
         });
         let resp = self.inner.clone().set_location(req).await?;
         Ok(resp.into_inner())
@@ -405,6 +408,45 @@ impl SynapseClient {
     pub async fn reload_ip_filter(&self) -> Result<u32> {
         let req = self.request(Empty {});
         Ok(self.inner.clone().reload_ip_filter(req).await?.into_inner().rules)
+    }
+
+    /// Toggles super-seeding mode on the given torrents.
+    pub async fn set_super_seeding(&self, hashes: &[String], enabled: bool) -> Result<CommandResponse> {
+        let req = self.request(SuperSeedingRequest {
+            hashes: hashes.to_vec(),
+            enabled,
+        });
+        Ok(self.inner.clone().set_super_seeding(req).await?.into_inner())
+    }
+
+    /// Toggles first/last piece priority on the given torrents.
+    pub async fn set_first_last_piece_priority(&self, hashes: &[String], enabled: bool) -> Result<CommandResponse> {
+        let req = self.request(FirstLastPiecePriorityRequest {
+            hashes: hashes.to_vec(),
+            enabled,
+        });
+        Ok(self.inner.clone().set_first_last_piece_priority(req).await?.into_inner())
+    }
+
+    /// Applies a partial update to a torrent's category/tags/seed limits.
+    pub async fn update_torrent_metadata(
+        &self,
+        hash: &str,
+        patch: UpdateTorrentMetadataRequest,
+    ) -> Result<TorrentMetadataResponse> {
+        let req = self.request(UpdateTorrentMetadataRequest {
+            hash: hash.to_string(),
+            ..patch
+        });
+        Ok(self.inner.clone().update_torrent_metadata(req).await?.into_inner())
+    }
+
+    /// Exports a torrent's own `.torrent` file.
+    pub async fn export_torrent(&self, hash: &str) -> Result<ExportTorrentResponse> {
+        let req = self.request(ExportTorrentRequest {
+            hash: hash.to_string(),
+        });
+        Ok(self.inner.clone().export_torrent(req).await?.into_inner())
     }
 
     // --- Capability Negotiation & Circuit Breaker Control ---

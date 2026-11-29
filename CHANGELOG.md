@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.22.1] - 2026-11-29
+
+### Fixed
+
+- **Synapse torrents could show a frozen, stuck upload/download rate indefinitely, even with 0 connected peers.** Conduit's vendored `synapse.proto` (`crates/fetcher-synapse`) hadn't been kept in sync with Synapse's RPC surface across several of that project's releases, and was missing the `TorrentListEvent.updated_batch` variant entirely — the daemon sends this instead of several individual `Updated` events whenever more than one torrent changes in the same ~100ms flush window, which is routine whenever a handful of torrents update together. Conduit's gRPC client silently decoded those messages as `event: None` and dropped every delta inside them, so any field whose only correcting update ever arrived as part of a batch stayed stale forever — explaining why some torrents got stuck while others on the same connection updated fine. Resynced the vendored proto with Synapse's current RPC surface and added the missing `UpdatedBatch` handling.
+- **Added a defensive periodic resync (every 5 minutes) to the Synapse live-cache stream**, independent of the above: even a healthy-looking connection has no way to prove it hasn't silently missed an update, so `fetcher-synapse` now forces a full reconnect-and-resnapshot on this cadence regardless of whether an error was ever observed, bounding how long any single missed update (from this or a future bug of the same shape) can stay stale.
+
 ## [0.21.0] - 2026-11-14
 
 ### Added
