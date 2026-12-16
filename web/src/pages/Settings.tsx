@@ -4257,7 +4257,7 @@ export const Settings: React.FC = () => {
                     })}
                     className="rounded border-slate-700 bg-slate-800 text-brand-600 focus:ring-brand-500"
                   />
-                  <span>Auto-delete dead/unregistered torrent from fetcher node</span>
+                  <span>Auto-delete unregistered torrents and their downloaded data from the fetcher (never the library)</span>
                 </label>
 
                 <label className="flex items-center space-x-2.5 text-sm text-slate-300">
@@ -4270,7 +4270,7 @@ export const Settings: React.FC = () => {
                     })}
                     className="rounded border-slate-700 bg-slate-800 text-brand-600 focus:ring-brand-500"
                   />
-                  <span>Trigger Sonarr/Radarr automatic episode/movie re-search</span>
+                  <span>Ask Sonarr/Radarr to search for a replacement</span>
                 </label>
               </div>
 

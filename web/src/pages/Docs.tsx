@@ -87,7 +87,7 @@ export const Docs: React.FC = () => {
                 <div className="rounded-xl border border-slate-800/80 bg-slate-950/60 p-4 space-y-2">
                   <span className="text-xs font-bold text-emerald-400">MediaReplacer Engine</span>
                   <p className="text-xs text-slate-400 leading-relaxed">
-                    Tracks grabs from Sonarr & Radarr. When a torrent is unregistered or deleted on a tracker, Conduit triggers an automated re-search via Sonarr/Radarr API and cleans up the dead download.
+                    Tracks grabs from Sonarr & Radarr. When a torrent is unregistered or deleted on a tracker, Conduit removes it and its downloaded data from the fetcher and asks Sonarr/Radarr to search for a replacement. It never deletes library files.
                   </p>
                 </div>
                 <div className="rounded-xl border border-slate-800/80 bg-slate-950/60 p-4 space-y-2">
@@ -233,7 +233,7 @@ export const Docs: React.FC = () => {
                   <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-amber-500/20 text-amber-400 font-bold text-xs">2</div>
                   <div>
                     <h4 className="font-bold text-slate-200">Tracker Error Detection</h4>
-                    <p className="text-slate-400 mt-0.5">Conduit's background poller inspects tracker error strings against your customizable regular expression (<code className="text-amber-300">(?i)unregistered|torrent deleted|not found</code>).</p>
+                    <p className="text-slate-400 mt-0.5">Conduit's background poller inspects tracker error strings against your customizable regular expression (<code className="text-amber-300">(?i)unregistered|torrent deleted|torrent not found|…</code>).</p>
                   </div>
                 </div>
 

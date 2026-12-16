@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.22.3] - 2026-12-16
+
+### Changed
+
+- **Conduit no longer deletes library files.** When a tracker reports a torrent as unregistered, Conduit removes the torrent and its downloaded data from the fetcher and asks Sonarr/Radarr to search for a replacement. The existing library file stays until Sonarr/Radarr replace it themselves, following their own upgrade rules. Downloaded data is kept if another torrent has the same name, since a cross-seed may share it.
+
 ## [0.22.2] - 2026-12-16
 
 **Upgrade recommended for anyone using Transmission.** Earlier versions could remove torrents and delete library files when Transmission reported a local problem such as a permissions error.

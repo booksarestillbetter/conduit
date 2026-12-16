@@ -1,11 +1,11 @@
 // src/engines/pipeline.rs
-use crate::config::{ArrNodeConfig, ConfigManager};
+use crate::config::ConfigManager;
 use crate::db::{ArrGrabRecord, Database};
 use crate::engines::registry::{heartbeat_sleep, TaskHandle};
 use crate::notify::NotificationManager;
 use crate::fetcher::FetcherPool;
 use regex::Regex;
-use serde_json::{json, Value};
+use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -59,25 +59,6 @@ fn take_removal_slot(recent: &mut Vec<Instant>, now: Instant) -> bool {
     true
 }
 
-/// What the library currently holds for a movie or episode, relative to an unregistered torrent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LibraryFile {
-    /// Nothing there, so a replacement is needed.
-    Missing,
-    /// It came from the unregistered torrent and has now been deleted.
-    Purged,
-    /// It came from another release (e.g. already upgraded) and was left alone.
-    OtherRelease,
-    /// Its origin could not be established, or it could not be deleted; it is still there.
-    Kept,
-}
-
-impl LibraryFile {
-    fn needs_search(self) -> bool {
-        matches!(self, Self::Missing | Self::Purged)
-    }
-}
-
 /// Reduces a release or file name to its letters and digits, so "A.B-GRP.mkv" equals "a b-grp".
 fn release_key(name: &str) -> String {
     let lower = name.trim().to_lowercase();
@@ -88,148 +69,12 @@ fn release_key(name: &str) -> String {
     stem.chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
-/// The identities under which Sonarr/Radarr may know an unregistered torrent.
-struct DeadRelease {
-    names: Vec<String>,
-    download_ids: Vec<String>,
-}
-
-impl DeadRelease {
-    /// `None` if the grab record is not for this torrent: the lookup also matches on plain titles,
-    /// which can return the record of a different release of the same movie or show.
-    fn new(hash: &str, torrent_name: &str, grab: &ArrGrabRecord) -> Option<Self> {
-        let name = release_key(torrent_name);
-        let grab_names = [release_key(&grab.release_title), release_key(&grab.scene_name)];
-        let grab_id = grab.download_id.as_deref().unwrap_or("").to_lowercase();
-        let hash = hash.to_lowercase();
-
-        let same_hash = !hash.is_empty() && grab_id == hash;
-        let same_name = !name.is_empty() && grab_names.contains(&name);
-        if !same_hash && !same_name {
-            return None;
-        }
-        let [title, scene] = grab_names;
-        Some(Self {
-            names: [name, title, scene].into_iter().filter(|n| !n.is_empty()).collect(),
-            download_ids: [hash, grab_id].into_iter().filter(|i| !i.is_empty()).collect(),
-        })
-    }
-
-    /// Whether a library file came from this release: `None` when nothing recorded says either way.
-    /// `history` holds the item's import events, newest first.
-    fn produced(&self, file: &Value, history: &[Value]) -> Option<bool> {
-        let file_id = file.get("id").and_then(Value::as_i64);
-        let path = text(file, "path");
-        let size = file.get("size").and_then(Value::as_i64);
-
-        let scene = release_key(text(file, "sceneName"));
-        let data = |r: &Value, key: &str| r.get("data").map(|d| text(d, key).to_string()).unwrap_or_default();
-        let number = |r: &Value, key: &str| data(r, key).parse::<i64>().ok();
-
-        // A rescan gives the same file a new id, and old events have no id at all, hence the
-        // fallbacks. The path alone proves nothing: releases are usually renamed to the same one.
-        let import = history
-            .iter()
-            .find(|r| file_id.is_some() && number(r, "fileId") == file_id)
-            .or_else(|| {
-                history.iter().find(|r| {
-                    !path.is_empty() && data(r, "importedPath") == path && size.is_some() && number(r, "size") == size
-                })
-            })
-            .or_else(|| history.iter().find(|r| !scene.is_empty() && release_key(text(r, "sourceTitle")) == scene));
-
-        let mut origins = vec![text(file, "sceneName")];
-        origins.extend(text(file, "originalFilePath").split(['/', '\\']));
-        if let Some(record) = import {
-            let id = text(record, "downloadId").to_lowercase();
-            if self.download_ids.contains(&id) {
-                return Some(true);
-            }
-            origins.push(text(record, "sourceTitle"));
-            if let Some(data) = record.get("data") {
-                // Season packs are only recognizable by the folder the episode was imported from.
-                origins.extend(text(data, "droppedPath").split(['/', '\\']));
-            }
-        }
-
-        let mut origins = origins.into_iter().map(release_key).filter(|o| !o.is_empty()).peekable();
-        origins.peek()?;
-        Some(origins.any(|o| self.names.contains(&o)))
-    }
-}
-
-fn text<'a>(value: &'a Value, key: &str) -> &'a str {
-    value.get(key).and_then(Value::as_str).unwrap_or("")
-}
-
-async fn arr_get(client: &reqwest::Client, node: &ArrNodeConfig, path: &str) -> Option<Value> {
-    let url = format!("{}/api/v3/{}", node.base_url.trim_end_matches('/'), path);
-    let res = client.get(&url).header("X-Api-Key", &node.api_key).send().await.ok()?;
-    res.error_for_status().ok()?.json().await.ok()
-}
-
-/// Deletes the library file of a movie (`"movie"`) or episode (`"episode"`) so the quality cutoff
-/// allows a new search, but only if that file came from the unregistered release.
-async fn purge_own_library_file(
-    client: &reqwest::Client,
-    node: &ArrNodeConfig,
-    kind: &str,
-    item_id: i64,
-    dead: &DeadRelease,
-) -> LibraryFile {
-    let Some(item) = arr_get(client, node, &format!("{kind}/{item_id}")).await else {
-        warn!("MediaReplacer could not look up {} #{} on '{}'; leaving its library file alone", kind, item_id, node.name);
-        return LibraryFile::Kept;
-    };
-    match item.get("hasFile").and_then(Value::as_bool) {
-        Some(false) => return LibraryFile::Missing,
-        Some(true) => {}
-        None => return LibraryFile::Kept,
-    }
-    let Some(file_id) = item.get(format!("{kind}FileId")).and_then(Value::as_i64).filter(|id| *id > 0) else {
-        return LibraryFile::Kept;
-    };
-    let Some(file) = arr_get(client, node, &format!("{kind}file/{file_id}")).await else {
-        warn!("MediaReplacer could not look up {}File #{} on '{}'; leaving it alone", kind, file_id, node.name);
-        return LibraryFile::Kept;
-    };
-
-    // 3 = downloadFolderImported, in both apps.
-    let history_path = if kind == "movie" {
-        format!("history/movie?movieId={item_id}&eventType=3")
-    } else {
-        format!("history?episodeId={item_id}&eventType=3&pageSize=100&sortKey=date&sortDirection=descending")
-    };
-    let history = arr_get(client, node, &history_path).await.unwrap_or_default();
-    let records = history.get("records").unwrap_or(&history).as_array().cloned().unwrap_or_default();
-
-    match dead.produced(&file, &records) {
-        Some(true) => {}
-        Some(false) => {
-            info!("MediaReplacer kept {}File #{}: it came from a different release", kind, file_id);
-            return LibraryFile::OtherRelease;
-        }
-        None => {
-            info!("MediaReplacer kept {}File #{}: no record of which release it came from", kind, file_id);
-            return LibraryFile::Kept;
-        }
-    }
-
-    let url = format!("{}/api/v3/{kind}file/{file_id}", node.base_url.trim_end_matches('/'));
-    match client.delete(&url).header("X-Api-Key", &node.api_key).send().await {
-        Ok(res) if res.status().is_success() => {
-            info!("MediaReplacer purged {}File #{} of the unregistered release to clear quality cutoff lock", kind, file_id);
-            LibraryFile::Purged
-        }
-        Ok(res) => {
-            warn!("MediaReplacer could not delete {}File #{}: status {}", kind, file_id, res.status());
-            LibraryFile::Kept
-        }
-        Err(e) => {
-            warn!("MediaReplacer could not delete {}File #{}: {}", kind, file_id, e);
-            LibraryFile::Kept
-        }
-    }
+/// Whether a grab record is for this torrent. The lookup also matches on plain titles, which can
+/// return the record of a different release of the same movie or show.
+fn is_grab_for(hash: &str, torrent_name: &str, grab: &ArrGrabRecord) -> bool {
+    let same_hash = !hash.is_empty() && grab.download_id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(hash));
+    let name = release_key(torrent_name);
+    same_hash || (!name.is_empty() && [&grab.release_title, &grab.scene_name].into_iter().any(|n| release_key(n) == name))
 }
 
 pub async fn run_pipeline_loop(
@@ -329,8 +174,10 @@ pub async fn run_pipeline_loop(
         let mut totals: HashMap<String, usize> = HashMap::new();
         let mut unregistered: HashMap<String, usize> = HashMap::new();
         let mut matched = Vec::new();
+        let mut name_counts: HashMap<String, usize> = HashMap::new();
         for t in torrents {
             *totals.entry(t.node.clone()).or_default() += 1;
+            *name_counts.entry(t.name.clone()).or_default() += 1;
             let announces = t.tracker_stats.iter().map(|ts| ts.last_announce_result.as_str());
             if let Some(reason) = unregistered_reason(t.error, &t.error_string, announces, regex) {
                 *unregistered.entry(t.node.clone()).or_default() += 1;
@@ -370,15 +217,16 @@ pub async fn run_pipeline_loop(
 
             // 1. Check if we have a grab record to trigger MediaReplacer in Sonarr / Radarr / Lidarr
             let mut re_searched = false;
-            let mut library: Vec<LibraryFile> = Vec::new();
             if config.rule_pipeline.auto_trigger_media_replacer {
                 let grab = db.find_arr_grab_by_hash_or_name(&t.hash_string, &t.name).ok().flatten();
-                let dead = grab.as_ref().and_then(|g| DeadRelease::new(&t.hash_string, &t.name, g));
-                if grab.as_ref().is_none_or(|g| g.item_type != "music" && dead.is_none()) {
-                    info!("MediaReplacer has no grab record for '{}'; removing the torrent without searching for a replacement", t.name);
+                let grab = grab.filter(|g| g.item_type == "music" || is_grab_for(&t.hash_string, &t.name, g));
+                if grab.is_none() {
+                    info!("MediaReplacer has no grab record for '{}'; not searching for a replacement", t.name);
                 }
+                // Library files are never touched here: Sonarr/Radarr replace them on their own when
+                // they import something better.
                 if let Some(grab) = grab {
-                    if let ("series", Some(dead)) = (grab.item_type.as_str(), &dead) {
+                    if grab.item_type == "series" {
                         if let Some(ref primary) = config.sonarr.primary {
                             let ep_ids: Vec<i64> = grab.episode_ids
                                 .as_deref()
@@ -415,22 +263,10 @@ pub async fn run_pipeline_loop(
                                 }
                             }
 
-                            // Step 2: Purge the files this release produced, and search only for episodes left without one
-                            let mut search_ids = Vec::new();
-                            for ep_id in &ep_ids {
-                                let state = purge_own_library_file(&client, primary, "episode", *ep_id, dead).await;
-                                if state.needs_search() {
-                                    search_ids.push(*ep_id);
-                                }
-                                library.push(state);
-                            }
-
-                            // Step 3: Trigger Explicit Re-Search Command
+                            // Step 2: Trigger Explicit Re-Search Command
                             let cmd_url = format!("{}/api/v3/command", primary.base_url.trim_end_matches('/'));
-                            let cmd_body = if !search_ids.is_empty() {
-                                json!({ "name": "EpisodeSearch", "episodeIds": search_ids })
-                            } else if !ep_ids.is_empty() {
-                                json!({})
+                            let cmd_body = if !ep_ids.is_empty() {
+                                json!({ "name": "EpisodeSearch", "episodeIds": ep_ids })
                             } else if let Some(series_id) = grab.series_id {
                                 json!({ "name": "SeriesSearch", "seriesId": series_id })
                             } else {
@@ -458,7 +294,7 @@ pub async fn run_pipeline_loop(
                                 }
                             }
                         }
-                    } else if let ("movie", Some(dead)) = (grab.item_type.as_str(), &dead) {
+                    } else if grab.item_type == "movie" {
                         if let Some(ref primary) = config.radarr.primary {
                             if let Some(movie_id) = grab.movie_id {
                                 // Step 1: Find in Radarr Queue, Blocklist release, and delete queue item
@@ -491,32 +327,26 @@ pub async fn run_pipeline_loop(
                                     }
                                 }
 
-                                // Step 2: Purge the library file, if this release produced it
-                                let state = purge_own_library_file(&client, primary, "movie", movie_id, dead).await;
-                                library.push(state);
-
-                                // Step 3: Trigger Explicit MoviesSearch
+                                // Step 2: Trigger Explicit MoviesSearch
                                 let cmd_url = format!("{}/api/v3/command", primary.base_url.trim_end_matches('/'));
                                 let cmd_body = json!({ "name": "MoviesSearch", "movieIds": [movie_id] });
 
-                                if state.needs_search() {
-                                    match client.post(&cmd_url)
-                                        .header("X-Api-Key", &primary.api_key)
-                                        .json(&cmd_body)
-                                        .send()
-                                        .await
-                                    {
-                                        Ok(res) if res.status().is_success() => {
-                                            info!("Successfully triggered Radarr MediaReplacer search for '{}'", grab.release_title);
-                                            let _ = db.mark_grab_status(&grab.id, "replaced", true);
-                                            re_searched = true;
-                                        }
-                                        Ok(res) => {
-                                            warn!("Radarr MediaReplacer command returned status {}", res.status());
-                                        }
-                                        Err(e) => {
-                                            error!("Failed to contact Radarr primary for MediaReplacer: {}", e);
-                                        }
+                                match client.post(&cmd_url)
+                                    .header("X-Api-Key", &primary.api_key)
+                                    .json(&cmd_body)
+                                    .send()
+                                    .await
+                                {
+                                    Ok(res) if res.status().is_success() => {
+                                        info!("Successfully triggered Radarr MediaReplacer search for '{}'", grab.release_title);
+                                        let _ = db.mark_grab_status(&grab.id, "replaced", true);
+                                        re_searched = true;
+                                    }
+                                    Ok(res) => {
+                                        warn!("Radarr MediaReplacer command returned status {}", res.status());
+                                    }
+                                    Err(e) => {
+                                        error!("Failed to contact Radarr primary for MediaReplacer: {}", e);
                                     }
                                 }
                             }
@@ -590,27 +420,28 @@ pub async fn run_pipeline_loop(
 
             // 2. Auto-delete from the fetcher if enabled
             if config.rule_pipeline.auto_delete_unregistered {
-                info!("Auto-removing broken/dead torrent '{}' from node '{}'", t.name, t.node);
-                if let Some(client) = fetcher_pool.get_client(&t.node) {
-                    let _ = client.remove_torrents(&[t.id], false).await;
+                // A cross-seed of the same release usually shares its files, so those must stay.
+                let delete_data = name_counts.get(&t.name).copied().unwrap_or(0) <= 1;
+                info!(
+                    "Auto-removing broken/dead torrent '{}' from node '{}' ({})",
+                    t.name,
+                    t.node,
+                    if delete_data { "with its downloaded data" } else { "keeping data another torrent may share" }
+                );
+                let Some(fetcher) = fetcher_pool.get_client(&t.node) else { continue };
+                if let Err(e) = fetcher.remove_torrents(&[t.id], delete_data).await {
+                    warn!("Could not remove torrent '{}' from node '{}': {}", t.name, t.node, e);
+                    continue;
                 }
-
-                let library_note = if library.contains(&LibraryFile::Kept) {
-                    "\nSome library files were kept because Conduit could not confirm they came from this torrent, or could not delete them."
-                } else if library.contains(&LibraryFile::OtherRelease) {
-                    "\nThe library already has a different release, so that file was kept."
-                } else {
-                    ""
-                };
 
                 let msg = if re_searched {
                     format!(
-                        "🔄 **MediaReplacer Activated**: Torrent `{}` on `{}` was trumped/unregistered (_{}_).\nPurged dead torrent and triggered automated re-search in Sonarr/Radarr.{library_note}",
+                        "🔄 **MediaReplacer Activated**: Torrent `{}` on `{}` was trumped/unregistered (_{}_).\nRemoved it from the fetcher and asked Sonarr/Radarr to search for a replacement. Your library was not changed.",
                         t.name, t.node, error_reason
                     )
                 } else {
                     format!(
-                        "🗑️ **Error Pipeline**: Torrent `{}` on `{}` was unregistered (_{}_) and auto-purged.{library_note}",
+                        "🗑️ **Error Pipeline**: Torrent `{}` on `{}` was unregistered (_{}_) and auto-purged.",
                         t.name, t.node, error_reason
                     )
                 };
@@ -699,109 +530,46 @@ mod tests {
         assert!(take_removal_slot(&mut recent, now + REMOVAL_WINDOW));
     }
 
-    const DEAD: &str = "Some.Movie.2026.720p.WEB-DL.H.264-OLD";
-    const NEWER: &str = "Some.Movie.2026.1080p.BluRay.x264-NEW";
-
-    fn grab(release: &str, download_id: Option<&str>) -> ArrGrabRecord {
-        serde_json::from_value(json!({
-            "id": "g1", "scene_name": release, "release_title": release, "event_type": "Grab",
-            "item_type": "movie", "movie_id": 7, "download_id": download_id, "status": "imported",
-            "re_searched": false, "re_search_count": 0, "payload_json": "{}",
-            "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z",
-        }))
-        .unwrap()
-    }
-
-    fn dead() -> DeadRelease {
-        DeadRelease::new("abc123", &format!("{DEAD}.mkv"), &grab(DEAD, None)).unwrap()
-    }
-
-    fn import(file_id: &str, release: &str) -> Value {
-        json!({
-            "sourceTitle": release,
-            "downloadId": format!("client_{release}.mkv_639"),
-            "data": {
-                "fileId": file_id, "size": "500", "importedPath": "/movies/Some Movie/Some Movie.mkv",
-                "droppedPath": format!("/queue/{release}.mkv"),
-            },
-        })
-    }
-
-    fn file(scene: Option<&str>) -> Value {
-        json!({ "id": 10, "size": 500, "path": "/movies/Some Movie/Some Movie.mkv", "sceneName": scene })
-    }
-
     #[test]
-    fn library_file_origin_is_recognized() {
-        assert_eq!(dead().produced(&file(Some(DEAD)), &[]), Some(true));
-        assert_eq!(dead().produced(&file(Some(NEWER)), &[]), Some(false));
-        // No name on the file itself: the import event decides.
-        assert_eq!(dead().produced(&file(None), &[import("10", NEWER), import("9", DEAD)]), Some(false));
-        assert_eq!(dead().produced(&file(None), &[import("10", DEAD)]), Some(true));
-        // Rescanned file: new id, same path and size.
-        assert_eq!(dead().produced(&file(None), &[import("9", DEAD)]), Some(true));
+    fn grab_record_must_be_for_this_torrent() {
+        let grab = |release: &str, download_id: Option<&str>| -> ArrGrabRecord {
+            serde_json::from_value(json!({
+                "id": "g1", "scene_name": release, "release_title": release, "event_type": "Grab",
+                "item_type": "movie", "movie_id": 7, "download_id": download_id, "status": "imported",
+                "re_searched": false, "re_search_count": 0, "payload_json": "{}",
+                "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z",
+            }))
+            .unwrap()
+        };
+        const OLD: &str = "Some.Movie.2026.720p.WEB-DL.H.264-OLD";
+        const NEW: &str = "Some.Movie.2026.1080p.BluRay.x264-NEW";
+        assert!(is_grab_for("abc123", &format!("{OLD}.mkv"), &grab(OLD, None)));
+        assert!(is_grab_for("ABC123", "renamed", &grab(OLD, Some("abc123"))));
+        assert!(!is_grab_for("abc123", "Some Movie", &grab(NEW, None)));
+        assert!(!is_grab_for("abc123", OLD, &grab(NEW, Some("def456"))));
+        assert!(!is_grab_for("", "", &grab(NEW, Some(""))));
     }
 
+    /// Conduit must never delete media from the Sonarr/Radarr library.
     #[test]
-    fn unknown_library_file_origin_is_not_guessed() {
-        assert_eq!(dead().produced(&file(None), &[]), None);
-        // Releases share a library path, so a matching path with another size proves nothing.
-        let mut other = file(None);
-        other["size"] = json!(999);
-        assert_eq!(dead().produced(&other, &[import("9", DEAD)]), None);
-    }
-
-    #[test]
-    fn season_pack_episode_is_recognized_by_its_folder() {
-        let pack = "Some.Show.S01.1080p.WEB-DL-GRP";
-        let dead = DeadRelease::new("abc123", pack, &grab(pack, None)).unwrap();
-        let mut record = import("10", "Some.Show.S01E02.1080p.WEB-DL-GRP");
-        record["data"]["droppedPath"] = json!(format!("/queue/{pack}/Some.Show.S01E02.1080p.WEB-DL-GRP.mkv"));
-        let episode = file(Some("Some.Show.S01E02.1080p.WEB-DL-GRP"));
-        assert_eq!(dead.produced(&episode, &[record.clone()]), Some(true));
-        // Events from older Sonarr versions carry neither file id nor size.
-        record["data"].as_object_mut().unwrap().retain(|k, _| k == "droppedPath");
-        assert_eq!(dead.produced(&episode, &[record]), Some(true));
-    }
-
-    #[test]
-    fn grab_record_of_another_release_is_rejected() {
-        assert!(DeadRelease::new("abc123", "Some Movie", &grab(NEWER, None)).is_none());
-        assert!(DeadRelease::new("abc123", DEAD, &grab(NEWER, Some("def456"))).is_none());
-        assert!(DeadRelease::new("ABC123", "renamed", &grab(DEAD, Some("abc123"))).is_some());
-    }
-
-    /// Runs the purge against a stand-in Radarr; returns the outcome and whether it was asked to delete.
-    async fn purge_against(movie: Value, movie_file: Option<Value>) -> (LibraryFile, bool) {
-        use axum::{http::StatusCode, routing::get, Json, Router};
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let deleted = Arc::new(AtomicBool::new(false));
-        let flag = deleted.clone();
-        let app = Router::new()
-            .route("/api/v3/movie/7", get(move || async move { Json(movie) }))
-            .route("/api/v3/history/movie", get(|| async { Json(json!([])) }))
-            .route(
-                "/api/v3/moviefile/10",
-                get(move || async move { movie_file.map(Json).ok_or(StatusCode::INTERNAL_SERVER_ERROR) })
-                    .delete(move || async move { flag.store(true, Ordering::SeqCst) }),
-            );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let node: ArrNodeConfig = serde_json::from_value(json!({
-            "name": "radarr", "base_url": format!("http://{}/", listener.local_addr().unwrap()), "api_key": "k",
-        }))
-        .unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let state = purge_own_library_file(&reqwest::Client::new(), &node, "movie", 7, &dead()).await;
-        (state, deleted.load(Ordering::SeqCst))
-    }
-
-    #[tokio::test]
-    async fn only_the_unregistered_release_is_deleted_from_the_library() {
-        let with_file = json!({ "hasFile": true, "movieFileId": 10 });
-        assert_eq!(purge_against(with_file.clone(), Some(file(Some(DEAD)))).await, (LibraryFile::Purged, true));
-        assert_eq!(purge_against(with_file.clone(), Some(file(Some(NEWER)))).await, (LibraryFile::OtherRelease, false));
-        assert_eq!(purge_against(with_file.clone(), Some(file(None))).await, (LibraryFile::Kept, false));
-        assert_eq!(purge_against(with_file, None).await, (LibraryFile::Kept, false), "lookup failed");
-        assert_eq!(purge_against(json!({ "hasFile": false }), None).await, (LibraryFile::Missing, false));
+    fn no_code_path_deletes_library_files() {
+        fn scan(dir: &std::path::Path, hits: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    scan(&path, hits);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let source = std::fs::read_to_string(&path).unwrap().to_lowercase();
+                    for endpoint in ["movie", "episode", "track"].map(|kind| format!("/{kind}file")) {
+                        if source.contains(&endpoint) {
+                            hits.push(format!("{} uses {endpoint}", path.display()));
+                        }
+                    }
+                }
+            }
+        }
+        let mut hits = Vec::new();
+        scan(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut hits);
+        assert!(hits.is_empty(), "{hits:?}");
     }
 }
