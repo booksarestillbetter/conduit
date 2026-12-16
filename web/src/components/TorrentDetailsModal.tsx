@@ -502,6 +502,8 @@ export const TorrentDetailsModal: React.FC<TorrentDetailsModalProps> = ({ compou
                       <img
                         src={posterSrc}
                         alt={torrent.arr_grab?.title || torrent.name}
+                        loading="lazy"
+                        decoding="async"
                         className="w-full h-full object-cover"
                         referrerPolicy="no-referrer"
                         onError={(e) => {
@@ -1297,6 +1299,31 @@ export const TorrentDetailsModal: React.FC<TorrentDetailsModalProps> = ({ compou
                         const seeders = t.seederCount ?? (t as any).seeder_count ?? 0;
                         const leechers = t.leecherCount ?? (t as any).leecher_count ?? 0;
                         const downloads = t.downloadCount ?? (t as any).download_count ?? 0;
+                        const lastAnnounceTs = t.lastAnnounceTime ?? (t as any).last_announce_time ?? null;
+                        const nextAnnounceTs = t.nextAnnounceTime ?? (t as any).next_announce_time ?? null;
+
+                        const formatAnnounceDelta = (ts: number | null | undefined, future: boolean) => {
+                          if (!ts || ts <= 0) return future ? 'Pending' : 'Never';
+                          const nowSec = Math.floor(Date.now() / 1000);
+                          const diff = future ? ts - nowSec : nowSec - ts;
+                          if (future && diff <= 0) return 'Due now';
+                          if (!future && diff < 5) return 'Just now';
+                          const abs = Math.abs(diff);
+                          const span =
+                            abs < 60
+                              ? `${abs}s`
+                              : abs < 3600
+                              ? `${Math.floor(abs / 60)}m ${abs % 60}s`
+                              : abs < 86400
+                              ? `${Math.floor(abs / 3600)}h ${Math.floor((abs % 3600) / 60)}m`
+                              : `${Math.floor(abs / 86400)}d`;
+                          return future ? `in ${span}` : `${span} ago`;
+                        };
+
+                        const formatAnnounceClock = (ts: number | null | undefined) => {
+                          if (!ts || ts <= 0) return undefined;
+                          return new Date(ts * 1000).toLocaleString();
+                        };
 
                         const isWarning = !hasSucceeded && resultStr && (
                           resultStr.toLowerCase().includes('backpressure') ||
@@ -1342,6 +1369,27 @@ export const TorrentDetailsModal: React.FC<TorrentDetailsModalProps> = ({ compou
                               <div className="rounded-lg bg-slate-800/50 p-2">
                                 <div className="text-[10px] text-slate-400 font-sans">Completed Grabs</div>
                                 <div className="font-bold text-slate-200 text-sm mt-0.5">{downloads}</div>
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
+                              <div
+                                className="rounded-lg bg-slate-800/35 px-3 py-1.5 flex items-center justify-between"
+                                title={formatAnnounceClock(lastAnnounceTs)}
+                              >
+                                <span className="text-slate-400 font-sans">Last Announce</span>
+                                <span className="text-slate-200 font-semibold">
+                                  {formatAnnounceDelta(lastAnnounceTs, false)}
+                                </span>
+                              </div>
+                              <div
+                                className="rounded-lg bg-slate-800/35 px-3 py-1.5 flex items-center justify-between"
+                                title={formatAnnounceClock(nextAnnounceTs)}
+                              >
+                                <span className="text-slate-400 font-sans">Next Announce</span>
+                                <span className="text-amber-300 font-semibold">
+                                  {formatAnnounceDelta(nextAnnounceTs, true)}
+                                </span>
                               </div>
                             </div>
                           </div>

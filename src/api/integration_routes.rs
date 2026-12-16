@@ -215,6 +215,178 @@ pub async fn test_trakt_connection(
     }
 }
 
+#[derive(Clone)]
+struct PendingTraktPkce {
+    client_id: String,
+    client_secret: String,
+    code_verifier: String,
+    redirect_uri: String,
+    created_at: std::time::Instant,
+}
+
+static TRAKT_PKCE_STATES: std::sync::OnceLock<
+    parking_lot::Mutex<std::collections::HashMap<String, PendingTraktPkce>>,
+> = std::sync::OnceLock::new();
+
+fn pkce_store() -> &'static parking_lot::Mutex<std::collections::HashMap<String, PendingTraktPkce>> {
+    TRAKT_PKCE_STATES.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct TraktPkceStartRequest {
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: String,
+    pub redirect_uri: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TraktPkceStartResponse {
+    pub authorize_url: String,
+    pub state: String,
+    pub redirect_uri: String,
+}
+
+pub async fn start_trakt_pkce(
+    _admin: RequireAdmin,
+    Json(req): Json<TraktPkceStartRequest>,
+) -> Result<Json<TraktPkceStartResponse>, (StatusCode, String)> {
+    use base64::Engine;
+    use rand::RngCore;
+    use sha2::{Digest, Sha256};
+
+    let client_id = req.client_id.trim().to_string();
+    if client_id.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Client ID is required".to_string()));
+    }
+
+    let redirect_uri = req
+        .redirect_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("urn:ietf:wg:oauth:2.0:oob")
+        .to_string();
+
+    let mut verifier_bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut verifier_bytes);
+    let code_verifier = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(verifier_bytes);
+
+    let challenge_digest = Sha256::digest(code_verifier.as_bytes());
+    let code_challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(challenge_digest);
+
+    let mut state_bytes = [0u8; 16];
+    rand::rng().fill_bytes(&mut state_bytes);
+    let state = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(state_bytes);
+
+    let authorize_url = format!(
+        "https://trakt.tv/oauth/authorize?response_type=code&client_id={}&redirect_uri={}&state={}&code_challenge={}&code_challenge_method=S256",
+        urlencoding::encode(&client_id),
+        urlencoding::encode(&redirect_uri),
+        urlencoding::encode(&state),
+        urlencoding::encode(&code_challenge),
+    );
+
+    let mut store = pkce_store().lock();
+    store.retain(|_, v| v.created_at.elapsed() < std::time::Duration::from_secs(900));
+    store.insert(
+        state.clone(),
+        PendingTraktPkce {
+            client_id,
+            client_secret: req.client_secret,
+            code_verifier,
+            redirect_uri: redirect_uri.clone(),
+            created_at: std::time::Instant::now(),
+        },
+    );
+
+    Ok(Json(TraktPkceStartResponse {
+        authorize_url,
+        state,
+        redirect_uri,
+    }))
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct TraktPkceExchangeRequest {
+    pub state: String,
+    pub code: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TraktPkceExchangeResponse {
+    pub success: bool,
+    pub message: String,
+    pub expires_at: i64,
+}
+
+pub async fn exchange_trakt_pkce(
+    _admin: RequireAdmin,
+    State(app_state): State<AppState>,
+    Json(req): Json<TraktPkceExchangeRequest>,
+) -> Result<Json<TraktPkceExchangeResponse>, (StatusCode, String)> {
+    let pending = {
+        let mut store = pkce_store().lock();
+        store.remove(req.state.trim())
+    }
+    .ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "PKCE authorization session expired or not found; please start again".to_string(),
+        )
+    })?;
+
+    if pending.created_at.elapsed() > std::time::Duration::from_secs(900) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "PKCE authorization session expired; please start again".to_string(),
+        ));
+    }
+
+    let code = req.code.trim();
+    if code.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Authorization code is required".to_string()));
+    }
+
+    let secret = if pending.client_secret == "********" {
+        app_state.config.get().await.trakt.client_secret
+    } else {
+        pending.client_secret
+    };
+
+    let tokens = crate::trakt_client::exchange_pkce_code(
+        crate::trakt_client::API_BASE,
+        &pending.client_id,
+        &secret,
+        code,
+        &pending.redirect_uri,
+        &pending.code_verifier,
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+
+    let mut cfg = app_state.config.get().await;
+    cfg.trakt.enabled = true;
+    cfg.trakt.client_id = pending.client_id;
+    if !secret.trim().is_empty() {
+        cfg.trakt.client_secret = secret;
+    }
+    cfg.trakt.access_token = Some(tokens.access_token);
+    cfg.trakt.refresh_token = Some(tokens.refresh_token);
+    cfg.trakt.token_expiry = Some(tokens.expires_at);
+    app_state
+        .config
+        .update(cfg)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(TraktPkceExchangeResponse {
+        success: true,
+        message: "Connected to Trakt via PKCE and saved tokens!".to_string(),
+        expires_at: tokens.expires_at,
+    }))
+}
+
 #[utoipa::path(
     post,
     path = "/api/notifications/test",

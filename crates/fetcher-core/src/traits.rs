@@ -1,6 +1,9 @@
 use async_trait::async_trait;
 use crate::config::{FetcherNodeConfig, RetrieverClientType};
-use crate::models::{NativeCircuitBreakerStatus, NodeAlert, NodeCapabilities, Torrent};
+use crate::models::{
+    NativeCircuitBreakerStatus, NodeAlert, NodeCapabilities, Torrent, TorrentMetadata,
+    TorrentMetadataPatch,
+};
 
 #[async_trait]
 pub trait TorrentClientTrait: Send + Sync {
@@ -65,4 +68,25 @@ pub trait TorrentClientTrait: Send + Sync {
     async fn get_session_stats(&self) -> anyhow::Result<serde_json::Value>;
     async fn test_port(&self) -> anyhow::Result<bool>;
     async fn replace_trackers(&self, id: i64, tracker_list: &str, old_url: &str, new_url: &str) -> anyhow::Result<()>;
+
+    /// Toggles super-seeding mode on the given torrents.
+    async fn set_super_seeding(&self, _ids: &[i64], _enabled: bool) -> anyhow::Result<()> {
+        Err(crate::models::unsupported(format!("Super-seeding is not supported by {}", self.client_type())))
+    }
+
+    /// Toggles first/last piece priority on the given torrents.
+    async fn set_first_last_piece_priority(&self, _ids: &[i64], _enabled: bool) -> anyhow::Result<()> {
+        Err(crate::models::unsupported(format!("First/last piece priority is not supported by {}", self.client_type())))
+    }
+
+    /// Applies a partial update to a torrent's category/tags/seed limits, returning the
+    /// metadata as it stands after the update.
+    async fn update_torrent_metadata(&self, _id: i64, _patch: TorrentMetadataPatch) -> anyhow::Result<TorrentMetadata> {
+        Err(crate::models::unsupported(format!("Category/tags/seed-limit metadata is not supported by {}", self.client_type())))
+    }
+
+    /// Exports a torrent's own `.torrent` file, returning `(filename, bytes)`.
+    async fn export_torrent(&self, _id: i64) -> anyhow::Result<(String, Vec<u8>)> {
+        Err(crate::models::unsupported(format!(".torrent export is not supported by {}", self.client_type())))
+    }
 }

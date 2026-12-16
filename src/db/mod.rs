@@ -494,6 +494,37 @@ impl Database {
                 time INTEGER PRIMARY KEY,
                 by_client TEXT NOT NULL
             );
+
+            -- Per-torrent cumulative transfer totals (survives torrent removal from fetcher
+            -- nodes for All-Time top-torrent stats, and tracks the previous client counter
+            -- to compute accurate deltas).
+            CREATE TABLE IF NOT EXISTS torrent_transfer_totals (
+                hash_string TEXT NOT NULL,
+                node TEXT NOT NULL,
+                name TEXT NOT NULL,
+                total_size INTEGER NOT NULL DEFAULT 0,
+                last_client_uploaded INTEGER NOT NULL DEFAULT 0,
+                last_client_downloaded INTEGER NOT NULL DEFAULT 0,
+                total_uploaded INTEGER NOT NULL DEFAULT 0,
+                total_downloaded INTEGER NOT NULL DEFAULT 0,
+                upload_ratio REAL NOT NULL DEFAULT 0.0,
+                added_date INTEGER NOT NULL DEFAULT 0,
+                last_seen_ms INTEGER NOT NULL,
+                PRIMARY KEY (hash_string, node)
+            );
+
+            -- Hourly upload/download deltas per torrent, backing 24h / 7d / 30d top-torrent
+            -- queries. Pruned to the last 31 days on each recording cycle.
+            CREATE TABLE IF NOT EXISTS torrent_transfer_hourly (
+                hour_ms INTEGER NOT NULL,
+                hash_string TEXT NOT NULL,
+                node TEXT NOT NULL,
+                uploaded_delta INTEGER NOT NULL DEFAULT 0,
+                downloaded_delta INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (hour_ms, hash_string, node)
+            );
+            CREATE INDEX IF NOT EXISTS idx_torrent_transfer_hourly_time
+                ON torrent_transfer_hourly (hour_ms);
         ")?;
 
         // Migration safety checks for existing databases
@@ -525,6 +556,18 @@ impl Database {
         let _ = conn.execute("ALTER TABLE circuit_breakers ADD COLUMN recovery_started_at INTEGER", []);
         let _ = conn.execute("ALTER TABLE circuit_breakers ADD COLUMN consecutive_successes INTEGER NOT NULL DEFAULT 0", []);
         let _ = conn.execute("ALTER TABLE circuit_breakers ADD COLUMN backoff_secs INTEGER NOT NULL DEFAULT 0", []);
+
+        // Heal season-pack AutoEnrich rows that previously inherited episode_numbers/episode_ids
+        // from an earlier single-episode row in the same series+season.
+        let _ = conn.execute(
+            "UPDATE arr_grabs
+             SET episode_numbers = NULL, episode_ids = NULL
+             WHERE event_type = 'AutoEnrich'
+               AND episode_numbers IS NOT NULL
+               AND release_title GLOB '*[Ss][0-9][0-9].*'
+               AND release_title NOT GLOB '*[Ss][0-9][0-9][Ee][0-9]*'",
+            [],
+        );
 
         // Retroactively heal previously misclassified audio grabs (e.g. grabbed via Sonarr before Lidarr routing)
         let _ = conn.execute(
@@ -577,6 +620,14 @@ impl Database {
         if let Some(ref bus) = *self.event_bus.read() {
             crate::events::publish(bus, topic, payload);
         }
+    }
+
+    /// Returns the directory containing the SQLite database file, if file-backed.
+    pub fn db_dir(&self) -> Option<std::path::PathBuf> {
+        self.db_path
+            .read()
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
     }
 
     /// Live database encryption key rotation using SQLCipher `PRAGMA rekey`
@@ -993,9 +1044,14 @@ impl Database {
                     target_id = eid;
                 }
             } else if let Some(sid) = record.series_id {
+                // Match only the same series, season, AND episode set (NULL matches season packs only)
+                // so a new episode or season pack never overwrites an unrelated episode's row.
                 let existing: Option<String> = conn.query_row(
-                    &format!("SELECT id FROM arr_grabs WHERE series_id = ?1 AND (season_number IS ?2 OR season_number IS NULL) {} LIMIT 1", not_other_active_torrent(3)),
-                    params![sid, record.season_number, incoming_did],
+                    &format!(
+                        "SELECT id FROM arr_grabs WHERE series_id = ?1 AND season_number IS ?2 AND episode_numbers IS ?3 {} LIMIT 1",
+                        not_other_active_torrent(4)
+                    ),
+                    params![sid, record.season_number, record.episode_numbers, incoming_did],
                     |row| row.get(0),
                 ).optional().unwrap_or(None);
                 if let Some(eid) = existing {
@@ -1035,6 +1091,7 @@ impl Database {
                 indexer = COALESCE(excluded.indexer, arr_grabs.indexer),
                 season_number = COALESCE(excluded.season_number, arr_grabs.season_number),
                 episode_numbers = COALESCE(excluded.episode_numbers, arr_grabs.episode_numbers),
+                episode_ids = COALESCE(excluded.episode_ids, arr_grabs.episode_ids),
                 title = COALESCE(excluded.title, arr_grabs.title),
                 year = COALESCE(excluded.year, arr_grabs.year),
                 overview = COALESCE(excluded.overview, arr_grabs.overview),
@@ -1996,6 +2053,284 @@ impl Database {
         tokio::task::spawn_blocking(move || db.list_peer_client_history(since_ms)).await?
     }
 
+    pub fn has_torrent_transfer_totals(&self) -> anyhow::Result<bool> {
+        let conn = self.conn.lock();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM torrent_transfer_totals", [], |r| r.get(0))?;
+        Ok(count > 0)
+    }
+
+    /// Records per-torrent cumulative totals and hourly upload/download deltas from the current
+    /// in-memory `FetcherPool` snapshot. Prunes hourly buckets older than 31 days.
+    pub fn record_torrent_transfer_samples(
+        &self,
+        now_ms: i64,
+        torrents: &[crate::fetcher::UnifiedTorrent],
+    ) -> anyhow::Result<()> {
+        if torrents.is_empty() {
+            return Ok(());
+        }
+        const HOUR_MS: i64 = 3_600_000;
+        const RETENTION_MS: i64 = 31 * 24 * HOUR_MS;
+        let current_hour_ms = (now_ms / HOUR_MS) * HOUR_MS;
+        let seed_cutoff_ms = now_ms - RETENTION_MS;
+
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+
+        let mut prev_map: std::collections::HashMap<(String, String), (i64, i64, i64, i64)> =
+            std::collections::HashMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT hash_string, node, last_client_uploaded, last_client_downloaded, total_uploaded, total_downloaded
+                 FROM torrent_transfer_totals",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })?;
+            for r in rows {
+                let (hash, node, last_up, last_down, tot_up, tot_down) = r?;
+                prev_map.insert((hash, node), (last_up, last_down, tot_up, tot_down));
+            }
+        }
+
+        {
+            let mut upsert_total = tx.prepare(
+                "INSERT INTO torrent_transfer_totals (
+                    hash_string, node, name, total_size,
+                    last_client_uploaded, last_client_downloaded,
+                    total_uploaded, total_downloaded,
+                    upload_ratio, added_date, last_seen_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(hash_string, node) DO UPDATE SET
+                    name = excluded.name,
+                    total_size = excluded.total_size,
+                    last_client_uploaded = excluded.last_client_uploaded,
+                    last_client_downloaded = excluded.last_client_downloaded,
+                    total_uploaded = excluded.total_uploaded,
+                    total_downloaded = excluded.total_downloaded,
+                    upload_ratio = excluded.upload_ratio,
+                    added_date = CASE WHEN excluded.added_date > 0 THEN excluded.added_date ELSE torrent_transfer_totals.added_date END,
+                    last_seen_ms = excluded.last_seen_ms",
+            )?;
+            let mut upsert_hourly = tx.prepare(
+                "INSERT INTO torrent_transfer_hourly (
+                    hour_ms, hash_string, node, uploaded_delta, downloaded_delta
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(hour_ms, hash_string, node) DO UPDATE SET
+                    uploaded_delta = torrent_transfer_hourly.uploaded_delta + excluded.uploaded_delta,
+                    downloaded_delta = torrent_transfer_hourly.downloaded_delta + excluded.downloaded_delta",
+            )?;
+
+            for t in torrents {
+                let hash = t.hash_string.to_lowercase();
+                if hash.is_empty() {
+                    continue;
+                }
+                let client_up = t.uploaded_ever.max(0);
+                let client_down = t.downloaded_ever.max(0);
+
+                let (new_total_up, new_total_down, bucket_hour_and_deltas) =
+                    if let Some(&(prev_client_up, prev_client_down, prev_tot_up, prev_tot_down)) =
+                        prev_map.get(&(hash.clone(), t.node.clone()))
+                    {
+                        let delta_up = if client_up >= prev_client_up {
+                            client_up - prev_client_up
+                        } else {
+                            client_up
+                        };
+                        let delta_down = if client_down >= prev_client_down {
+                            client_down - prev_client_down
+                        } else {
+                            client_down
+                        };
+                        let bucket = if delta_up > 0 || delta_down > 0 {
+                            Some((current_hour_ms, delta_up, delta_down))
+                        } else {
+                            None
+                        };
+                        (prev_tot_up + delta_up, prev_tot_down + delta_down, bucket)
+                    } else {
+                        // First time seeing this torrent: if it was added within the 31-day
+                        // window, attribute its existing transfer to its added_date hour so
+                        // recent torrents show up immediately in 24h / 7d / 30d views.
+                        let bucket = if t.added_date > 0 && (client_up > 0 || client_down > 0) {
+                            let added_ms = t.added_date * 1000;
+                            if added_ms >= seed_cutoff_ms {
+                                let seed_hour = (added_ms.min(now_ms) / HOUR_MS) * HOUR_MS;
+                                Some((seed_hour, client_up, client_down))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        (client_up, client_down, bucket)
+                    };
+
+                if let Some((hour_ms, delta_up, delta_down)) = bucket_hour_and_deltas {
+                    upsert_hourly.execute(params![hour_ms, &hash, &t.node, delta_up, delta_down])?;
+                }
+
+                upsert_total.execute(params![
+                    &hash,
+                    &t.node,
+                    &t.name,
+                    t.total_size.max(0),
+                    client_up,
+                    client_down,
+                    new_total_up,
+                    new_total_down,
+                    t.upload_ratio,
+                    t.added_date,
+                    now_ms,
+                ])?;
+            }
+        }
+
+        tx.execute(
+            "DELETE FROM torrent_transfer_hourly WHERE hour_ms < ?1",
+            params![seed_cutoff_ms],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn query_top_torrents(
+        &self,
+        period: crate::stats::TopTorrentsPeriod,
+        sort: crate::stats::TopTorrentsSort,
+        limit: usize,
+    ) -> anyhow::Result<Vec<crate::stats::TopTorrentEntry>> {
+        let limit = limit.clamp(1, 100) as i64;
+        let conn = self.conn.lock();
+
+        if let Some(hours) = period.window_hours() {
+            const HOUR_MS: i64 = 3_600_000;
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let since_hour_ms = ((now_ms - hours * HOUR_MS) / HOUR_MS) * HOUR_MS;
+            let order_expr = match sort {
+                crate::stats::TopTorrentsSort::Uploaded => "period_uploaded DESC, period_downloaded DESC",
+                crate::stats::TopTorrentsSort::Downloaded => "period_downloaded DESC, period_uploaded DESC",
+                crate::stats::TopTorrentsSort::Ratio => "upload_ratio DESC, period_uploaded DESC",
+            };
+            let sql = format!(
+                "SELECT
+                    h.hash_string,
+                    h.node,
+                    COALESCE(t.name, h.hash_string) AS name,
+                    COALESCE(t.total_size, 0) AS total_size,
+                    SUM(h.uploaded_delta) AS period_uploaded,
+                    SUM(h.downloaded_delta) AS period_downloaded,
+                    COALESCE(t.total_uploaded, 0) AS all_time_uploaded,
+                    COALESCE(t.total_downloaded, 0) AS all_time_downloaded,
+                    COALESCE(t.upload_ratio, 0.0) AS upload_ratio,
+                    COALESCE(t.added_date, 0) AS added_date,
+                    COALESCE(t.last_seen_ms, 0) AS last_seen_ms
+                 FROM torrent_transfer_hourly h
+                 LEFT JOIN torrent_transfer_totals t
+                    ON t.hash_string = h.hash_string AND t.node = h.node
+                 WHERE h.hour_ms >= ?1
+                 GROUP BY h.hash_string, h.node
+                 HAVING period_uploaded > 0 OR period_downloaded > 0
+                 ORDER BY {order_expr}
+                 LIMIT ?2"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![since_hour_ms, limit], |row| {
+                Ok(crate::stats::TopTorrentEntry {
+                    hash_string: row.get(0)?,
+                    node: row.get(1)?,
+                    name: row.get(2)?,
+                    total_size: row.get(3)?,
+                    uploaded_bytes: row.get(4)?,
+                    downloaded_bytes: row.get(5)?,
+                    all_time_uploaded: row.get(6)?,
+                    all_time_downloaded: row.get(7)?,
+                    upload_ratio: row.get(8)?,
+                    added_date: row.get(9)?,
+                    last_seen_ms: row.get(10)?,
+                    active: false,
+                    compound_id: None,
+                    rate_upload: 0,
+                    rate_download: 0,
+                    media_type: "unknown".to_string(),
+                })
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        } else {
+            let order_expr = match sort {
+                crate::stats::TopTorrentsSort::Uploaded => "total_uploaded DESC, total_downloaded DESC",
+                crate::stats::TopTorrentsSort::Downloaded => "total_downloaded DESC, total_uploaded DESC",
+                crate::stats::TopTorrentsSort::Ratio => "upload_ratio DESC, total_uploaded DESC",
+            };
+            let sql = format!(
+                "SELECT
+                    hash_string,
+                    node,
+                    name,
+                    total_size,
+                    total_uploaded,
+                    total_downloaded,
+                    upload_ratio,
+                    added_date,
+                    last_seen_ms
+                 FROM torrent_transfer_totals
+                 WHERE total_uploaded > 0 OR total_downloaded > 0
+                 ORDER BY {order_expr}
+                 LIMIT ?1"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![limit], |row| {
+                let uploaded: i64 = row.get(4)?;
+                let downloaded: i64 = row.get(5)?;
+                Ok(crate::stats::TopTorrentEntry {
+                    hash_string: row.get(0)?,
+                    node: row.get(1)?,
+                    name: row.get(2)?,
+                    total_size: row.get(3)?,
+                    uploaded_bytes: uploaded,
+                    downloaded_bytes: downloaded,
+                    all_time_uploaded: uploaded,
+                    all_time_downloaded: downloaded,
+                    upload_ratio: row.get(6)?,
+                    added_date: row.get(7)?,
+                    last_seen_ms: row.get(8)?,
+                    active: false,
+                    compound_id: None,
+                    rate_upload: 0,
+                    rate_download: 0,
+                    media_type: "unknown".to_string(),
+                })
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        }
+    }
+
+    pub async fn query_top_torrents_async(
+        &self,
+        period: crate::stats::TopTorrentsPeriod,
+        sort: crate::stats::TopTorrentsSort,
+        limit: usize,
+    ) -> anyhow::Result<Vec<crate::stats::TopTorrentEntry>> {
+        let db = self.clone();
+        tokio::task::spawn_blocking(move || db.query_top_torrents(period, sort, limit)).await?
+    }
+
     // --- Data Retention ---
     /// Deletes rows older than `cutoff` from the append-only historical tables: event logs,
     /// Plex scrobbles, Ombi requests, and per-item grab lineage (`arr_grab_history`).
@@ -2704,5 +3039,99 @@ impl Database {
         let conn = self.conn.lock();
         conn.execute(&format!("UPDATE {table} SET {column} = ?1"), params![at.to_rfc3339()])?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_series_grab(id: &str, release: &str, season: i64, episodes: Option<&str>, download_id: &str, status: &str) -> ArrGrabRecord {
+        let now = Utc::now();
+        ArrGrabRecord {
+            id: id.to_string(),
+            scene_name: release.to_string(),
+            release_title: release.to_string(),
+            event_type: "AutoEnrich".to_string(),
+            item_type: "series".to_string(),
+            series_id: Some(77),
+            movie_id: None,
+            artist_id: None,
+            album_id: None,
+            zone_id: None,
+            season_number: Some(season),
+            episode_numbers: episodes.map(|s| s.to_string()),
+            episode_ids: None,
+            indexer: Some("Direct Intake".to_string()),
+            download_client: Some("seedbox".to_string()),
+            download_id: Some(download_id.to_string()),
+            status: status.to_string(),
+            re_searched: false,
+            re_search_count: 0,
+            title: Some("Last Week Tonight with John Oliver".to_string()),
+            year: Some(2014),
+            overview: None,
+            poster_url: None,
+            genres: None,
+            quality: Some("1080P".to_string()),
+            size_bytes: Some(1_000_000_000),
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: Some(278518),
+            runtime_mins: None,
+            rating: None,
+            mattermost_post_id: None,
+            payload_json: "{}".to_string(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn season_pack_does_not_merge_into_imported_episode_row() {
+        let db = Database::init(":memory:", None).unwrap();
+
+        let ep30 = sample_series_grab(
+            "ep30-id",
+            "Last.Week.Tonight.with.John.Oliver.S13E30.1080p.AMZN.WEB-DL.DDP2.0.H.264-NTb",
+            13,
+            Some("[30]"),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "imported",
+        );
+        db.save_arr_grab(&ep30).unwrap();
+
+        let season_pack = sample_series_grab(
+            "pack-id",
+            "Last.Week.Tonight.with.John.Oliver.S13.1080p.AMZN.WEB-DL.DDP2.0.H.264-NTb",
+            13,
+            None,
+            "f26c8e7732b1342d361fc901e5e361c5821a03a9",
+            "fetched",
+        );
+        db.save_arr_grab(&season_pack).unwrap();
+
+        let ep2 = sample_series_grab(
+            "ep2-id",
+            "Last.Week.Tonight.with.John.Oliver.S13E02.1080p.AMZN.WEB-DL.DDP2.0.H.264-NTb",
+            13,
+            Some("[2]"),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "fetched",
+        );
+        db.save_arr_grab(&ep2).unwrap();
+
+        let map = db.get_arr_grabs_lookup_map();
+        let pack_match = map.get("f26c8e7732b1342d361fc901e5e361c5821a03a9").unwrap();
+        assert_eq!(pack_match.id, "pack-id");
+        assert_eq!(pack_match.episode_numbers, None);
+
+        let ep30_match = map.get("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        assert_eq!(ep30_match.id, "ep30-id");
+        assert_eq!(ep30_match.episode_numbers.as_deref(), Some("[30]"));
+
+        let ep2_match = map.get("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
+        assert_eq!(ep2_match.id, "ep2-id");
+        assert_eq!(ep2_match.episode_numbers.as_deref(), Some("[2]"));
     }
 }

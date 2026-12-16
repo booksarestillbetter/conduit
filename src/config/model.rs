@@ -994,12 +994,10 @@ pub struct RulePipelineConfig {
     pub unregistered_pattern: String,
     #[serde(default = "default_true")]
     pub auto_trigger_media_replacer: bool,
-    #[serde(default = "default_true")]
-    pub auto_fix_missing_data: bool,
 }
 
 fn default_unregistered_pattern() -> String {
-    r"(?i)unregistered|torrent deleted|not found|torrent not registered|no data found|ensure your drives are connected|verify local data".to_string()
+    r"(?i)unregistered|torrent deleted|torrent not found|torrent not registered|not registered with this tracker".to_string()
 }
 
 impl Default for RulePipelineConfig {
@@ -1009,7 +1007,6 @@ impl Default for RulePipelineConfig {
             auto_delete_unregistered: true,
             unregistered_pattern: default_unregistered_pattern(),
             auto_trigger_media_replacer: true,
-            auto_fix_missing_data: true,
         }
     }
 }

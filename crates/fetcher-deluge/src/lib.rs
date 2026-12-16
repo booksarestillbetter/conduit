@@ -183,6 +183,8 @@ impl DelugeClient {
                         last_announce_succeeded: true,
                         last_announce_result: "Success".to_string(),
                         is_backup: false,
+                        last_announce_time: None,
+                        next_announce_time: None,
                     });
                 }
             }
@@ -230,6 +232,12 @@ impl DelugeClient {
             sequential_download: false,
             pieces: None,
             availability: None,
+            category: None,
+            tags: Vec::new(),
+            seed_ratio_limit: None,
+            seed_time_limit_secs: None,
+            super_seeding: false,
+            first_last_piece_priority: false,
         }
     }
 }

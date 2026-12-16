@@ -223,6 +223,18 @@ export async function fetchPeerClientHistory(hours: number): Promise<import('../
   return res.json();
 }
 
+/** Top torrents over a timeframe (`day`, `week`, `month`, `all`) sorted by uploaded, downloaded, or ratio. */
+export async function fetchTopTorrents(
+  period: import('../types').TopTorrentsPeriod,
+  sort: import('../types').TopTorrentsSort = 'uploaded',
+  limit = 15,
+): Promise<import('../types').TopTorrentEntry[]> {
+  const params = new URLSearchParams({ period, sort, limit: String(limit) });
+  const res = await apiFetch(`${API_BASE}/api/stats/top-torrents?${params.toString()}`, { headers: getAuthHeaders() });
+  if (!res.ok) throw new Error('Failed to fetch top torrents');
+  return res.json();
+}
+
 export async function addTorrent(payload: {
   node: string;
   magnet_or_url?: string;
@@ -673,6 +685,32 @@ export async function testTraktConnection(clientId: string, accessToken?: string
     body: JSON.stringify({ client_id: clientId, access_token: accessToken }),
   });
   if (!res.ok) throw new Error('Failed to test Trakt credentials');
+  return res.json();
+}
+
+export async function startTraktPkce(
+  clientId: string,
+  clientSecret?: string
+): Promise<{ authorize_url: string; state: string; redirect_uri: string }> {
+  const res = await apiFetch(`${API_BASE}/api/trakt/pkce/start`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ client_id: clientId, client_secret: clientSecret || '' }),
+  });
+  if (!res.ok) return failWith(res, 'Failed to start Trakt PKCE sign-in');
+  return res.json();
+}
+
+export async function exchangeTraktPkce(
+  state: string,
+  code: string
+): Promise<{ success: boolean; message: string; expires_at: number }> {
+  const res = await apiFetch(`${API_BASE}/api/trakt/pkce/exchange`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ state, code }),
+  });
+  if (!res.ok) return failWith(res, 'Failed to complete Trakt PKCE sign-in');
   return res.json();
 }
 

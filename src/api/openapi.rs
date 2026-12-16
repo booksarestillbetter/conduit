@@ -104,6 +104,7 @@ use utoipa::OpenApi;
         super::stats_routes::get_current_stats,
         super::stats_routes::get_stats_history,
         super::stats_routes::get_peer_client_history,
+        super::stats_routes::get_top_torrents,
     ),
     components(
         schemas(
@@ -228,6 +229,9 @@ use utoipa::OpenApi;
             crate::stats::MediaTypeBreakdown,
             crate::stats::PeerClientSnapshot,
             crate::stats::PeerClientBreakdown,
+            crate::stats::TopTorrentEntry,
+            crate::stats::TopTorrentsPeriod,
+            crate::stats::TopTorrentsSort,
         )
     ),
     tags(

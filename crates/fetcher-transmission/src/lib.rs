@@ -217,7 +217,7 @@ impl TransmissionClient {
             "sizeWhenDone", "leftUntilDone", "percentDone", "eta", "etaIdle",
             "error", "errorString", "peersConnected", "peersSendingToUs",
             "peersGettingFromUs", "addedDate", "doneDate", "downloadDir",
-            "trackerStats", "queuePosition",
+            "trackerStats", "queuePosition", "sequential_download",
         ]
     }
 
@@ -367,7 +367,7 @@ impl TransmissionClient {
             "trackerStats", "files", "peers", "comment", "creator", "dateCreated",
             "pieceCount", "pieceSize", "isPrivate", "magnetLink", "corruptEver",
             "secondsDownloading", "secondsSeeding", "activityDate",
-            "queuePosition", "pieces",
+            "queuePosition", "pieces", "sequential_download",
         ];
 
         let args = json!({
@@ -459,16 +459,17 @@ impl TransmissionClient {
         Ok(())
     }
 
-    /// `sequentialDownload` is a Transmission 4.1.0+ (`rpc-version-semver` 6.0.0+) `torrent-set`
-    /// argument. Transmission's RPC server ignores unrecognized `torrent-set` arguments rather
+    /// `sequential_download` is a Transmission 4.1.0+ (`rpc-version-semver` 6.0.0+) `torrent-set`
+    /// argument. It is snake_case even in the legacy RPC dialect used here: it never had a
+    /// camelCase name in any release, and `sequentialDownload` is silently ignored. Transmission's RPC server ignores unrecognized `torrent-set` arguments rather
     /// than erroring, so this is a safe no-op against an older daemon rather than a failure --
     /// there is no reliable way to distinguish "ignored" from "applied" without also comparing
-    /// `torrent-get`'s echoed `sequentialDownload` field, which isn't worth the extra round-trip
+    /// `torrent-get`'s echoed `sequential_download` field, which isn't worth the extra round-trip
     /// for a best-effort toggle.
     pub async fn set_sequential_download(&self, ids: &[i64], enabled: bool) -> anyhow::Result<()> {
         let args = json!({
             "ids": ids,
-            "sequentialDownload": enabled,
+            "sequential_download": enabled,
         });
         self.send_rpc("torrent-set", Some(args)).await?;
         Ok(())
@@ -867,5 +868,48 @@ mod tests {
         );
         let second_batch_ids = seen[2]["arguments"]["ids"].as_array().unwrap();
         assert_eq!(second_batch_ids.len(), 50, "the remaining 50 idle torrents finish the sweep");
+    }
+
+    /// Key names as Transmission 4.1.5 really spells them. It ignores names it doesn't know
+    /// and still answers "success", so a misspelling never surfaces as an error.
+    #[tokio::test]
+    async fn sequential_download_uses_the_name_transmission_knows() {
+        let mut on = row(1, "a");
+        on["sequential_download"] = json!(true);
+        let reply = json!({"result":"success","arguments":{"torrents":[on]}});
+        let (port, seen) = mock(vec![
+            json!({"result":"success","arguments":{}}),
+            reply.clone(),
+            reply,
+        ])
+        .await;
+        let c = client(port);
+
+        c.set_sequential_download(&[1], true).await.unwrap();
+        assert!(c.get_torrent_details(1).await.unwrap().sequential_download);
+        assert!(c.get_torrents(Some(vec![1])).await.unwrap()[0].sequential_download);
+
+        let seen = seen.lock();
+        assert_eq!(seen[0]["arguments"]["sequential_download"], true);
+        for req in &seen[1..] {
+            let fields = req["arguments"]["fields"].as_array().unwrap();
+            assert!(fields.contains(&json!("sequential_download")));
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_flags_and_utp_are_read_from_transmissions_spelling() {
+        let mut t = row(1, "a");
+        t["peers"] = json!([{"address": "192.0.2.1", "flagStr": "TDE", "isUTP": true}]);
+        let (port, _) = mock(vec![json!({"result":"success","arguments":{"torrents":[t]}})]).await;
+
+        let peers = client(port).get_torrent_details(1).await.unwrap().peers.unwrap();
+        assert_eq!(peers[0].flagstr, "TDE");
+        assert!(peers[0].is_utp);
+
+        // The web UI reads Conduit's own names, so those must not change on the way out.
+        let out = serde_json::to_value(&peers[0]).unwrap();
+        assert_eq!(out["flagstr"], "TDE");
+        assert_eq!(out["isUtp"], true);
     }
 }

@@ -4,11 +4,12 @@ use crate::auth::{RequireRead, RequireTorrentsWrite};
 use crate::db::Database;
 use crate::fetcher::{
     AddTorrentPayload, AggregateStats, BulkTorrentActionPayload, DetailedTorrent,
-    TorrentTimelineEvent, FetcherPool, UnifiedTorrent,
+    TorrentTimelineEvent, FetcherPool, TorrentMetadataPatch, UnifiedTorrent,
 };
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use chrono::{DateTime, Utc};
@@ -25,12 +26,13 @@ static SEASON_EPISODE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b
 static XEP_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(\d{1,2})x(\d{1,2})\b").unwrap());
 static SEASON_PACK_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:S|Season[._\s]*)(\d{1,2})\b").unwrap());
 static QUALITY_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(2160p|1080p|720p|480p|UHD|4K)(?:[._\s]*(WEB-DL|WEBRip|BluRay|REMUX|HDTV|DVDRip))?\b").unwrap());
-static LIKELY_SERIES_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(s\d{2}(e\d{2})?|\d{1,2}x\d{1,2}|season|complete\.series)\b").unwrap());
-static RELEASE_TAGS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(2160p|1080p|720p|480p|uhd|4k|bluray|blu-ray|remux|web-dl|webrip|dvdrip|hevc|h264|h265|x264|x265|truehd|atmos|dts-hd|dts|ddp5\.1|ac3|flac|aac|s\d{2}(e\d{2})?|\d{1,2}x\d{1,2}|repack|proper)\b.*").unwrap());
+static LIKELY_SERIES_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(s\d{1,2}(?:e\d{1,2})?|\d{1,2}x\d{1,2}|season\s+\d{1,2}|complete\s+series)\b").unwrap());
+static RELEASE_TAGS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(2160p|1080p|720p|480p|uhd|4k|bluray|blu-ray|remux|web-dl|webrip|web|dvdrip|hevc|h\.?26[45]|x26[45]|truehd|atmos|dts-hd|dts|ddp\d\.\d|dd\+\d\.\d|ac3|flac|aac|amzn|nf|dsnp|hulu|s\d{1,2}(?:e\d{1,2})?|\d{1,2}x\d{1,2}|season\s+\d{1,2}|complete\s+(?:series|season)|repack|proper)\b.*").unwrap());
+static YEAR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b((?:19|20)\d{2})\b").unwrap());
 
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct TorrentQueryParams {
-    /// Optional node name filter (e.g. "idyll", "munro", or "all")
+    /// Optional node name filter (e.g. "seedbox", "seedbox-2", or "all")
     pub node: Option<String>,
     /// Case-insensitive search across name, tracker host, or info hash
     pub search: Option<String>,
@@ -144,7 +146,7 @@ pub async fn get_bandwidth_history(
     summary = "Get single torrent details & lifecycle timeline",
     description = "Fetches complete details, peers, trackers, file list, Arr grab correlation, and lifecycle timeline for a torrent by compound ID (node:id).",
     params(
-        ("compound_id" = String, Path, description = "Compound identifier formatted as '{node_name}:{torrent_id}' (e.g. 'idyll:104')")
+        ("compound_id" = String, Path, description = "Compound identifier formatted as '{node_name}:{torrent_id}' (e.g. 'seedbox:104')")
     ),
     responses(
         (status = 200, description = "Detailed torrent with peers and timeline", body = DetailedTorrent),
@@ -234,6 +236,12 @@ pub async fn get_torrent(
                         sequential_download: false,
                         pieces: None,
                         availability: None,
+                        category: t.category,
+                        tags: t.tags,
+                        seed_ratio_limit: t.seed_ratio_limit,
+                        seed_time_limit_secs: t.seed_time_limit_secs,
+                        super_seeding: t.super_seeding,
+                        first_last_piece_priority: t.first_last_piece_priority,
                     });
                     (t.node, raw)
                 } else {
@@ -281,6 +289,12 @@ pub async fn get_torrent(
                         sequential_download: false,
                         pieces: None,
                         availability: None,
+                        category: None,
+                        tags: Vec::new(),
+                        seed_ratio_limit: None,
+                        seed_time_limit_secs: None,
+                        super_seeding: false,
+                        first_last_piece_priority: false,
                     };
                     ("pipeline".to_string(), mock_raw)
                 }
@@ -336,6 +350,12 @@ pub async fn get_torrent(
                                 sequential_download: ut.sequential_download,
                                 pieces: None,
                                 availability: None,
+                                category: ut.category,
+                                tags: ut.tags,
+                                seed_ratio_limit: ut.seed_ratio_limit,
+                                seed_time_limit_secs: ut.seed_time_limit_secs,
+                                super_seeding: ut.super_seeding,
+                                first_last_piece_priority: ut.first_last_piece_priority,
                             }
                         } else {
                             return Err(StatusCode::NOT_FOUND);
@@ -385,6 +405,12 @@ pub async fn get_torrent(
                     sequential_download: ut.sequential_download,
                     pieces: None,
                     availability: None,
+                    category: ut.category,
+                    tags: ut.tags,
+                    seed_ratio_limit: ut.seed_ratio_limit,
+                    seed_time_limit_secs: ut.seed_time_limit_secs,
+                    super_seeding: ut.super_seeding,
+                    first_last_piece_priority: ut.first_last_piece_priority,
                 }
             } else {
                 return Err(StatusCode::NOT_FOUND);
@@ -1042,7 +1068,7 @@ async fn find_sonarr_queue_or_history(cfg: &crate::config::AppConfig, hash: &str
                     let dl_id = rec.get("downloadId").and_then(|v| v.as_str()).unwrap_or("");
                     let title = rec.get("title").and_then(|v| v.as_str()).unwrap_or("");
                     let matches_hash = !dl_id.is_empty() && dl_id.eq_ignore_ascii_case(hash);
-                    let matches_title = !title.is_empty() && (name.contains(title) || title.contains(name));
+                    let matches_title = title_matches_release(name, title);
 
                     if matches_hash || matches_title {
                         let series = rec.get("series");
@@ -1118,7 +1144,7 @@ async fn find_sonarr_queue_or_history(cfg: &crate::config::AppConfig, hash: &str
                     let dl_id = rec.get("downloadId").and_then(|v| v.as_str()).unwrap_or("");
                     let source_title = rec.get("sourceTitle").and_then(|v| v.as_str()).unwrap_or("");
                     let matches_hash = !dl_id.is_empty() && dl_id.eq_ignore_ascii_case(hash);
-                    let matches_title = !source_title.is_empty() && (name.contains(source_title) || source_title.contains(name));
+                    let matches_title = title_matches_release(name, source_title);
 
                     if matches_hash || matches_title {
                         let series = rec.get("series");
@@ -1151,6 +1177,11 @@ async fn find_sonarr_queue_or_history(cfg: &crate::config::AppConfig, hash: &str
                         let download_client = data.and_then(|d| d.get("downloadClient")).and_then(|v| v.as_str()).map(|s| s.to_string());
                         let quality = rec.get("quality").and_then(|q| q.get("quality")).and_then(|q| q.get("name")).and_then(|n| n.as_str()).map(|s| s.to_string());
 
+                        let episode = rec.get("episode");
+                        let season_number = episode.and_then(|e| e.get("seasonNumber")).and_then(|v| v.as_i64());
+                        let episode_number = episode.and_then(|e| e.get("episodeNumber")).and_then(|v| v.as_i64());
+                        let episode_numbers = episode_number.map(|e| serde_json::to_string(&vec![e]).unwrap_or_default());
+
                         return Some(SonarrGrabMatch {
                             series_title,
                             year,
@@ -1158,8 +1189,8 @@ async fn find_sonarr_queue_or_history(cfg: &crate::config::AppConfig, hash: &str
                             poster_url: poster,
                             genres,
                             series_id,
-                            season_number: None,
-                            episode_numbers: None,
+                            season_number,
+                            episode_numbers,
                             tvdb_id,
                             imdb_id,
                             indexer,
@@ -1221,7 +1252,7 @@ async fn find_radarr_queue_or_history(cfg: &crate::config::AppConfig, hash: &str
                     let dl_id = rec.get("downloadId").and_then(|v| v.as_str()).unwrap_or("");
                     let title = rec.get("title").and_then(|v| v.as_str()).unwrap_or("");
                     let matches_hash = !dl_id.is_empty() && dl_id.eq_ignore_ascii_case(hash);
-                    let matches_title = !title.is_empty() && (name.contains(title) || title.contains(name));
+                    let matches_title = title_matches_release(name, title);
 
                     if matches_hash || matches_title {
                         let movie = rec.get("movie");
@@ -1279,16 +1310,89 @@ async fn find_radarr_queue_or_history(cfg: &crate::config::AppConfig, hash: &str
     None
 }
 
-async fn lookup_sonarr(cfg: &crate::config::AppConfig, query_str: &str) -> Option<serde_json::Value> {
+fn strip_media_ext(s: &str) -> &str {
+    for ext in [".mkv", ".mp4", ".avi", ".ts", ".m4v", ".flac", ".mp3"] {
+        if s.len() > ext.len() && s[s.len() - ext.len()..].eq_ignore_ascii_case(ext) {
+            return &s[..s.len() - ext.len()];
+        }
+    }
+    s
+}
+
+/// Case-insensitive release-title comparison that avoids false positives from short substrings
+/// (e.g. a season-pack name matching a single-episode title or a short show title).
+fn title_matches_release(torrent_name: &str, arr_title: &str) -> bool {
+    let a = strip_media_ext(torrent_name.trim()).to_lowercase();
+    let b = strip_media_ext(arr_title.trim()).to_lowercase();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let (shorter, longer) = if a.len() <= b.len() { (&a, &b) } else { (&b, &a) };
+    longer.contains(shorter.as_str()) && shorter.len() * 10 >= longer.len() * 8
+}
+
+fn extract_hint_year(name: &str) -> Option<i64> {
+    let normalized = name.replace('_', " ");
+    YEAR_RE.captures(&normalized).and_then(|c| c.get(1)?.as_str().parse::<i64>().ok())
+}
+
+fn normalize_lookup_title(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn pick_best_arr_lookup_match(
+    results: &[serde_json::Value],
+    clean_query: &str,
+    hint_year: Option<i64>,
+) -> Option<serde_json::Value> {
+    if results.is_empty() {
+        return None;
+    }
+    let query_no_year = YEAR_RE.replace_all(clean_query, " ");
+    let norm_query = normalize_lookup_title(&query_no_year);
+
+    let mut best_score = -1i32;
+    let mut best_item: Option<&serde_json::Value> = None;
+
+    for item in results {
+        let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        let norm_title = normalize_lookup_title(title);
+        let item_year = item.get("year").and_then(|v| v.as_i64());
+
+        let mut score = 0i32;
+        if !norm_query.is_empty() && norm_title == norm_query {
+            score += 10;
+        }
+        if let (Some(hy), Some(iy)) = (hint_year, item_year) {
+            if hy == iy {
+                score += 5;
+            }
+        }
+        if score > best_score {
+            best_score = score;
+            best_item = Some(item);
+        }
+    }
+
+    best_item.or_else(|| results.first()).cloned()
+}
+
+async fn lookup_sonarr(cfg: &crate::config::AppConfig, query_str: &str, hint_year: Option<i64>) -> Option<serde_json::Value> {
     if cfg.sonarr.enabled {
         if let Some(primary) = cfg.sonarr.primary.as_ref() {
             let client = crate::api::shared_http_client();
             let url = format!("{}/api/v3/series/lookup", primary.base_url.trim_end_matches('/'));
             if let Ok(resp) = client.get(&url).header("X-Api-Key", &primary.api_key).query(&[("term", query_str)]).send().await {
                 if let Ok(results) = resp.json::<Vec<serde_json::Value>>().await {
-                    if let Some(first) = results.first() {
-                        return Some(first.clone());
-                    }
+                    return pick_best_arr_lookup_match(&results, query_str, hint_year);
                 }
             }
         }
@@ -1296,16 +1400,14 @@ async fn lookup_sonarr(cfg: &crate::config::AppConfig, query_str: &str) -> Optio
     None
 }
 
-async fn lookup_radarr(cfg: &crate::config::AppConfig, query_str: &str) -> Option<serde_json::Value> {
+async fn lookup_radarr(cfg: &crate::config::AppConfig, query_str: &str, hint_year: Option<i64>) -> Option<serde_json::Value> {
     if cfg.radarr.enabled {
         if let Some(primary) = cfg.radarr.primary.as_ref() {
             let client = crate::api::shared_http_client();
             let url = format!("{}/api/v3/movie/lookup", primary.base_url.trim_end_matches('/'));
             if let Ok(resp) = client.get(&url).header("X-Api-Key", &primary.api_key).query(&[("term", query_str)]).send().await {
                 if let Ok(results) = resp.json::<Vec<serde_json::Value>>().await {
-                    if let Some(first) = results.first() {
-                        return Some(first.clone());
-                    }
+                    return pick_best_arr_lookup_match(&results, query_str, hint_year);
                 }
             }
         }
@@ -1331,11 +1433,14 @@ async fn lookup_lidarr(cfg: &crate::config::AppConfig, query_str: &str) -> Optio
 }
 
 fn parse_media_metadata_from_name(name: &str) -> (Option<i64>, Option<String>, Option<String>) {
+    // Replace underscores so `\b` boundaries work on underscore-delimited scene releases.
+    let normalized = name.replace('_', " ");
+
     // 1. Season and Episode
     let mut season_number = None;
     let mut episode_numbers = None;
 
-    if let Some(caps) = SEASON_EPISODE_RE.captures(name) {
+    if let Some(caps) = SEASON_EPISODE_RE.captures(&normalized) {
         if let Some(s) = caps.get(1).and_then(|m| m.as_str().parse::<i64>().ok()) {
             season_number = Some(s);
         }
@@ -1347,21 +1452,21 @@ fn parse_media_metadata_from_name(name: &str) -> (Option<i64>, Option<String>, O
                 episode_numbers = Some(serde_json::to_string(&vec![e1]).unwrap_or_default());
             }
         }
-    } else if let Some(caps) = XEP_RE.captures(name) {
+    } else if let Some(caps) = XEP_RE.captures(&normalized) {
         if let Some(s) = caps.get(1).and_then(|m| m.as_str().parse::<i64>().ok()) {
             season_number = Some(s);
         }
         if let Some(e) = caps.get(2).and_then(|m| m.as_str().parse::<i64>().ok()) {
             episode_numbers = Some(serde_json::to_string(&vec![e]).unwrap_or_default());
         }
-    } else if let Some(caps) = SEASON_PACK_RE.captures(name) {
+    } else if let Some(caps) = SEASON_PACK_RE.captures(&normalized) {
         if let Some(s) = caps.get(1).and_then(|m| m.as_str().parse::<i64>().ok()) {
             season_number = Some(s);
         }
     }
 
     // 2. Quality
-    let quality = QUALITY_RE.captures(name).map(|caps| {
+    let quality = QUALITY_RE.captures(&normalized).map(|caps| {
         let res = caps.get(1).map(|m| m.as_str().to_uppercase()).unwrap_or_default();
         if let Some(src) = caps.get(2) {
             format!("{} {}", res, src.as_str())
@@ -1382,7 +1487,9 @@ pub async fn perform_enrichment_for_torrent(
     total_size: i64,
 ) -> Option<crate::db::ArrGrabRecord> {
     let now = chrono::Utc::now();
-    let is_likely_series = LIKELY_SERIES_RE.is_match(name);
+    let normalized_name = name.replace('_', " ");
+    let is_likely_series = LIKELY_SERIES_RE.is_match(&normalized_name);
+    let hint_year = extract_hint_year(name);
     let (parsed_season, parsed_episodes, parsed_quality) = parse_media_metadata_from_name(name);
 
     // ── Priority 1: Check Live Sonarr Queue & History ──
@@ -1573,11 +1680,9 @@ pub async fn perform_enrichment_for_torrent(
     }
 
     // ── Priority 3: Fallback Heuristic Enrichment (Lookup by Clean Title) ──
-    let stripped = RELEASE_TAGS_RE.replace(name, "");
-    let clean_title = stripped
-        .replace(['.', '_', '-'], " ")
-        .trim()
-        .to_string();
+    let spaced_name = name.replace(['.', '_', '-'], " ");
+    let stripped = RELEASE_TAGS_RE.replace(&spaced_name, "");
+    let clean_title = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
     let query = if clean_title.is_empty() {
         name.split('.').next().unwrap_or(name).to_string()
     } else {
@@ -1587,7 +1692,7 @@ pub async fn perform_enrichment_for_torrent(
     let inferred_indexer = infer_tracker_name_from_string(name, &config.queue_routing);
 
     if is_likely_series {
-        if let Some(first) = lookup_sonarr(config, &query).await {
+        if let Some(first) = lookup_sonarr(config, &query, hint_year).await {
             let series_title = first.get("title").and_then(|v| v.as_str()).unwrap_or(&query);
             let year = first.get("year").and_then(|v| v.as_i64());
             let overview = first.get("overview").and_then(|v| v.as_str()).map(|s| s.to_string());
@@ -1690,7 +1795,7 @@ pub async fn perform_enrichment_for_torrent(
 
             return Some(grab_record);
         }
-    } else if let Some(first) = lookup_radarr(config, &query).await {
+    } else if let Some(first) = lookup_radarr(config, &query, hint_year).await {
         let movie_title = first.get("title").and_then(|v| v.as_str()).unwrap_or(&query);
         let year = first.get("year").and_then(|v| v.as_i64());
         let overview = first.get("overview").and_then(|v| v.as_str()).map(|s| s.to_string());
@@ -2151,6 +2256,163 @@ pub async fn set_sequential_download(
         "sequential_download": payload.enabled,
         "status": "success"
     })))
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SuperSeedingPayload {
+    pub enabled: bool,
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/torrents/{compound_id}/super-seed",
+    tag = "Torrents",
+    summary = "Toggle super-seeding for a torrent",
+    params(
+        ("compound_id" = String, Path, description = "Target torrent compound ID (node:id)")
+    ),
+    request_body = SuperSeedingPayload,
+    responses(
+        (status = 200, description = "Super-seeding state updated"),
+        (status = 404, description = "Torrent not found"),
+        (status = 501, description = "This node's backend has no super-seeding")
+    )
+)]
+pub async fn set_super_seeding(
+    _auth: RequireTorrentsWrite,
+    State(pool): State<Arc<FetcherPool>>,
+    Path(compound_id): Path<String>,
+    Json(payload): Json<SuperSeedingPayload>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (node, id_str) = compound_id.split_once(':').ok_or_else(|| status_only(StatusCode::BAD_REQUEST))?;
+    let id: i64 = id_str.parse().map_err(|_| status_only(StatusCode::BAD_REQUEST))?;
+
+    let client = pool.get_client(node).ok_or_else(|| status_only(StatusCode::NOT_FOUND))?;
+    client.set_super_seeding(&[id], payload.enabled).await.map_err(|e| op_failure(&e))?;
+
+    Ok(Json(json!({
+        "compound_id": compound_id,
+        "super_seeding": payload.enabled,
+        "status": "success"
+    })))
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct FirstLastPiecePriorityPayload {
+    pub enabled: bool,
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/torrents/{compound_id}/first-last-priority",
+    tag = "Torrents",
+    summary = "Toggle first/last piece priority for a torrent",
+    params(
+        ("compound_id" = String, Path, description = "Target torrent compound ID (node:id)")
+    ),
+    request_body = FirstLastPiecePriorityPayload,
+    responses(
+        (status = 200, description = "First/last piece priority state updated"),
+        (status = 404, description = "Torrent not found"),
+        (status = 501, description = "This node's backend has no first/last piece priority")
+    )
+)]
+pub async fn set_first_last_piece_priority(
+    _auth: RequireTorrentsWrite,
+    State(pool): State<Arc<FetcherPool>>,
+    Path(compound_id): Path<String>,
+    Json(payload): Json<FirstLastPiecePriorityPayload>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (node, id_str) = compound_id.split_once(':').ok_or_else(|| status_only(StatusCode::BAD_REQUEST))?;
+    let id: i64 = id_str.parse().map_err(|_| status_only(StatusCode::BAD_REQUEST))?;
+
+    let client = pool.get_client(node).ok_or_else(|| status_only(StatusCode::NOT_FOUND))?;
+    client.set_first_last_piece_priority(&[id], payload.enabled).await.map_err(|e| op_failure(&e))?;
+
+    Ok(Json(json!({
+        "compound_id": compound_id,
+        "first_last_piece_priority": payload.enabled,
+        "status": "success"
+    })))
+}
+
+#[utoipa::path(
+    patch,
+    path = "/api/torrents/{compound_id}/metadata",
+    tag = "Torrents",
+    summary = "Update a torrent's category, tags, and per-torrent seed limits",
+    params(
+        ("compound_id" = String, Path, description = "Target torrent compound ID (node:id)")
+    ),
+    request_body = TorrentMetadataPatch,
+    responses(
+        (status = 200, description = "Metadata updated"),
+        (status = 404, description = "Torrent not found"),
+        (status = 501, description = "This node's backend has no category/tags/seed-limit metadata")
+    )
+)]
+pub async fn update_torrent_metadata(
+    _auth: RequireTorrentsWrite,
+    State(pool): State<Arc<FetcherPool>>,
+    Path(compound_id): Path<String>,
+    Json(patch): Json<TorrentMetadataPatch>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (node, id_str) = compound_id.split_once(':').ok_or_else(|| status_only(StatusCode::BAD_REQUEST))?;
+    let id: i64 = id_str.parse().map_err(|_| status_only(StatusCode::BAD_REQUEST))?;
+
+    let client = pool.get_client(node).ok_or_else(|| status_only(StatusCode::NOT_FOUND))?;
+    let updated = client.update_torrent_metadata(id, patch).await.map_err(|e| op_failure(&e))?;
+
+    Ok(Json(json!({
+        "compound_id": compound_id,
+        "metadata": updated,
+        "status": "success"
+    })))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/torrents/{compound_id}/export",
+    tag = "Torrents",
+    summary = "Download a torrent's own .torrent file",
+    params(
+        ("compound_id" = String, Path, description = "Target torrent compound ID (node:id)")
+    ),
+    responses(
+        (status = 200, description = "The .torrent file", content_type = "application/x-bittorrent"),
+        (status = 404, description = "Torrent not found"),
+        (status = 501, description = "This node's backend cannot export a .torrent file")
+    )
+)]
+pub async fn export_torrent(
+    _auth: RequireRead,
+    State(pool): State<Arc<FetcherPool>>,
+    Path(compound_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let (node, id_str) = compound_id.split_once(':').ok_or_else(|| status_only(StatusCode::BAD_REQUEST))?;
+    let id: i64 = id_str.parse().map_err(|_| status_only(StatusCode::BAD_REQUEST))?;
+
+    let client = pool.get_client(node).ok_or_else(|| status_only(StatusCode::NOT_FOUND))?;
+    let (filename, bytes) = client.export_torrent(id).await.map_err(|e| op_failure(&e))?;
+
+    let safe_name: String = filename
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
+        .collect();
+    let disposition = format!(
+        "attachment; filename=\"{}\"",
+        if safe_name.is_empty() { format!("{compound_id}.torrent") } else { safe_name }
+    );
+
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/x-bittorrent".to_string()),
+            (header::CONTENT_DISPOSITION, disposition),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 #[derive(Debug, Deserialize, ToSchema)]

@@ -4,7 +4,6 @@ import {
   PlusCircle,
   Search,
   LogOut,
-  Server,
   Sparkles,
   ScrollText,
 } from 'lucide-react';
@@ -14,10 +13,6 @@ import { enrichAllTorrents, toggleTurtleModeAll } from '../services/api';
 
 interface NavbarProps {
   stats: AggregateStats | null;
-  activeNode: string;
-  onNodeChange: (node: string) => void;
-  search: string;
-  onSearchChange: (search: string) => void;
   user: UserRecord | null;
   onLogout: () => void;
   onOpenAddModal: () => void;
@@ -38,10 +33,6 @@ function formatSpeed(bytesPerSec: number): string {
 
 export const Navbar: React.FC<NavbarProps> = ({
   stats,
-  activeNode,
-  onNodeChange,
-  search,
-  onSearchChange,
   user,
   onLogout,
   onOpenAddModal,
@@ -73,23 +64,6 @@ export const Navbar: React.FC<NavbarProps> = ({
             <span className="text-slate-400">{isConnected ? 'LIVE' : 'OFFLINE'}</span>
           </div>
         </button>
-
-        {/* Node Dropdown */}
-        <div className="relative flex items-center">
-          <Server className="absolute left-3 h-4 w-4 text-slate-400 pointer-events-none" />
-          <select
-            value={activeNode}
-            onChange={(e) => onNodeChange(e.target.value)}
-            className="rounded-lg border border-slate-700 bg-slate-800/90 py-1.5 pl-9 pr-8 text-sm font-medium text-slate-200 focus:border-brand-500 focus:outline-none focus:ring-1 focus:ring-brand-500 cursor-pointer"
-          >
-            <option value="all">All Nodes ({stats?.nodes.length || 0})</option>
-            {stats?.nodes.map((n) => (
-              <option key={n.node} value={n.node}>
-                {n.node} {n.connected ? `(${n.total_torrents} fetchers)` : '(offline)'}
-              </option>
-            ))}
-          </select>
-        </div>
       </div>
 
       {/* Speeds & Search */}
@@ -107,29 +81,18 @@ export const Navbar: React.FC<NavbarProps> = ({
           </div>
         </div>
 
-        {/* Universal Search — fetchers, Sonarr/Radarr and history at once; the box below only
-            filters the current page's torrent list. */}
+        {/* Universal Search — fetchers, Sonarr/Radarr and history at once */}
         <button
           onClick={onOpenUniversalSearch}
           title="Search everything: fetchers, Sonarr, Radarr, and history (Ctrl/Cmd+K)"
-          className="hidden md:flex items-center space-x-2 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-semibold text-slate-400 hover:text-slate-200 hover:border-slate-600 transition-colors cursor-pointer"
+          className="hidden sm:flex items-center space-x-2.5 rounded-lg border border-slate-700 bg-slate-800/90 px-3.5 py-1.5 text-sm text-slate-400 hover:text-slate-200 hover:border-slate-600 transition-colors cursor-pointer w-56 justify-between"
         >
-          <Search className="h-3.5 w-3.5" />
-          <span>Search everything</span>
-          <kbd className="rounded border border-slate-700 bg-slate-900 px-1 py-0.5 font-mono text-[10px] text-slate-500">⌘K</kbd>
+          <span className="flex items-center space-x-2">
+            <Search className="h-4 w-4" />
+            <span>Search everything...</span>
+          </span>
+          <kbd className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-500">⌘K</kbd>
         </button>
-
-        {/* Search Bar */}
-        <div className="relative w-64">
-          <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="Search fetchers, hashes..."
-            className="w-full rounded-lg border border-slate-700 bg-slate-800/90 py-1.5 pl-9 pr-4 text-sm text-slate-200 placeholder-slate-400 focus:border-brand-500 focus:outline-none focus:ring-1 focus:ring-brand-500"
-          />
-        </div>
 
         {/* Turtle Mode (Alt Speed Limits) Toggle */}
         <button

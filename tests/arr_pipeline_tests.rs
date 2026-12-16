@@ -27,7 +27,7 @@ fn test_arr_grab_lifecycle_and_lookup() {
         episode_numbers: Some("[1]".to_string()),
         episode_ids: Some("[401]".to_string()),
         indexer: Some("PTP".to_string()),
-        download_client: Some("Transmission-Munro".to_string()),
+        download_client: Some("Transmission-Second".to_string()),
         download_id: Some(grab_id.to_string()),
         status: "fetched".to_string(),
         re_searched: false,

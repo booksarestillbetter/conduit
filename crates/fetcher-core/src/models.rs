@@ -25,6 +25,14 @@ pub struct NodeCapabilities {
     pub test_port: bool,
     /// Switch the alternate ("turtle") speed limits on and off.
     pub turtle_mode: bool,
+    /// Toggle super-seeding mode.
+    pub super_seeding: bool,
+    /// Toggle first/last piece priority.
+    pub first_last_piece_priority: bool,
+    /// Edit category, tags, and per-torrent seed ratio/time limits.
+    pub torrent_metadata: bool,
+    /// Export a torrent's own `.torrent` file.
+    pub torrent_export: bool,
 }
 
 impl NodeCapabilities {
@@ -41,6 +49,10 @@ impl NodeCapabilities {
             rename_path: true,
             test_port: true,
             turtle_mode: true,
+            super_seeding: false,
+            first_last_piece_priority: false,
+            torrent_metadata: false,
+            torrent_export: false,
         };
         match client {
             RetrieverClientType::Transmission => all,
@@ -161,6 +173,10 @@ pub struct TrackerStat {
     pub last_announce_result: String,
     #[serde(default, rename = "isBackup")]
     pub is_backup: bool,
+    #[serde(default, rename = "lastAnnounceTime")]
+    pub last_announce_time: Option<i64>,
+    #[serde(default, rename = "nextAnnounceTime")]
+    pub next_announce_time: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -250,12 +266,25 @@ pub struct Torrent {
     pub activity_date: Option<i64>,
     #[serde(default, rename = "queuePosition")]
     pub queue_position: i64,
-    #[serde(default, rename = "sequentialDownload")]
+    // Transmission only knows this field by its snake_case name, even over its legacy RPC.
+    #[serde(default, rename = "sequentialDownload", alias = "sequential_download")]
     pub sequential_download: bool,
     #[serde(default)]
     pub pieces: Option<String>,
     #[serde(default)]
     pub availability: Option<Vec<i64>>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, rename = "seedRatioLimit")]
+    pub seed_ratio_limit: Option<f64>,
+    #[serde(default, rename = "seedTimeLimitSecs")]
+    pub seed_time_limit_secs: Option<i64>,
+    #[serde(default, rename = "superSeeding")]
+    pub super_seeding: bool,
+    #[serde(default, rename = "firstLastPiecePriority")]
+    pub first_last_piece_priority: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -268,7 +297,8 @@ pub struct TorrentPeer {
     pub client_is_choked: bool,
     #[serde(default, rename = "clientIsInterested")]
     pub client_is_interested: bool,
-    #[serde(default)]
+    // Transmission spells these two `flagStr` and `isUTP`; we keep serializing our own names.
+    #[serde(default, alias = "flagStr")]
     pub flagstr: String,
     #[serde(default, rename = "isDownloadingFrom")]
     pub is_downloading_from: bool,
@@ -278,7 +308,7 @@ pub struct TorrentPeer {
     pub is_incoming: bool,
     #[serde(default, rename = "isUploadingTo")]
     pub is_uploading_to: bool,
-    #[serde(default, rename = "isUtp")]
+    #[serde(default, rename = "isUtp", alias = "isUTP")]
     pub is_utp: bool,
     #[serde(default, rename = "peerIsChoked")]
     pub peer_is_choked: bool,
@@ -407,4 +437,30 @@ pub enum BulkActionType {
     Reannounce,
     Delete,
     SetLocation,
+}
+
+/// Partial update to a torrent's category/tags/seed limits. Each field uses a double-`Option`
+/// ("patch" semantics): absent (`None`) leaves it unchanged, present with `None` clears it,
+/// present with `Some` sets it. `tags`, with no clear/unset distinction to make, is a plain
+/// `Option<Vec<String>>` — absent leaves tags unchanged, present (even empty) replaces them.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct TorrentMetadataPatch {
+    #[serde(default)]
+    pub category: Option<Option<String>>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub seed_ratio_limit: Option<Option<f64>>,
+    #[serde(default)]
+    pub seed_time_limit_secs: Option<Option<i64>>,
+}
+
+/// The result of applying a [`TorrentMetadataPatch`]: the torrent's metadata as it stands
+/// after the update.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct TorrentMetadata {
+    pub category: Option<String>,
+    pub tags: Vec<String>,
+    pub seed_ratio_limit: Option<f64>,
+    pub seed_time_limit_secs: Option<i64>,
 }

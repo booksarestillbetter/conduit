@@ -230,7 +230,8 @@ async fn main() -> anyhow::Result<()> {
 
     // 7. Build API & Web Routers
     let app = api::build_api_router(state.clone())
-        .fallback(web::static_handler);
+        .fallback(web::static_handler)
+        .layer(tower_http::compression::CompressionLayer::new());
 
     // 8. Start HTTP / HTTPS Server
     let addr: SocketAddr = format!("{}:{}", config.system.bind_addr, config.system.port).parse()?;

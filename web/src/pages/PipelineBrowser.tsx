@@ -382,6 +382,8 @@ export const PipelineBrowser: React.FC<PipelineBrowserProps> = ({ onViewTorrent,
                     <img
                       src={getEffectivePoster(item.poster_url, item.scene_name || item.title || item.id)}
                       alt={displayTitle}
+                      loading="lazy"
+                      decoding="async"
                       className="w-full h-full object-cover"
                       referrerPolicy="no-referrer"
                       onError={(e) => {

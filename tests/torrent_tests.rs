@@ -45,11 +45,17 @@ fn test_unified_torrent_conversion() {
         sequential_download: true,
         pieces: None,
         availability: None,
+        category: None,
+        tags: Vec::new(),
+        seed_ratio_limit: None,
+        seed_time_limit_secs: None,
+        super_seeding: false,
+        first_last_piece_priority: false,
     };
 
-    let unified = UnifiedTorrent::from_torrent("idyll", raw);
-    assert_eq!(unified.compound_id, "idyll:104");
-    assert_eq!(unified.node, "idyll");
+    let unified = UnifiedTorrent::from_torrent("seedbox", raw);
+    assert_eq!(unified.compound_id, "seedbox:104");
+    assert_eq!(unified.node, "seedbox");
     assert_eq!(unified.id, 104);
     assert_eq!(unified.status, TorrentStatus::Downloading);
     assert_eq!(unified.percent_done, 0.555);

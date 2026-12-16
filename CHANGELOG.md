@@ -7,12 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.22.2] - 2026-12-16
+
+**Upgrade recommended for anyone using Transmission.** Earlier versions could remove torrents and delete library files when Transmission reported a local problem such as a permissions error.
+
+The published 0.22.1 image did not include the changes listed under 0.21.1, 0.21.2 and 0.22.0 below; this one does.
+
+### Fixed
+
+- **The error pipeline could wipe a whole node and delete library files over a permissions problem.** Every Transmission local error (code 3) was treated as missing data, so a daemon that could not write its config folder had all its torrents removed and the matching movies and episodes deleted through Radarr/Sonarr. The pipeline now acts only when a tracker says a torrent is unregistered; local errors, including missing data, are never acted on, and tracker HTTP errors such as "404 (Not Found)" no longer count. The `auto_fix_missing_data` setting is gone.
+- **Replacing an unregistered torrent could delete a newer, good library file.** Conduit deleted whatever file Radarr/Sonarr held at that moment. It now deletes the file, and searches for a replacement, only when the file came from the unregistered torrent. If the library already has a different release, or the origin cannot be confirmed, only the torrent is removed and the alert says so.
+- **Added brakes to the error pipeline.** It halts for a node, and sends one alert, when more than 5 torrents and more than 2% of the node's library are reported unregistered at once, or after 10 removals in an hour.
+- **Sequential download never took effect on Transmission.** Conduit sent `sequentialDownload`, but every Transmission release that has the feature (4.1.0+) only accepts `sequential_download` and ignores unknown names while still answering success. The driver now uses the right name, and also requests the field so the UI shows the torrent's real state.
+- **Alternate-speed schedule days were not loaded from or saved to Transmission.** The Fetcher Settings page used Synapse's `alt-speed-time-days` for every node; it now uses Transmission's `alt-speed-time-day` where that is what the node reports.
+- **Transmission peers always showed blank flags and never showed uTP.** Transmission's `flagStr` and `isUTP` spellings are now recognized.
+
+### Security
+
+- **Updated dependencies with known advisories.** The bundled SQLCipher/SQLite moves to 4.20.0/3.54.1 (`rusqlite` 0.43), along with `serde_json`, `url`, and `utoipa` 6 / `utoipa-swagger-ui` 10 (which brings a fixed `zip`). Existing databases, encrypted or not, open unchanged. The audit exceptions for `zip` are no longer needed and were removed. Web build tooling was updated as well; nothing shipped to the browser was affected.
+
 ## [0.22.1] - 2026-11-29
 
 ### Fixed
 
 - **Synapse torrents could show a frozen, stuck upload/download rate indefinitely, even with 0 connected peers.** Conduit's vendored `synapse.proto` (`crates/fetcher-synapse`) hadn't been kept in sync with Synapse's RPC surface across several of that project's releases, and was missing the `TorrentListEvent.updated_batch` variant entirely — the daemon sends this instead of several individual `Updated` events whenever more than one torrent changes in the same ~100ms flush window, which is routine whenever a handful of torrents update together. Conduit's gRPC client silently decoded those messages as `event: None` and dropped every delta inside them, so any field whose only correcting update ever arrived as part of a batch stayed stale forever — explaining why some torrents got stuck while others on the same connection updated fine. Resynced the vendored proto with Synapse's current RPC surface and added the missing `UpdatedBatch` handling.
 - **Added a defensive periodic resync (every 5 minutes) to the Synapse live-cache stream**, independent of the above: even a healthy-looking connection has no way to prove it hasn't silently missed an update, so `fetcher-synapse` now forces a full reconnect-and-resnapshot on this cadence regardless of whether an error was ever observed, bounding how long any single missed update (from this or a future bug of the same shape) can stay stale.
+
+## [0.22.0] - 2026-11-15
+
+### Added
+
+- **Top Torrents on the Stats page.** Ranks torrents by upload, download or ratio over 24 hours, 7 days, 30 days or all time (`GET /api/stats/top-torrents`). Hourly per-torrent transfer is now recorded and kept for 31 days.
+- **Connect to Trakt with PKCE.** Settings can run Trakt's authorization flow directly, and a client secret is now optional, including when refreshing tokens.
+- **Tracker announce times.** Torrent details show each tracker's last and next announce for the backends that report them.
+- **Poster cache.** Posters are served through Conduit (`GET /api/posters`) and cached, instead of being fetched from the source each time.
+
+### Changed
+
+- The navigation bar has a single "Search everything" box; the node selector and torrent filter moved out of it.
+
+### Fixed
+
+- **Season packs and single episodes could overwrite each other's grab records.** Records now merge only for the same series, season and episode set, and release titles no longer match on short fragments.
+
+## [0.21.2] - 2026-11-15
+
+### Added
+
+- **Fetcher Settings page (`/fetcher-settings`) for per-node daemon configuration (including Synapse).** Wired the existing `DaemonSettings` view into the sidebar and router (`App.tsx`, `Sidebar.tsx`), added a **Queue & Seeding Limits** section (`download-queue-enabled`, `download-queue-size`, `seed-queue-enabled`, `seed-queue-size`, `max-active-torrents`, `queue-stalled-enabled`, `queue-stalled-minutes`, `seed-ratio-limited`, `seed-ratio-limit`) and a **Peer Encryption Mode** selector (`synapse-encryption`), and updated `fetcher-synapse` (`session_json` / `session_update`) to round-trip queue, stalled/ratio, and encryption settings over gRPC `UpdateSessionSettings`.
+
+## [0.21.1] - 2026-11-14
+
+### Added
+
+- **Synapse 2.2.27 parity: super-seeding, first/last piece priority, category/tags/seed limits, `.torrent` export.** `TorrentClientTrait` gains `set_super_seeding`, `set_first_last_piece_priority`, `update_torrent_metadata`, and `export_torrent` (default `Unsupported` for backends other than Synapse). New `Torrent`/`UnifiedTorrent` fields: `category`, `tags`, `seed_ratio_limit`, `seed_time_limit_secs`, `super_seeding`, `first_last_piece_priority`. New endpoints: `POST /api/torrents/{compound_id}/super-seed`, `POST /api/torrents/{compound_id}/first-last-priority`, `PATCH /api/torrents/{compound_id}/metadata`, `GET /api/torrents/{compound_id}/export`. `NodeCapabilities` reports all four per node (Synapse only, gated on the daemon's own `GetCapabilities` feature list — an older Synapse 2.2.26 or earlier reports none of them and callers get a clear 501, not a broken request). No web UI yet for any of these — same as this backend's existing queue-move/sequential-download/reannounce/replace-trackers capabilities, which also have no dedicated UI controls.
 
 ## [0.21.0] - 2026-11-14
 

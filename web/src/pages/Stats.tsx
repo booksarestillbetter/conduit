@@ -14,9 +14,17 @@ import {
   Music,
   HelpCircle,
   Laptop,
+  Trophy,
 } from 'lucide-react';
-import { StatsSnapshot, PeerClientSnapshot, MediaTypeBreakdown } from '../types';
-import { fetchCurrentStats, fetchStatsHistory, fetchPeerClientHistory } from '../services/api';
+import {
+  StatsSnapshot,
+  PeerClientSnapshot,
+  MediaTypeBreakdown,
+  TopTorrentEntry,
+  TopTorrentsPeriod,
+  TopTorrentsSort,
+} from '../types';
+import { fetchCurrentStats, fetchStatsHistory, fetchPeerClientHistory, fetchTopTorrents } from '../services/api';
 import { StatsTrendChart } from '../components/StatsTrendChart';
 
 function formatBytes(bytes: number): string {
@@ -61,6 +69,19 @@ const RANGE_OPTIONS = [
   { hours: 24 * 30, label: '30d' },
 ] as const;
 
+const TOP_PERIOD_OPTIONS: { value: TopTorrentsPeriod; label: string }[] = [
+  { value: 'day', label: '24h' },
+  { value: 'week', label: '7d' },
+  { value: 'month', label: '30d' },
+  { value: 'all', label: 'All Time' },
+];
+
+const TOP_SORT_OPTIONS: { value: TopTorrentsSort; label: string }[] = [
+  { value: 'uploaded', label: 'Uploaded' },
+  { value: 'downloaded', label: 'Downloaded' },
+  { value: 'ratio', label: 'Ratio' },
+];
+
 /** A simple horizontal-bar breakdown list — used for media type and peer client, where a
  * handful of named buckets each need a count/size shown relative to the largest one. */
 function BreakdownBar({ label, icon: Icon, color, value, maxValue, detail }: { label: string; icon: React.ElementType; color: string; value: number; maxValue: number; detail: string }) {
@@ -86,6 +107,10 @@ export const Stats: React.FC = () => {
   const [rangeHours, setRangeHours] = useState<number>(24);
   const [history, setHistory] = useState<StatsSnapshot[]>([]);
   const [peerHistory, setPeerHistory] = useState<PeerClientSnapshot[]>([]);
+  const [topPeriod, setTopPeriod] = useState<TopTorrentsPeriod>('day');
+  const [topSort, setTopSort] = useState<TopTorrentsSort>('uploaded');
+  const [topTorrents, setTopTorrents] = useState<TopTorrentEntry[]>([]);
+  const [topLoading, setTopLoading] = useState<boolean>(false);
 
   // Live totals + breakdowns — cheap to compute server-side (no extra network calls), so a
   // short poll keeps this feeling current without needing its own WebSocket topic.
@@ -111,6 +136,26 @@ export const Stats: React.FC = () => {
     const interval = setInterval(load, 5 * 60000);
     return () => clearInterval(interval);
   }, [rangeHours]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setTopLoading(true);
+    const load = () =>
+      fetchTopTorrents(topPeriod, topSort, 15)
+        .then((data) => {
+          if (!cancelled) setTopTorrents(data);
+        })
+        .catch((e) => console.error('Failed to load top torrents:', e))
+        .finally(() => {
+          if (!cancelled) setTopLoading(false);
+        });
+    load();
+    const interval = setInterval(load, 60000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [topPeriod, topSort]);
 
   const latestPeerSnapshot = peerHistory.length > 0 ? peerHistory[peerHistory.length - 1] : null;
 
@@ -351,6 +396,121 @@ export const Stats: React.FC = () => {
         <p className="text-[10px] text-slate-500 italic pt-3">
           Sampled periodically from the most active torrents on each node, not every peer on every torrent — see the Stats API docs for why.
         </p>
+      </div>
+
+      {/* Top Torrents */}
+      <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5 shadow-lg">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+          <div className="flex items-center space-x-2">
+            <Trophy className="h-4 w-4 text-amber-400" />
+            <span className="text-sm font-bold text-slate-200 uppercase tracking-wider">Top Torrents</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center space-x-1 bg-slate-950/60 p-1 rounded-xl border border-slate-800/60">
+              {TOP_SORT_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  onClick={() => setTopSort(opt.value)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-all ${
+                    topSort === opt.value
+                      ? 'bg-sky-500/20 text-sky-300 border border-sky-500/30'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center space-x-1 bg-slate-950/60 p-1 rounded-xl border border-slate-800/60">
+              {TOP_PERIOD_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  onClick={() => setTopPeriod(opt.value)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-all ${
+                    topPeriod === opt.value
+                      ? 'bg-brand-500/20 text-brand-300 border border-brand-500/30'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {topLoading && topTorrents.length === 0 ? (
+          <div className="py-8 text-center text-xs text-slate-500 italic">Loading top torrents...</div>
+        ) : topTorrents.length > 0 ? (
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="text-left text-slate-500 uppercase tracking-wider text-[10px] border-b border-slate-800">
+                  <th className="pb-2 pr-3 w-8">#</th>
+                  <th className="pb-2 pr-3">Torrent</th>
+                  <th className="pb-2 pr-3">Node</th>
+                  <th className="pb-2 pr-3 text-right">Size</th>
+                  <th className="pb-2 pr-3 text-right">Uploaded</th>
+                  <th className="pb-2 pr-3 text-right">Downloaded</th>
+                  <th className="pb-2 pr-3 text-right">Ratio</th>
+                  <th className="pb-2 text-right">Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {topTorrents.map((t, idx) => {
+                  const mediaMeta = MEDIA_TYPE_META[t.media_type] ?? MEDIA_TYPE_META.unknown;
+                  const MediaIcon = mediaMeta.icon;
+                  return (
+                    <tr key={`${t.node}:${t.hash_string}`} className="border-b border-slate-800/60 text-slate-300 hover:bg-slate-800/30">
+                      <td className="py-2.5 pr-3 font-mono text-slate-500">{idx + 1}</td>
+                      <td className="py-2.5 pr-3 max-w-[360px]">
+                        <div className="flex items-center space-x-2">
+                          <MediaIcon className="h-3.5 w-3.5 shrink-0" style={{ color: mediaMeta.color }} />
+                          <span className="truncate font-medium text-slate-200" title={t.name}>
+                            {t.name}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="py-2.5 pr-3 text-slate-400 whitespace-nowrap">{t.node}</td>
+                      <td className="py-2.5 pr-3 text-right font-mono text-purple-300 whitespace-nowrap">
+                        {formatBytes(t.total_size)}
+                      </td>
+                      <td className="py-2.5 pr-3 text-right font-mono text-sky-400 whitespace-nowrap">
+                        <div>{formatBytes(t.uploaded_bytes)}</div>
+                        {topPeriod !== 'all' && t.all_time_uploaded > t.uploaded_bytes && (
+                          <div className="text-[10px] text-slate-500">total {formatBytes(t.all_time_uploaded)}</div>
+                        )}
+                      </td>
+                      <td className="py-2.5 pr-3 text-right font-mono text-emerald-400 whitespace-nowrap">
+                        {formatBytes(t.downloaded_bytes)}
+                      </td>
+                      <td className="py-2.5 pr-3 text-right font-mono text-amber-300 whitespace-nowrap">
+                        {t.upload_ratio.toFixed(2)}
+                      </td>
+                      <td className="py-2.5 text-right font-mono whitespace-nowrap">
+                        {t.active ? (
+                          t.rate_upload > 0 ? (
+                            <span className="text-sky-400">↑ {formatSpeed(t.rate_upload)}</span>
+                          ) : t.rate_download > 0 ? (
+                            <span className="text-emerald-400">↓ {formatSpeed(t.rate_download)}</span>
+                          ) : (
+                            <span className="text-emerald-500/80">Active</span>
+                          )
+                        ) : (
+                          <span className="text-slate-500">Historical</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <p className="text-xs text-slate-500 italic">
+            No transfer activity recorded for this timeframe yet — check back after a few minutes.
+          </p>
+        )}
       </div>
     </div>
   );

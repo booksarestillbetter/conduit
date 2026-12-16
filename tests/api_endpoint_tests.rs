@@ -114,6 +114,8 @@ async fn setup_test_context() -> TestContext {
             download_count: 50,
             last_announce_succeeded: false,
             last_announce_result: "Tracker HTTP response 530 (Unknown Error)".to_string(),
+            last_announce_time: None,
+            next_announce_time: None,
             is_backup: false,
         }],
         files: None,
@@ -133,6 +135,12 @@ async fn setup_test_context() -> TestContext {
         sequential_download: false,
         pieces: None,
         availability: None,
+        category: None,
+        tags: Vec::new(),
+        seed_ratio_limit: None,
+        seed_time_limit_secs: None,
+        super_seeding: false,
+        first_last_piece_priority: false,
     };
     pool.update_node_cache("test_node", vec![mock_torrent], 1024 * 1024 * 1024 * 50, 12);
 
@@ -418,7 +426,7 @@ async fn test_arr_inbound_and_pipeline_endpoints() {
             "size": 2500000000i64,
             "quality": "WEB-DL 1080p"
         },
-        "downloadClient": "Transmission-Idyll",
+        "downloadClient": "Transmission-Main",
         "downloadId": grab_id
     });
     let resp = send_request(&ctx.router, Method::POST, "/api/sonarr/inbound", None, Some(sonarr_payload)).await;
@@ -843,6 +851,12 @@ async fn what_a_backend_cannot_do_is_a_501_with_the_reason_and_the_ui_can_see_it
     assert_eq!(caps["qbit"]["blocklist_update"], false);
     assert_eq!(caps["deluge"]["turtle_mode"], false);
     assert_eq!(caps["deluge"]["queue_move"], true);
+    // Super-seeding / first-last-priority / metadata / export are Synapse-only for now — no
+    // other backend's driver implements them, so the baseline default (false) applies.
+    assert_eq!(caps["qbit"]["super_seeding"], false);
+    assert_eq!(caps["qbit"]["first_last_piece_priority"], false);
+    assert_eq!(caps["qbit"]["torrent_metadata"], false);
+    assert_eq!(caps["qbit"]["torrent_export"], false);
 
     // Asking anyway is a 501 that says why, never a fabricated success.
     let cases = [
@@ -850,15 +864,43 @@ async fn what_a_backend_cannot_do_is_a_501_with_the_reason_and_the_ui_can_see_it
         (Method::POST, "/api/nodes/deluge/test-port", "Deluge has no port-check API"),
         (Method::POST, "/api/nodes/qbit/blocklist-update", "qBittorrent has no built-in blocklist"),
         (Method::POST, "/api/nodes/deluge/turtle-mode", "Deluge has no alternate-speed toggle"),
+        (Method::POST, "/api/torrents/qbit:1/super-seed", "Super-seeding is not supported by qbittorrent"),
+        (
+            Method::POST,
+            "/api/torrents/deluge:1/first-last-priority",
+            "First/last piece priority is not supported by deluge",
+        ),
+        (
+            Method::GET,
+            "/api/torrents/qbit:1/export",
+            ".torrent export is not supported by qbittorrent",
+        ),
     ];
     for (method, uri, reason) in cases {
-        let body = (uri.ends_with("turtle-mode")).then(|| json!({"enabled": true}));
+        let body = (uri.ends_with("turtle-mode")
+            || uri.ends_with("super-seed")
+            || uri.ends_with("first-last-priority"))
+        .then(|| json!({"enabled": true}));
         let resp = send_request(&ctx.router, method, uri, Some(&ctx.admin_token), body).await;
         assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED, "{uri}");
         let v = response_json(resp).await;
         assert!(v["error"].as_str().unwrap().contains(reason), "{uri}: {v}");
         assert_eq!(v["unsupported"], true);
     }
+
+    // Metadata patch (PATCH, not in the `method` list above) is the same story.
+    let resp = send_request(
+        &ctx.router,
+        Method::PATCH,
+        "/api/torrents/qbit:1/metadata",
+        Some(&ctx.admin_token),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    let v = response_json(resp).await;
+    assert!(v["error"].as_str().unwrap().contains("Category/tags/seed-limit metadata is not supported by qbittorrent"));
+    assert_eq!(v["unsupported"], true);
 
     // A real failure (the daemon is unreachable) is still a 500, not mistaken for "unsupported".
     let resp = send_request(&ctx.router, Method::POST, "/api/nodes/test_node/test-port", Some(&ctx.admin_token), None).await;

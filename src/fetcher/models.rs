@@ -45,6 +45,18 @@ pub struct UnifiedTorrent {
     pub circuit_breaker_reason: Option<String>,
     #[serde(default)]
     pub is_canary_probe: bool,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub seed_ratio_limit: Option<f64>,
+    #[serde(default)]
+    pub seed_time_limit_secs: Option<i64>,
+    #[serde(default)]
+    pub super_seeding: bool,
+    #[serde(default)]
+    pub first_last_piece_priority: bool,
 }
 
 impl UnifiedTorrent {
@@ -92,6 +104,12 @@ impl UnifiedTorrent {
             is_circuit_broken: false,
             circuit_breaker_reason: None,
             is_canary_probe: false,
+            category: t.category,
+            tags: t.tags,
+            seed_ratio_limit: t.seed_ratio_limit,
+            seed_time_limit_secs: t.seed_time_limit_secs,
+            super_seeding: t.super_seeding,
+            first_last_piece_priority: t.first_last_piece_priority,
         }
     }
 }

@@ -240,11 +240,16 @@ export function getPosterPlaceholder(seed?: string): string {
 }
 
 /**
- * Returns the enriched poster URL if present, or falls back to a deterministic dog poster.
+ * Returns the enriched poster URL (proxied & cached via Conduit's /api/posters when external)
+ * or falls back to a deterministic dog poster.
  */
 export function getEffectivePoster(posterUrl?: string | null, seed?: string): string {
-  if (posterUrl && posterUrl.trim().length > 0) {
-    return posterUrl;
+  const trimmed = posterUrl?.trim();
+  if (trimmed && trimmed.length > 0) {
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      return `/api/posters?url=${encodeURIComponent(trimmed)}`;
+    }
+    return trimmed;
   }
   return getPosterPlaceholder(seed);
 }

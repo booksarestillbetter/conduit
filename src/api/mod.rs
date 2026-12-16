@@ -6,6 +6,7 @@ pub mod metrics_routes;
 pub mod node_routes;
 pub mod op_error;
 pub mod openapi;
+pub mod poster_routes;
 pub mod search_routes;
 pub mod plex_oauth_routes;
 pub mod settings_routes;
@@ -19,7 +20,7 @@ pub use openapi::ApiDoc;
 
 use crate::auth::AppState;
 use axum::{
-    routing::{delete, get, post, put},
+    routing::{delete, get, patch, post, put},
     Router,
 };
 use utoipa::OpenApi;
@@ -69,12 +70,17 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/api/torrents/{compound_id}/location", post(torrent_routes::set_location))
         .route("/api/torrents/{compound_id}/queue-move", post(torrent_routes::queue_move_torrent))
         .route("/api/torrents/{compound_id}/sequential-download", post(torrent_routes::set_sequential_download))
+        .route("/api/torrents/{compound_id}/super-seed", post(torrent_routes::set_super_seeding))
+        .route("/api/torrents/{compound_id}/first-last-priority", post(torrent_routes::set_first_last_piece_priority))
+        .route("/api/torrents/{compound_id}/metadata", patch(torrent_routes::update_torrent_metadata))
+        .route("/api/torrents/{compound_id}/export", get(torrent_routes::export_torrent))
         .route("/api/torrents/{compound_id}/rename-path", post(torrent_routes::rename_torrent_path))
         .route("/api/torrents/{compound_id}/enrich", post(torrent_routes::enrich_torrent))
         .route("/api/torrents/enrich-all", post(torrent_routes::enrich_all_torrents))
 
         // Universal Search (torrents + Sonarr/Radarr catalog lookup + history)
         .route("/api/search", get(search_routes::universal_search))
+        .route("/api/posters", get(poster_routes::get_poster))
 
         // Nodes & Fetcher Sessions
         .route("/api/nodes", get(node_routes::list_nodes))
@@ -146,6 +152,8 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/api/plex/oauth/poll/{pin_id}", get(plex_oauth_routes::poll_oauth_pin))
         .route("/api/plex/oauth/add-server", post(plex_oauth_routes::add_oauth_plex_server))
         .route("/api/trakt/test-connection", post(integration_routes::test_trakt_connection))
+        .route("/api/trakt/pkce/start", post(integration_routes::start_trakt_pkce))
+        .route("/api/trakt/pkce/exchange", post(integration_routes::exchange_trakt_pkce))
         .route("/api/notifications/test", post(integration_routes::send_test_notification))
         .route("/api/pipeline/test-regex", post(integration_routes::test_pipeline_regex))
 
@@ -166,6 +174,7 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/api/stats/current", get(stats_routes::get_current_stats))
         .route("/api/stats/history", get(stats_routes::get_stats_history))
         .route("/api/stats/peer-clients/history", get(stats_routes::get_peer_client_history))
+        .route("/api/stats/top-torrents", get(stats_routes::get_top_torrents))
 
         // Metrics & System
         .route("/metrics", get(metrics_routes::prometheus_metrics))

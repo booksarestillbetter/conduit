@@ -117,16 +117,19 @@ pub async fn refresh_tokens(
     client_secret: &str,
     refresh_token: &str,
 ) -> anyhow::Result<RefreshedTokens> {
+    let mut body = serde_json::json!({
+        "refresh_token": refresh_token,
+        "client_id": client_id,
+        "redirect_uri": "urn:ietf:wg:oauth:2.0:oob",
+        "grant_type": "refresh_token",
+    });
+    if !client_secret.trim().is_empty() {
+        body["client_secret"] = serde_json::Value::String(client_secret.to_string());
+    }
     let res = http_client()
         .post(format!("{}/oauth/token", base_url.trim_end_matches('/')))
         .header("Content-Type", "application/json")
-        .json(&serde_json::json!({
-            "refresh_token": refresh_token,
-            "client_id": client_id,
-            "client_secret": client_secret,
-            "redirect_uri": "urn:ietf:wg:oauth:2.0:oob",
-            "grant_type": "refresh_token",
-        }))
+        .json(&body)
         .send()
         .await?;
     let status = res.status();
@@ -141,12 +144,52 @@ pub async fn refresh_tokens(
     })
 }
 
-/// Whether a stored token should be refreshed now: we hold what a refresh needs (client secret
-/// and refresh token) and the token's expiry is within the margin, past, or not recorded yet (a
-/// token pasted in by hand has none; refreshing once records one).
+/// `POST /oauth/token` with `authorization_code` + PKCE `code_verifier` (no `client_secret`
+/// required for PKCE apps).
+pub async fn exchange_pkce_code(
+    base_url: &str,
+    client_id: &str,
+    client_secret: &str,
+    code: &str,
+    redirect_uri: &str,
+    code_verifier: &str,
+) -> anyhow::Result<RefreshedTokens> {
+    let mut body = serde_json::json!({
+        "code": code.trim(),
+        "client_id": client_id.trim(),
+        "redirect_uri": redirect_uri,
+        "grant_type": "authorization_code",
+        "code_verifier": code_verifier,
+    });
+    if !client_secret.trim().is_empty() {
+        body["client_secret"] = serde_json::Value::String(client_secret.to_string());
+    }
+    let res = http_client()
+        .post(format!("{}/oauth/token", base_url.trim_end_matches('/')))
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .send()
+        .await?;
+    let status = res.status();
+    if !status.is_success() {
+        let err_body = res.text().await.unwrap_or_default();
+        anyhow::bail!("Trakt rejected the PKCE code exchange (HTTP {status}): {err_body}");
+    }
+    let t: TokenResponse = res.json().await?;
+    Ok(RefreshedTokens {
+        access_token: t.access_token,
+        refresh_token: t.refresh_token,
+        expires_at: t.created_at.unwrap_or_else(|| chrono::Utc::now().timestamp()) + t.expires_in,
+    })
+}
+
+/// Whether a stored token should be refreshed now: we hold what a refresh needs (`client_id`
+/// and `refresh_token`; `client_secret` is optional for PKCE apps) and the token's expiry is
+/// within the margin, past, or not recorded yet (a token pasted in by hand has none; refreshing
+/// once records one).
 fn needs_refresh(trakt: &crate::config::TraktConfig, now: i64) -> bool {
     let has_refresh = trakt.refresh_token.as_deref().is_some_and(|t| !t.is_empty());
-    !trakt.client_secret.is_empty()
+    !trakt.client_id.trim().is_empty()
         && has_refresh
         && trakt.token_expiry.is_none_or(|exp| now >= exp - REFRESH_MARGIN_SECS)
 }
@@ -295,7 +338,10 @@ mod tests {
 
         let mut no_secret = cfg(Some(now - 5));
         no_secret.client_secret.clear();
-        assert!(!needs_refresh(&no_secret, now));
+        assert!(needs_refresh(&no_secret, now), "PKCE apps refresh without a client_secret");
+        let mut no_client_id = cfg(Some(now - 5));
+        no_client_id.client_id.clear();
+        assert!(!needs_refresh(&no_client_id, now));
         let mut no_refresh = cfg(Some(now - 5));
         no_refresh.refresh_token = None;
         assert!(!needs_refresh(&no_refresh, now));

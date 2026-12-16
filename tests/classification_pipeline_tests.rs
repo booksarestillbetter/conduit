@@ -225,7 +225,7 @@ async fn test_four_tier_classification_pipeline() {
         .body(Body::from(serde_json::to_vec(&serde_json::json!({
             "name": "Lanterns.S01E02.Trust.Fall.1080p.AMZN.WEB-DL.DDP5.1.H.264-NTb.mkv",
             "tracker": "http://landof.tv:80/announce",
-            "node": "idyll-gen"
+            "node": "seedbox-gen"
         })).unwrap()))
         .unwrap();
 
@@ -246,7 +246,7 @@ async fn test_four_tier_classification_pipeline() {
         .header("Content-Type", "application/json")
         .body(Body::from(serde_json::to_vec(&serde_json::json!({
             "name": "Hadestown.The.Musical.2026.REPACK.1080p.AMZN.WEB-DL.DDP5.1.H.264-SCOPE.mkv",
-            "node": "idyll-gen"
+            "node": "seedbox-gen"
         })).unwrap()))
         .unwrap();
 
@@ -268,7 +268,7 @@ async fn test_four_tier_classification_pipeline() {
         .body(Body::from(r#"{
             "name": "The.Last.Sunrise.2026.1080p.AMZN.WEB-DL.DDP5.1.H.264-FLUX.mkv",
             "hash": "4984cd58ba7bfdf88770606393b074917fcf5db3",
-            "node": "idyll-gen",
+            "node": "seedbox-gen",
             "id": 42,
             "priority": "0",
             "bytes_downloaded": "12345678",
@@ -293,7 +293,7 @@ async fn test_four_tier_classification_pipeline() {
         .body(Body::from(r#"{
             "name": "Severance.S02E01.1080p.WEB-DL",
             "hash": "grab-001",
-            "node": "idyll-gen",
+            "node": "seedbox-gen",
             "id": 101,
             "queue": "tv",
             "target_dir": "/media/queue/tvQueue/"
@@ -303,8 +303,8 @@ async fn test_four_tier_classification_pipeline() {
     let resp8 = router.clone().oneshot(req8).await.unwrap();
     assert_eq!(resp8.status(), StatusCode::OK);
 
-    // Verify DB grab record now stores actual fetcher node 'idyll-gen'
+    // Verify DB grab record now stores actual fetcher node 'seedbox-gen'
     let updated_grab = db.find_arr_grab_by_hash_or_name("grab-001", "Severance.S02E01.1080p.WEB-DL").unwrap().unwrap();
     assert_eq!(updated_grab.status, "staged");
-    assert_eq!(updated_grab.download_client.as_deref(), Some("idyll-gen"));
+    assert_eq!(updated_grab.download_client.as_deref(), Some("seedbox-gen"));
 }

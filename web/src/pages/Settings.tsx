@@ -59,6 +59,8 @@ import {
   addOAuthPlexServer,
   PlexDiscoveredServer,
   testTraktConnection,
+  startTraktPkce,
+  exchangeTraktPkce,
   sendTestNotification,
   testPipelineRegex,
   classifyFile,
@@ -134,6 +136,9 @@ export const Settings: React.FC = () => {
   const [selectedConnectionUri, setSelectedConnectionUri] = useState<Record<number, string>>({});
   const [testingTrakt, setTestingTrakt] = useState(false);
   const [traktStatus, setTraktStatus] = useState<string | null>(null);
+  const [traktPkceState, setTraktPkceState] = useState<{ state: string; authorizeUrl: string } | null>(null);
+  const [traktPkceCode, setTraktPkceCode] = useState('');
+  const [exchangingTraktPkce, setExchangingTraktPkce] = useState(false);
 
   // Plex & Ombi Inbound Webhook States
   const [scrobbles, setScrobbles] = useState<PlexScrobbleRecord[]>([]);
@@ -446,6 +451,40 @@ export const Settings: React.FC = () => {
       setTraktStatus(`Error: ${e.message}`);
     } finally {
       setTestingTrakt(false);
+    }
+  };
+
+  const handleStartTraktPkce = async () => {
+    if (!config?.trakt.client_id?.trim()) {
+      alert('Enter your Trakt App Client ID first.');
+      return;
+    }
+    setTraktStatus(null);
+    try {
+      const res = await startTraktPkce(config.trakt.client_id, config.trakt.client_secret);
+      setTraktPkceState({ state: res.state, authorizeUrl: res.authorize_url });
+      setTraktPkceCode('');
+      window.open(res.authorize_url, '_blank', 'noopener,noreferrer');
+    } catch (e: any) {
+      setTraktStatus(`Error: ${e.message}`);
+    }
+  };
+
+  const handleExchangeTraktPkce = async () => {
+    if (!traktPkceState || !traktPkceCode.trim()) return;
+    setExchangingTraktPkce(true);
+    setTraktStatus(null);
+    try {
+      const res = await exchangeTraktPkce(traktPkceState.state, traktPkceCode.trim());
+      setTraktPkceState(null);
+      setTraktPkceCode('');
+      const fresh = await fetchSettings();
+      setConfig(fresh);
+      setTraktStatus(res.message);
+    } catch (e: any) {
+      setTraktStatus(`Error: ${e.message}`);
+    } finally {
+      setExchangingTraktPkce(false);
     }
   };
 
@@ -2698,7 +2737,7 @@ export const Settings: React.FC = () => {
                   type="text"
                   value={testClassifyNode}
                   onChange={(e) => setTestClassifyNode(e.target.value)}
-                  placeholder="e.g. idyllwild - 4k"
+                  placeholder="e.g. seedbox - 4k"
                   className="w-full rounded-lg border border-slate-700 bg-slate-800 py-1.5 px-3 text-xs text-slate-200 focus:border-brand-500 focus:outline-none"
                 />
               </div>
@@ -3535,11 +3574,13 @@ export const Settings: React.FC = () => {
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Client Secret</label>
+                <label className="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">
+                  Client Secret <span className="normal-case font-normal text-slate-500">(optional for PKCE)</span>
+                </label>
                 <input
                   type="password"
                   value={config.trakt.client_secret}
-                  placeholder="Trakt App Client Secret"
+                  placeholder="Leave empty for PKCE apps"
                   onChange={(e) => setConfig({ ...config, trakt: { ...config.trakt, client_secret: e.target.value } })}
                   className="w-full rounded-lg border border-slate-700 bg-slate-800 py-2 px-3 text-sm text-slate-200 focus:border-brand-500 focus:outline-none"
                 />
@@ -3564,10 +3605,52 @@ export const Settings: React.FC = () => {
                   className="w-full rounded-lg border border-slate-700 bg-slate-800 py-2 px-3 text-sm text-slate-200 focus:border-brand-500 focus:outline-none"
                 />
                 <p className="mt-1 text-[11px] text-slate-500">
-                  With the client secret and a refresh token, Conduit renews the access token before it expires and saves the new pair itself.
+                  With a Client ID and Refresh Token (no client secret needed for PKCE), Conduit renews the access token before it expires and saves the new pair itself.
                 </p>
               </div>
             </div>
+
+            {traktPkceState && (
+              <div className="rounded-xl border border-rose-500/30 bg-rose-500/5 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs text-slate-300">
+                    Approve the app in the Trakt window, then paste the authorization code shown by Trakt:
+                  </p>
+                  <a
+                    href={traktPkceState.authorizeUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-xs font-semibold text-rose-400 hover:text-rose-300 underline"
+                  >
+                    Re-open Trakt Sign-In
+                  </a>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={traktPkceCode}
+                    onChange={(e) => setTraktPkceCode(e.target.value)}
+                    placeholder="Paste Trakt authorization code..."
+                    className="flex-1 min-w-[220px] rounded-lg border border-slate-700 bg-slate-900 py-1.5 px-3 text-sm font-mono text-slate-200 focus:border-rose-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleExchangeTraktPkce}
+                    disabled={exchangingTraktPkce || !traktPkceCode.trim()}
+                    className="rounded-lg bg-rose-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50 cursor-pointer"
+                  >
+                    {exchangingTraktPkce ? 'Connecting...' : 'Complete PKCE Sign-In'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTraktPkceState(null)}
+                    className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div className="rounded-xl border border-amber-500/20 bg-amber-500/5 p-4 space-y-2">
               <label className="flex items-start space-x-3 cursor-pointer">
@@ -3599,6 +3682,13 @@ export const Settings: React.FC = () => {
               </div>
               <div className="flex items-center space-x-3">
                 {traktStatus && <span className="text-xs font-mono text-slate-300">{traktStatus}</span>}
+                <button
+                  type="button"
+                  onClick={handleStartTraktPkce}
+                  className="rounded-lg bg-rose-600/20 border border-rose-500/30 px-4 py-1.5 text-xs font-semibold text-rose-300 hover:bg-rose-600/30 cursor-pointer"
+                >
+                  Connect with Trakt (PKCE)
+                </button>
                 <button
                   type="button"
                   onClick={handleTestTrakt}

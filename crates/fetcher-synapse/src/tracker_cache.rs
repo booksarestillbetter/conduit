@@ -61,6 +61,10 @@ impl TrackerCache {
 
 /// Maps Synapse tracker statuses to Conduit's `TrackerStat` (shared with the detail view).
 pub fn tracker_stats_from_status(trackers: Vec<TrackerStatus>) -> Vec<TrackerStat> {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
     trackers
         .into_iter()
         .map(|t| {
@@ -80,6 +84,9 @@ pub fn tracker_stats_from_status(trackers: Vec<TrackerStatus>) -> Vec<TrackerSta
                 last_announce_succeeded: t.failure_reason.is_none(),
                 last_announce_result: t.failure_reason.unwrap_or(t.status),
                 is_backup: false,
+                last_announce_time: t.last_announce_time.filter(|&ts| ts > 0),
+                next_announce_time: (t.next_announce_in > 0 && now_secs > 0)
+                    .then(|| now_secs + t.next_announce_in),
             }
         })
         .collect()
@@ -100,6 +107,8 @@ pub fn tracker_stats_from_hosts(hosts: &[String]) -> Vec<TrackerStat> {
             last_announce_succeeded: true,
             last_announce_result: String::new(),
             is_backup: false,
+            last_announce_time: None,
+            next_announce_time: None,
         })
         .collect()
 }

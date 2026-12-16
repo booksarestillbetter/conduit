@@ -86,6 +86,8 @@ function ArrRow({ r }: { r: ArrLookupResult }) {
       <img
         src={getEffectivePoster(r.poster_url, r.title)}
         alt=""
+        loading="lazy"
+        decoding="async"
         className="h-12 w-8 shrink-0 rounded object-cover bg-slate-800"
       />
       <div className="min-w-0 flex-1">

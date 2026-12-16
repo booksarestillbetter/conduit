@@ -270,3 +270,219 @@ pub async fn sample_peer_clients(pool: &FetcherPool, max_per_node: usize) -> Pee
 
     PeerClientSnapshot { time: chrono::Utc::now().timestamp_millis(), by_client }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum TopTorrentsPeriod {
+    Day,
+    Week,
+    Month,
+    All,
+}
+
+impl TopTorrentsPeriod {
+    pub fn from_str_opt(s: Option<&str>) -> Self {
+        match s.unwrap_or("day").to_lowercase().as_str() {
+            "week" | "7d" => Self::Week,
+            "month" | "30d" => Self::Month,
+            "all" | "all_time" | "alltime" => Self::All,
+            _ => Self::Day,
+        }
+    }
+
+    pub fn window_hours(&self) -> Option<i64> {
+        match self {
+            Self::Day => Some(24),
+            Self::Week => Some(24 * 7),
+            Self::Month => Some(24 * 30),
+            Self::All => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum TopTorrentsSort {
+    Uploaded,
+    Downloaded,
+    Ratio,
+}
+
+impl TopTorrentsSort {
+    pub fn from_str_opt(s: Option<&str>) -> Self {
+        match s.unwrap_or("uploaded").to_lowercase().as_str() {
+            "downloaded" => Self::Downloaded,
+            "ratio" => Self::Ratio,
+            _ => Self::Uploaded,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TopTorrentEntry {
+    pub hash_string: String,
+    pub node: String,
+    pub name: String,
+    pub total_size: i64,
+    pub uploaded_bytes: i64,
+    pub downloaded_bytes: i64,
+    pub all_time_uploaded: i64,
+    pub all_time_downloaded: i64,
+    pub upload_ratio: f64,
+    pub added_date: i64,
+    pub last_seen_ms: i64,
+    pub active: bool,
+    pub compound_id: Option<String>,
+    pub rate_upload: i64,
+    pub rate_download: i64,
+    /// `"tv"` | `"movie"` | `"music"` | `"unknown"` -- see `normalize_media_type`.
+    pub media_type: String,
+}
+
+/// Queries top torrents from SQLite for `period` and enriches them with live `FetcherPool`
+/// status (active flag, compound_id, live transfer speeds) and `arr_grabs` media type.
+/// If the transfer tracking table is empty (e.g. first run right after startup), seeds it
+/// once from the pool's current torrents before querying.
+pub async fn compute_top_torrents(
+    pool: &FetcherPool,
+    db: &Database,
+    period: TopTorrentsPeriod,
+    sort: TopTorrentsSort,
+    limit: usize,
+) -> anyhow::Result<Vec<TopTorrentEntry>> {
+    let torrents = pool.get_torrents(None, None, None);
+    let mut rows = db.query_top_torrents_async(period, sort, limit).await?;
+    if rows.is_empty() && !torrents.is_empty() {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let db_clone = db.clone();
+        let torrents_clone = torrents.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if !db_clone.has_torrent_transfer_totals().unwrap_or(true) {
+                let _ = db_clone.record_torrent_transfer_samples(now_ms, &torrents_clone);
+            }
+        })
+        .await;
+        rows = db.query_top_torrents_async(period, sort, limit).await?;
+    }
+
+    let grab_map = db.get_arr_grabs_lookup_map();
+    let mut live_map: HashMap<(String, String), &UnifiedTorrent> = HashMap::with_capacity(torrents.len());
+    for t in &torrents {
+        live_map.insert((t.hash_string.to_lowercase(), t.node.clone()), t);
+    }
+
+    Ok(rows
+        .into_iter()
+        .map(|mut entry| {
+            let key = (entry.hash_string.to_lowercase(), entry.node.clone());
+            if let Some(live) = live_map.get(&key) {
+                entry.active = true;
+                entry.compound_id = Some(live.compound_id.clone());
+                entry.rate_upload = live.rate_upload;
+                entry.rate_download = live.rate_download;
+            }
+            let grab = grab_map
+                .get(&key.0)
+                .or_else(|| grab_map.get(&entry.name.to_lowercase()));
+            entry.media_type = normalize_media_type(grab.map(|g| g.item_type.as_str())).to_string();
+            entry
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fetcher_core::models::Torrent;
+
+    fn make_torrent(
+        node: &str,
+        hash: &str,
+        name: &str,
+        uploaded_ever: i64,
+        downloaded_ever: i64,
+        added_date: i64,
+    ) -> UnifiedTorrent {
+        let upload_ratio = uploaded_ever as f64 / downloaded_ever.max(1) as f64;
+        let raw: Torrent = serde_json::from_value(serde_json::json!({
+            "id": 1i64,
+            "name": name,
+            "hashString": hash,
+            "uploadedEver": uploaded_ever,
+            "downloadedEver": downloaded_ever,
+            "uploadRatio": upload_ratio,
+            "totalSize": 1_000_000_000i64,
+            "addedDate": added_date,
+        }))
+        .unwrap();
+        UnifiedTorrent::from_torrent(node, raw)
+    }
+
+    #[test]
+    fn top_torrents_tracks_day_week_month_and_all_time() {
+        let db = Database::init(":memory:", None).unwrap();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_secs = now_ms / 1000;
+
+        // 1. Old torrent added 60 days ago with 500 GB all-time upload, but 0 new upload today.
+        // 2. Weekly torrent added 4 days ago with 50 GB upload.
+        // 3. Daily torrent added 2 hours ago with 10 GB upload.
+        let t_old = make_torrent("node-a", "aaaa", "Old Archive", 500_000, 100_000, now_secs - 60 * 86400);
+        let t_week = make_torrent("node-a", "bbbb", "Weekly Release", 50_000, 25_000, now_secs - 4 * 86400);
+        let t_day = make_torrent("node-b", "cccc", "Daily Hot", 10_000, 5_000, now_secs - 2 * 3600);
+
+        db.record_torrent_transfer_samples(now_ms, &[t_old.clone(), t_week.clone(), t_day.clone()])
+            .unwrap();
+
+        // Day window should only show Daily Hot
+        let day = db.query_top_torrents(TopTorrentsPeriod::Day, TopTorrentsSort::Uploaded, 10).unwrap();
+        assert_eq!(day.len(), 1);
+        assert_eq!(day[0].hash_string, "cccc");
+        assert_eq!(day[0].uploaded_bytes, 10_000);
+
+        // Week window should show Weekly Release then Daily Hot
+        let week = db.query_top_torrents(TopTorrentsPeriod::Week, TopTorrentsSort::Uploaded, 10).unwrap();
+        assert_eq!(week.len(), 2);
+        assert_eq!(week[0].hash_string, "bbbb");
+        assert_eq!(week[1].hash_string, "cccc");
+
+        // All time should show Old Archive first
+        let all = db.query_top_torrents(TopTorrentsPeriod::All, TopTorrentsSort::Uploaded, 10).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].hash_string, "aaaa");
+        assert_eq!(all[0].uploaded_bytes, 500_000);
+
+        // Now Old Archive uploads +20,000 bytes in the current tick: it enters Day with 20,000
+        // (only today's delta, not 520,000), while All Time reflects 520,000.
+        let t_old_updated = make_torrent("node-a", "aaaa", "Old Archive", 520_000, 100_000, now_secs - 60 * 86400);
+        db.record_torrent_transfer_samples(now_ms + 60_000, &[t_old_updated, t_week, t_day])
+            .unwrap();
+
+        let day_after = db.query_top_torrents(TopTorrentsPeriod::Day, TopTorrentsSort::Uploaded, 10).unwrap();
+        assert_eq!(day_after[0].hash_string, "aaaa");
+        assert_eq!(day_after[0].uploaded_bytes, 20_000);
+        assert_eq!(day_after[0].all_time_uploaded, 520_000);
+
+        let all_after = db.query_top_torrents(TopTorrentsPeriod::All, TopTorrentsSort::Uploaded, 10).unwrap();
+        assert_eq!(all_after[0].hash_string, "aaaa");
+        assert_eq!(all_after[0].uploaded_bytes, 520_000);
+    }
+
+    #[test]
+    fn top_torrents_handles_client_counter_reset() {
+        let db = Database::init(":memory:", None).unwrap();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_secs = now_ms / 1000;
+
+        let t1 = make_torrent("node-a", "dddd", "Reset Test", 10_000, 5_000, now_secs - 3600);
+        db.record_torrent_transfer_samples(now_ms, &[t1]).unwrap();
+
+        // Client restarted/re-added torrent with counter reset to 3,000
+        let t1_reset = make_torrent("node-a", "dddd", "Reset Test", 3_000, 1_000, now_secs - 3600);
+        db.record_torrent_transfer_samples(now_ms + 60_000, &[t1_reset]).unwrap();
+
+        let all = db.query_top_torrents(TopTorrentsPeriod::All, TopTorrentsSort::Uploaded, 10).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].uploaded_bytes, 13_000);
+    }
+}

@@ -1,5 +1,5 @@
 // web/src/components/TorrentTable.tsx
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Play,
   Pause,
@@ -17,12 +17,16 @@ import {
   Film,
   RotateCcw,
   Zap,
+  Search,
+  X,
 } from 'lucide-react';
 import { TorrentStatus, UnifiedTorrent } from '../types';
 import { parseMediaRelease, getEffectivePoster, getPosterPlaceholder } from '../utils/mediaParser';
 
 interface TorrentTableProps {
   torrents: UnifiedTorrent[];
+  search?: string;
+  onSearchChange?: (search: string) => void;
   selectedIds: Set<string>;
   onToggleSelect: (compoundId: string) => void;
   onSelectAll: (select: boolean) => void;
@@ -151,6 +155,8 @@ const TorrentRow: React.FC<TorrentRowProps> = React.memo(function TorrentRow({
             <img
               src={posterSrc}
               alt={mediaInfo.cleanTitle || t.name}
+              loading="lazy"
+              decoding="async"
               className="w-full h-full object-cover"
               referrerPolicy="no-referrer"
               onError={(e) => {
@@ -325,6 +331,8 @@ const TorrentRow: React.FC<TorrentRowProps> = React.memo(function TorrentRow({
 
 export const TorrentTable: React.FC<TorrentTableProps> = ({
   torrents,
+  search = '',
+  onSearchChange,
   selectedIds,
   onToggleSelect,
   onSelectAll,
@@ -335,6 +343,9 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
 }) => {
   const [sortField, setSortField] = useState<keyof UnifiedTorrent>('added_date');
   const [sortAsc, setSortAsc] = useState(false);
+  const [visibleCount, setVisibleCount] = useState(100);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const sentinelRef = useRef<HTMLTableRowElement>(null);
 
   const handleSort = (field: keyof UnifiedTorrent) => {
     if (sortField === field) {
@@ -372,10 +383,66 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
     });
   }, [torrents, sortField, sortAsc]);
 
+  // Reset window size when search changes so filtered results start snappy from the top.
+  useEffect(() => {
+    setVisibleCount(100);
+  }, [search]);
+
+  // Incrementally render 100 rows at a time as the user scrolls to keep large lists (500-2000+) fast.
+  useEffect(() => {
+    const sentinel = sentinelRef.current;
+    const root = scrollContainerRef.current;
+    if (!sentinel || !root || visibleCount >= sortedTorrents.length) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) {
+          setVisibleCount((prev) => Math.min(prev + 100, sortedTorrents.length));
+        }
+      },
+      { root, rootMargin: '250px' }
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [visibleCount, sortedTorrents.length]);
+
+  const visibleTorrents = useMemo(
+    () => sortedTorrents.slice(0, visibleCount),
+    [sortedTorrents, visibleCount]
+  );
+
   const allSelected = sortedTorrents.length > 0 && selectedIds.size === sortedTorrents.length;
 
   return (
-    <div className="flex-1 overflow-auto bg-slate-900 border-t border-slate-800">
+    <div className="flex-1 flex flex-col overflow-hidden bg-slate-900 border-t border-slate-800">
+      {onSearchChange && (
+        <div className="flex items-center justify-between gap-3 px-4 py-2.5 bg-slate-950/60 border-b border-slate-800/80">
+          <div className="relative flex-1 max-w-md">
+            <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400 pointer-events-none" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => onSearchChange(e.target.value)}
+              placeholder="Filter fetchers, hashes, trackers..."
+              className="w-full rounded-lg border border-slate-800 bg-slate-900/90 py-1.5 pl-9 pr-8 text-sm text-slate-200 placeholder-slate-500 focus:border-brand-500 focus:outline-none focus:ring-1 focus:ring-brand-500"
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => onSearchChange('')}
+                className="absolute right-2.5 top-2 text-slate-400 hover:text-slate-200 cursor-pointer"
+                title="Clear filter"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            )}
+          </div>
+          <span className="text-xs font-mono text-slate-500">
+            Showing {visibleTorrents.length} of {sortedTorrents.length}
+          </span>
+        </div>
+      )}
+      <div ref={scrollContainerRef} className="flex-1 overflow-auto">
       <table className="w-full text-left text-sm text-slate-300 border-collapse">
         <thead className="sticky top-0 bg-slate-950/95 backdrop-blur z-10 text-xs font-semibold uppercase tracking-wider text-slate-400 border-b border-slate-800 select-none">
           <tr>
@@ -441,21 +508,37 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
               </td>
             </tr>
           ) : (
-            sortedTorrents.map((t) => (
-              <TorrentRow
-                key={t.compound_id}
-                t={t}
-                isSelected={selectedIds.has(t.compound_id)}
-                onToggleSelect={onToggleSelect}
-                onStart={onStart}
-                onStop={onStop}
-                onDelete={onDelete}
-                onViewDetails={onViewDetails}
-              />
-            ))
+            <>
+              {visibleTorrents.map((t) => (
+                <TorrentRow
+                  key={t.compound_id}
+                  t={t}
+                  isSelected={selectedIds.has(t.compound_id)}
+                  onToggleSelect={onToggleSelect}
+                  onStart={onStart}
+                  onStop={onStop}
+                  onDelete={onDelete}
+                  onViewDetails={onViewDetails}
+                />
+              ))}
+              {visibleCount < sortedTorrents.length && (
+                <tr ref={sentinelRef}>
+                  <td colSpan={10} className="py-4 text-center">
+                    <button
+                      type="button"
+                      onClick={() => setVisibleCount((prev) => Math.min(prev + 100, sortedTorrents.length))}
+                      className="rounded-lg border border-slate-700 bg-slate-800/80 px-4 py-1.5 text-xs font-semibold text-slate-300 hover:bg-slate-800 cursor-pointer"
+                    >
+                      Show more ({sortedTorrents.length - visibleCount} remaining)
+                    </button>
+                  </td>
+                </tr>
+              )}
+            </>
           )}
         </tbody>
       </table>
+      </div>
     </div>
   );
 };

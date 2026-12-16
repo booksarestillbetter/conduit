@@ -697,10 +697,15 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   {item.poster_url ? (
                     <div className="w-10 h-14 rounded-lg overflow-hidden bg-slate-950 border border-slate-800 shrink-0 shadow-sm">
                       <img
-                        src={item.poster_url}
+                        src={
+                          item.poster_url.startsWith('http://') || item.poster_url.startsWith('https://')
+                            ? `/api/posters?url=${encodeURIComponent(item.poster_url)}`
+                            : item.poster_url
+                        }
                         alt={item.title || item.release_title}
+                        loading="lazy"
+                        decoding="async"
                         className="w-full h-full object-cover"
-                        referrerPolicy="no-referrer"
                       />
                     </div>
                   ) : (

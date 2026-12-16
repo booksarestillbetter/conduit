@@ -54,7 +54,7 @@ pub async fn get_node_capabilities(
     summary = "Get fetcher daemon session settings",
     description = "Queries the remote fetcher daemon (Transmission, qBittorrent, or Deluge RPC — not supported on Synapse) for session settings (speed limits, alt-speeds, peer limits, dirs).",
     params(
-        ("name" = String, Path, description = "Configured node name (e.g. 'idyll')")
+        ("name" = String, Path, description = "Configured node name (e.g. 'seedbox')")
     ),
     responses(
         (status = 200, description = "Daemon session settings dictionary"),

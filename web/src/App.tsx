@@ -19,6 +19,7 @@ const EventsLog = React.lazy(() => import('./pages/EventsLog').then((m) => ({ de
 const Docs = React.lazy(() => import('./pages/Docs').then((m) => ({ default: m.Docs })));
 const PipelineBrowserLazy = React.lazy(() => import('./pages/PipelineBrowser').then((m) => ({ default: m.PipelineBrowser })));
 const StatsLazy = React.lazy(() => import('./pages/Stats').then((m) => ({ default: m.Stats })));
+const DaemonSettingsLazy = React.lazy(() => import('./pages/DaemonSettings').then((m) => ({ default: m.DaemonSettings })));
 
 const PageLoadingFallback: React.FC = () => (
   <div className="flex-1 flex items-center justify-center p-12 text-slate-500">
@@ -354,6 +355,7 @@ export const App: React.FC = () => {
   const isPipelineView = currentRoute.startsWith('/pipeline');
   const isArchiveView = currentRoute.startsWith('/archive');
   const isDashboardView = currentRoute === '/' || currentRoute.startsWith('/dashboard');
+  const isFetcherSettingsView = currentRoute.startsWith('/fetcher-settings');
   const isSettingsView = currentRoute.startsWith('/settings');
   const isLogsView = currentRoute.startsWith('/logs');
   const isDocsView = currentRoute.startsWith('/docs');
@@ -362,10 +364,6 @@ export const App: React.FC = () => {
     <div className="dark flex flex-col h-screen overflow-hidden bg-slate-950 text-slate-100">
       <Navbar
         stats={stats}
-        activeNode={activeNode}
-        onNodeChange={handleNodeSelect}
-        search={search}
-        onSearchChange={setSearch}
         user={user}
         onLogout={handleLogout}
         onOpenAddModal={() => setIsAddModalOpen(true)}
@@ -412,6 +410,8 @@ export const App: React.FC = () => {
           {isFetchersView && (
             <TorrentTable
               torrents={torrents}
+              search={search}
+              onSearchChange={setSearch}
               selectedIds={selectedIds}
               onToggleSelect={handleToggleSelect}
               onSelectAll={handleSelectAll}
@@ -424,7 +424,7 @@ export const App: React.FC = () => {
 
           {isArchiveView && <ArchivedGrabsView zone={activeZone === 'all' ? undefined : activeZone} />}
 
-          {(isPipelineView || isSettingsView || isLogsView || isDocsView || isStatsView) && (
+          {(isPipelineView || isFetcherSettingsView || isSettingsView || isLogsView || isDocsView || isStatsView) && (
             <React.Suspense fallback={<PageLoadingFallback />}>
               {isPipelineView && (
                 <PipelineBrowserLazy
@@ -433,6 +433,7 @@ export const App: React.FC = () => {
                   zone={activeZone === 'all' ? undefined : activeZone}
                 />
               )}
+              {isFetcherSettingsView && <DaemonSettingsLazy />}
               {isSettingsView && <Settings />}
               {isLogsView && <EventsLog recentEvents={recentEvents} />}
               {isDocsView && <Docs />}

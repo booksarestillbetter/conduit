@@ -129,6 +129,7 @@ message TrackerStatus {
   int64 next_announce_in = 5;
   optional string failure_reason = 6;
   bool is_circuit_broken = 7;
+  optional int64 last_announce_time = 10;
 }
 
 message FileProgress {

@@ -24,6 +24,8 @@ export interface TrackerStat {
   lastAnnounceSucceeded: boolean;
   last_announce_result: string;
   isBackup: boolean;
+  lastAnnounceTime?: number | null;
+  nextAnnounceTime?: number | null;
 }
 
 export interface TorrentFile {
@@ -66,6 +68,12 @@ export interface UnifiedTorrent {
   is_circuit_broken?: boolean;
   circuit_breaker_reason?: string;
   is_canary_probe?: boolean;
+  category?: string;
+  tags?: string[];
+  seed_ratio_limit?: number;
+  seed_time_limit_secs?: number;
+  super_seeding?: boolean;
+  first_last_piece_priority?: boolean;
 }
 
 export interface NodeStats {
@@ -946,4 +954,26 @@ export interface StatsSnapshot {
 export interface PeerClientSnapshot {
   time: number;
   by_client: PeerClientBreakdown[];
+}
+
+export type TopTorrentsPeriod = 'day' | 'week' | 'month' | 'all';
+export type TopTorrentsSort = 'uploaded' | 'downloaded' | 'ratio';
+
+export interface TopTorrentEntry {
+  hash_string: string;
+  node: string;
+  name: string;
+  total_size: number;
+  uploaded_bytes: number;
+  downloaded_bytes: number;
+  all_time_uploaded: number;
+  all_time_downloaded: number;
+  upload_ratio: number;
+  added_date: number;
+  last_seen_ms: number;
+  active: boolean;
+  compound_id?: string | null;
+  rate_upload: number;
+  rate_download: number;
+  media_type: 'tv' | 'movie' | 'music' | 'unknown';
 }

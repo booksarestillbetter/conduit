@@ -1,7 +1,7 @@
 // src/api/stats_routes.rs
 use crate::auth::{AppState, RequireRead};
 use crate::db::Database;
-use crate::stats::{self, PeerClientSnapshot, StatsSnapshot};
+use crate::stats::{self, PeerClientSnapshot, StatsSnapshot, TopTorrentEntry, TopTorrentsPeriod, TopTorrentsSort};
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::Json;
@@ -74,4 +74,40 @@ pub async fn get_peer_client_history(
     let since_ms = chrono::Utc::now().timestamp_millis() - hours * 3600 * 1000;
     let history = db.list_peer_client_history_async(since_ms).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(history))
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct TopTorrentsQueryParams {
+    /// Timeframe window: `"day"` (24h), `"week"` (7d), `"month"` (30d), or `"all"` (all time).
+    pub period: Option<String>,
+    /// Sort metric: `"uploaded"`, `"downloaded"`, or `"ratio"`.
+    pub sort: Option<String>,
+    /// Maximum number of entries to return, clamped to [1, 100]. Defaults to 15.
+    pub limit: Option<usize>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/stats/top-torrents",
+    tag = "Stats",
+    summary = "Get top torrents by transfer volume or ratio",
+    description = "Returns the top torrents over the last 24h (day), 7d (week), 30d (month), or all time, ranked by uploaded bytes, downloaded bytes, or share ratio.",
+    params(TopTorrentsQueryParams),
+    responses(
+        (status = 200, description = "Top torrents list", body = [TopTorrentEntry]),
+        (status = 401, description = "Unauthorized")
+    )
+)]
+pub async fn get_top_torrents(
+    _auth: RequireRead,
+    State(state): State<AppState>,
+    Query(params): Query<TopTorrentsQueryParams>,
+) -> Result<Json<Vec<TopTorrentEntry>>, StatusCode> {
+    let period = TopTorrentsPeriod::from_str_opt(params.period.as_deref());
+    let sort = TopTorrentsSort::from_str_opt(params.sort.as_deref());
+    let limit = params.limit.unwrap_or(15).clamp(1, 100);
+    let entries = stats::compute_top_torrents(&state.fetcher_pool, &state.db, period, sort, limit)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(entries))
 }

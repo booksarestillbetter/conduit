@@ -160,6 +160,12 @@ impl SynapseClient {
             sequential_download: false,
             pieces: None,
             availability: None,
+            category: s.category,
+            tags: s.tags,
+            seed_ratio_limit: s.seed_ratio_limit,
+            seed_time_limit_secs: s.seed_time_limit_secs.map(|v| v as i64),
+            super_seeding: s.super_seeding,
+            first_last_piece_priority: s.first_last_piece_priority,
         }
     }
 
@@ -562,6 +568,72 @@ impl TorrentClientTrait for SynapseClient {
             .map_err(|e| rpc_error(e, "tracker replacement"))?;
         command_ok(resp, "ReplaceTrackers")
     }
+
+    async fn set_super_seeding(&self, ids: &[i64], enabled: bool) -> anyhow::Result<()> {
+        let hashes = self.resolve_hashes(ids)?;
+        let resp = self
+            .client
+            .set_super_seeding(&hashes, enabled)
+            .await
+            .map_err(|e| rpc_error(e, "super-seeding"))?;
+        command_ok(resp, "SetSuperSeeding")
+    }
+
+    async fn set_first_last_piece_priority(&self, ids: &[i64], enabled: bool) -> anyhow::Result<()> {
+        let hashes = self.resolve_hashes(ids)?;
+        let resp = self
+            .client
+            .set_first_last_piece_priority(&hashes, enabled)
+            .await
+            .map_err(|e| rpc_error(e, "first/last piece priority"))?;
+        command_ok(resp, "SetFirstLastPiecePriority")
+    }
+
+    async fn update_torrent_metadata(
+        &self,
+        id: i64,
+        patch: fetcher_core::TorrentMetadataPatch,
+    ) -> anyhow::Result<fetcher_core::TorrentMetadata> {
+        let hashes = self.resolve_hashes(&[id])?;
+        let hash = hashes.first().ok_or_else(|| anyhow::anyhow!("Torrent not found on node {}", self.config.name))?;
+        let req = proto::v2::UpdateTorrentMetadataRequest {
+            hash: String::new(), // overwritten by `SynapseClient::update_torrent_metadata`
+            category: patch.category.map(|c| c.unwrap_or_default()),
+            tags: patch.tags.map(|tags| proto::v2::TagsPatch { tags }),
+            seed_ratio_limit: patch.seed_ratio_limit.map(|v| proto::v2::OptionalDouble { value: v }),
+            seed_time_limit_secs: patch
+                .seed_time_limit_secs
+                .map(|v| proto::v2::OptionalUint64 { value: v.map(|v| v as u64) }),
+        };
+        let resp = self
+            .client
+            .update_torrent_metadata(hash, req)
+            .await
+            .map_err(|e| rpc_error(e, "metadata update"))?;
+        if !resp.success {
+            anyhow::bail!("UpdateTorrentMetadata failed: {}", resp.error.unwrap_or_default());
+        }
+        Ok(fetcher_core::TorrentMetadata {
+            category: resp.category,
+            tags: resp.tags,
+            seed_ratio_limit: resp.seed_ratio_limit,
+            seed_time_limit_secs: resp.seed_time_limit_secs.map(|v| v as i64),
+        })
+    }
+
+    async fn export_torrent(&self, id: i64) -> anyhow::Result<(String, Vec<u8>)> {
+        let hashes = self.resolve_hashes(&[id])?;
+        let hash = hashes.first().ok_or_else(|| anyhow::anyhow!("Torrent not found on node {}", self.config.name))?;
+        let resp = self
+            .client
+            .export_torrent(hash)
+            .await
+            .map_err(|e| rpc_error(e, "torrent export"))?;
+        if !resp.success {
+            anyhow::bail!("ExportTorrent failed: {}", resp.error.unwrap_or_default());
+        }
+        Ok((resp.filename, resp.torrent_bytes))
+    }
 }
 
 /// Maps the feature names a Synapse daemon lists to what Conduit can offer on that node.
@@ -574,6 +646,10 @@ fn capabilities_from_features(features: &[String]) -> NodeCapabilities {
         reannounce: has("reannounce_v1"),
         replace_trackers: has("replace_trackers_v1"),
         blocklist_update: has("ip_filter_reload_v1"),
+        super_seeding: has("super_seeding_v1"),
+        first_last_piece_priority: has("first_last_piece_priority_v1"),
+        torrent_metadata: has("torrent_metadata_v1"),
+        torrent_export: has("torrent_export_v1"),
         ..NodeCapabilities::baseline(RetrieverClientType::Synapse)
     }
 }
@@ -627,15 +703,33 @@ fn session_json(s: &proto::v2::SessionSettingsResponse) -> serde_json::Value {
     json!({
         "version": "Synapse 2.0 (Rust)",
         "download-dir": s.download_dir,
+        "incomplete-dir": s.incomplete_dir.clone().unwrap_or_default(),
+        "incomplete-dir-enabled": s.incomplete_dir_enabled,
+        "start-added-torrents": s.start_added_torrents,
+        "trash-original-torrent-files": s.trash_original_torrent_files,
         "alt-speed-enabled": s.alt_speed_enabled,
         "alt-speed-down": s.alt_speed_down_bytes / 1024,
         "alt-speed-up": s.alt_speed_up_bytes / 1024,
+        "alt-speed-time-enabled": s.alt_speed_time_enabled,
+        "alt-speed-time-begin": s.alt_speed_time_begin,
+        "alt-speed-time-end": s.alt_speed_time_end,
+        "alt-speed-time-days": s.alt_speed_time_days,
+        "is-alt-speed-active": s.is_alt_speed_active,
         "speed-limit-down": s.download_limit_bytes / 1024,
         "speed-limit-down-enabled": s.download_limit_enabled,
         "speed-limit-up": s.upload_limit_bytes / 1024,
         "speed-limit-up-enabled": s.upload_limit_enabled,
+        "download-queue-enabled": s.download_queue_enabled,
         "download-queue-size": s.download_queue_size,
+        "seed-queue-enabled": s.seed_queue_enabled,
         "seed-queue-size": s.seed_queue_size,
+        "max-active-torrents": s.max_active_torrents,
+        "queue-stalled-enabled": s.queue_stalled_enabled,
+        "queue-stalled-minutes": s.queue_stalled_minutes,
+        "seed-ratio-limited": s.seed_ratio_limited,
+        "seed-ratio-limit": s.seed_ratio_limit,
+        "idle-seeding-limit-enabled": s.idle_seeding_limit_enabled,
+        "idle-seeding-limit": s.idle_seeding_limit_minutes,
         "peer-limit-global": s.max_global_peers,
         "peer-limit-per-torrent": s.max_peers_per_torrent,
         "dht-enabled": s.dht_enabled,
@@ -668,16 +762,37 @@ fn session_update(settings: &serde_json::Value) -> UpdateSessionSettingsRequest 
         alt_speed_enabled: flag("alt-speed-enabled"),
         alt_speed_down_bytes: kib("alt-speed-down"),
         alt_speed_up_bytes: kib("alt-speed-up"),
+        alt_speed_time_enabled: flag("alt-speed-time-enabled"),
+        alt_speed_time_begin: count("alt-speed-time-begin"),
+        alt_speed_time_end: count("alt-speed-time-end"),
+        alt_speed_time_days: count("alt-speed-time-days"),
         download_limit_bytes: kib("speed-limit-down"),
         download_limit_enabled: flag("speed-limit-down-enabled"),
         upload_limit_bytes: kib("speed-limit-up"),
         upload_limit_enabled: flag("speed-limit-up-enabled"),
+        download_queue_enabled: flag("download-queue-enabled"),
+        download_queue_size: count("download-queue-size"),
+        seed_queue_enabled: flag("seed-queue-enabled"),
+        seed_queue_size: count("seed-queue-size"),
+        max_active_torrents: count("max-active-torrents"),
+        queue_stalled_enabled: flag("queue-stalled-enabled"),
+        queue_stalled_minutes: count("queue-stalled-minutes"),
+        seed_ratio_limited: flag("seed-ratio-limited"),
+        seed_ratio_limit: settings.get("seed-ratio-limit").and_then(|v| v.as_f64()),
+        idle_seeding_limit_enabled: flag("idle-seeding-limit-enabled"),
+        idle_seeding_limit_minutes: count("idle-seeding-limit"),
         max_global_peers: count("peer-limit-global"),
         max_peers_per_torrent: count("peer-limit-per-torrent"),
+        peer_port: count("peer-port"),
         dht_enabled: flag("dht-enabled"),
         pex_enabled: flag("pex-enabled"),
         lsd_enabled: flag("lpd-enabled"),
         enable_utp: flag("utp-enabled"),
+        encryption: settings
+            .get("synapse-encryption")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string),
         dht_read_only: flag("synapse-dht-read-only"),
         zeroconf_enabled: flag("synapse-zeroconf"),
         announce_ip: settings
@@ -689,6 +804,13 @@ fn session_update(settings: &serde_json::Value) -> UpdateSessionSettingsRequest 
             .and_then(|v| v.as_str())
             .filter(|d| !d.trim().is_empty())
             .map(str::to_string),
+        incomplete_dir: settings
+            .get("incomplete-dir")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        incomplete_dir_enabled: flag("incomplete-dir-enabled"),
+        start_added_torrents: flag("start-added-torrents"),
+        trash_original_torrent_files: flag("trash-original-torrent-files"),
         ..Default::default()
     }
 }
@@ -710,6 +832,20 @@ mod session_tests {
             dht_read_only: true,
             zeroconf_enabled: true,
             announce_ip: "203.0.113.5".into(),
+            download_queue_enabled: true,
+            download_queue_size: 2,
+            max_active_torrents: 20,
+            encryption: "require_encrypted".into(),
+            alt_speed_time_enabled: true,
+            alt_speed_time_begin: 480,
+            alt_speed_time_end: 1080,
+            alt_speed_time_days: 62,
+            idle_seeding_limit_enabled: true,
+            idle_seeding_limit_minutes: 30,
+            incomplete_dir: Some("/incomplete".into()),
+            incomplete_dir_enabled: true,
+            start_added_torrents: true,
+            trash_original_torrent_files: true,
             ..Default::default()
         };
         let j = session_json(&s);
@@ -717,6 +853,13 @@ mod session_tests {
         assert_eq!(j["peer-limit-global"], 400);
         assert_eq!(j["lpd-enabled"], true);
         assert_eq!(j["synapse-announce-ip"], "203.0.113.5");
+        assert_eq!(j["download-queue-size"], 2);
+        assert_eq!(j["synapse-encryption"], "require_encrypted");
+        assert_eq!(j["alt-speed-time-enabled"], true);
+        assert_eq!(j["alt-speed-time-begin"], 480);
+        assert_eq!(j["idle-seeding-limit"], 30);
+        assert_eq!(j["incomplete-dir"], "/incomplete");
+        assert_eq!(j["start-added-torrents"], true);
         // The UI sends back what it read; the update carries the same values, in bytes.
         let u = session_update(&j);
         assert_eq!(u.download_limit_bytes, Some(5 * 1024));
@@ -727,6 +870,20 @@ mod session_tests {
         assert_eq!(u.zeroconf_enabled, Some(true));
         assert_eq!(u.announce_ip.as_deref(), Some("203.0.113.5"));
         assert_eq!(u.download_dir.as_deref(), Some("/data"));
+        assert_eq!(u.download_queue_enabled, Some(true));
+        assert_eq!(u.download_queue_size, Some(2));
+        assert_eq!(u.max_active_torrents, Some(20));
+        assert_eq!(u.encryption.as_deref(), Some("require_encrypted"));
+        assert_eq!(u.alt_speed_time_enabled, Some(true));
+        assert_eq!(u.alt_speed_time_begin, Some(480));
+        assert_eq!(u.alt_speed_time_end, Some(1080));
+        assert_eq!(u.alt_speed_time_days, Some(62));
+        assert_eq!(u.idle_seeding_limit_enabled, Some(true));
+        assert_eq!(u.idle_seeding_limit_minutes, Some(30));
+        assert_eq!(u.incomplete_dir.as_deref(), Some("/incomplete"));
+        assert_eq!(u.incomplete_dir_enabled, Some(true));
+        assert_eq!(u.start_added_torrents, Some(true));
+        assert_eq!(u.trash_original_torrent_files, Some(true));
     }
 
     #[test]

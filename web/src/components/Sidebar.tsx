@@ -90,6 +90,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const mainNav = [
     { path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { path: '/fetchers', label: 'Fetchers', icon: Layers },
+    { path: '/fetcher-settings', label: 'Fetcher Settings', icon: SlidersHorizontal },
     { path: '/stats', label: 'Stats', icon: BarChart3 },
     { path: '/pipeline', label: "🐕 Conduit Pipeline", icon: Compass },
     { path: '/archive', label: 'Ghost Archive', icon: Ghost },
