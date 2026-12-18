@@ -823,6 +823,10 @@ Added in 0.8.0. `sonarr_inbound`/`radarr_inbound`/`lidarr_inbound` all accept an
   itself stays global-only (unchanged wire contract) — the Dashboard polls the zone-scoped REST
   endpoint directly (also every 30s) while a specific zone is selected, rather than a per-zone
   push being added to the WS protocol.
+- **IDs never cross zones**: `movieId`/`seriesId`/`albumId` are numbered per instance, so lookups,
+  merges and deletes only consider grabs with the same `zone_id`, and anything sent back to an
+  instance (re-search, release search, MediaReplacer) goes through `AppConfig::arr_for_zone`. A zone
+  without its own instance uses the global one; a zone that no longer exists uses none.
 
 ---
 

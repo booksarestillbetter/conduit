@@ -115,7 +115,7 @@ export const App: React.FC = () => {
   }, [activeZone, zones]);
 
   // Telemetry & WebSocket Hook
-  const { stats, torrents, statusCounts, trackerCounts, isConnected, pipelineItems, recentEvents, arrStats, engines } = useTelemetry(activeNode, search, statusFilter, trackerFilter, activeZoneNodeNames);
+  const { stats, torrents, statusCounts, pendingFetches, trackerCounts, isConnected, pipelineItems, recentEvents, arrStats, engines } = useTelemetry(activeNode, search, statusFilter, trackerFilter, activeZoneNodeNames);
 
   useEffect(() => {
     checkInitialState();
@@ -324,6 +324,14 @@ export const App: React.FC = () => {
     }
   };
 
+  // Clears the other filters so the list matches the dashboard's count.
+  const handleViewPending = () => {
+    setSearch('');
+    setTrackerFilter('all');
+    setStatusFilter('pending');
+    handleNodeSelect('all');
+  };
+
   if (loadingAuth) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-slate-950 text-slate-400">
@@ -404,6 +412,8 @@ export const App: React.FC = () => {
               zone={activeZone === 'all' ? undefined : activeZone}
               onNavigate={navigate}
               onViewDetails={(id) => setInspectCompoundId(id)}
+              pendingFetches={pendingFetches}
+              onViewPending={handleViewPending}
             />
           )}
 

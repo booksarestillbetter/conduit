@@ -31,6 +31,7 @@ async fn test_lidarr_webhook_lifecycle_and_classifier_routing() {
         api_key: "lidarr_secret_key".to_string(),
         base_path: Some("/music".to_string()),
         version: 1,
+        ..Default::default()
     });
     config.queue_routing.queues.insert("music".to_string(), QueueTargetConfig {
         directory: "/media/queue/musicQueue".to_string(),

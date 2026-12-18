@@ -1,4 +1,5 @@
 // web/src/hooks/useTelemetry.ts
+import { pendingState, summarizePending } from '../utils/pendingFetches';
 import { useEffect, useState, useRef, useMemo } from 'react';
 import { AggregateStats, UnifiedTorrent, ArrGrabRecord, EventLogRecord, ArrStats, EngineStatus } from '../types';
 import { fetchStats, fetchTorrents, fetchWsTicket, fetchPipelineItems, fetchEvents, fetchArrStats, fetchEngineHealth } from '../services/api';
@@ -318,8 +319,15 @@ export function useTelemetry(
       paused: nodeTorrents.filter((t) => t.status === 'stopped').length,
       checking: nodeTorrents.filter((t) => t.status === 'checking' || t.status === 'checkwait').length,
       error: nodeTorrents.filter((t) => t.status === 'error' || t.error > 0).length,
+      pending: nodeTorrents.filter((t) => pendingState(t) !== null).length,
     };
   }, [allTorrents, activeNode, trackerFilter, activeZoneNodeNames]);
+
+  // Unfinished fetches for the dashboard: follows the active zone, but not the Fetchers page filters
+  const pendingFetches = useMemo(
+    () => summarizePending(activeZoneNodeNames ? allTorrents.filter((t) => activeZoneNodeNames.includes(t.node)) : allTorrents),
+    [allTorrents, activeZoneNodeNames],
+  );
 
   // Compute tracker counts across all node-filtered torrents
   const trackerCounts = useMemo(() => {
@@ -362,6 +370,7 @@ export function useTelemetry(
 
     if (statusFilter && statusFilter !== 'all') {
       list = list.filter((t) => {
+        if (statusFilter === 'pending') return pendingState(t) !== null;
         if (statusFilter === 'downloading') return t.status === 'downloading';
         if (statusFilter === 'seeding') return t.status === 'seeding';
         if (statusFilter === 'queued') return t.status === 'queued' || t.status === 'queuedseed' || t.status === 'checkwait';
@@ -393,5 +402,5 @@ export function useTelemetry(
     return list;
   }, [allTorrents, activeNode, search, statusFilter, trackerFilter, activeZoneNodeNames]);
 
-  return { stats, torrents, allTorrents, statusCounts, trackerCounts, isConnected, pipelineItems, recentEvents, arrStats, engines };
+  return { stats, torrents, allTorrents, statusCounts, pendingFetches, trackerCounts, isConnected, pipelineItems, recentEvents, arrStats, engines };
 }

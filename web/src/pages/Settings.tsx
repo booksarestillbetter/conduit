@@ -4,7 +4,6 @@ import {
   FolderSync,
   Tv,
   Film,
-  Music,
   Bell,
   Sliders,
   Key,
@@ -24,8 +23,6 @@ import {
   Sparkles,
   Terminal,
   Cpu,
-  ChevronDown,
-  ChevronRight,
   Copy,
   Check,
   FileCode,
@@ -46,8 +43,6 @@ import {
   fetchTokens,
   createToken,
   deleteToken,
-  testArrConnection,
-  triggerArrSyncNow,
   fetchNodeSession,
   updateNodeSession,
   testNodePort,
@@ -59,8 +54,9 @@ import {
   addOAuthPlexServer,
   PlexDiscoveredServer,
   testTraktConnection,
-  startTraktPkce,
-  exchangeTraktPkce,
+  startTraktDeviceLogin,
+  pollTraktDeviceLogin,
+  type TraktDeviceLogin,
   sendTestNotification,
   testPipelineRegex,
   classifyFile,
@@ -77,9 +73,10 @@ import {
   deleteUserAccount,
   runOffsiteBackupNow,
 } from '../services/api';
+import { ArrInstances, ARR_APPS, arrSettingsKey, removeArrInstance, type AddArrRequest } from '../components/ArrInstances';
 import { useNodeCapabilities } from '../hooks/useNodeCapabilities';
 import { useServerVersion } from '../hooks/useServerVersion';
-import { AppConfig, ApiTokenRecord, ArrNodeConfig, ZoneConfig, ClassifyFileResponse, TransmissionNodeConfig, RemoteSyncFolderMapping, PlexScrobbleRecord, OmbiRequestRecord, NotificationChannel, NotificationTarget, NOTIFICATION_CATEGORIES, TrackerCircuitBreakerConfig, UserRecord } from '../types';
+import { AppConfig, ApiTokenRecord, ZoneConfig, ClassifyFileResponse, TransmissionNodeConfig, RemoteSyncFolderMapping, PlexScrobbleRecord, OmbiRequestRecord, NotificationChannel, NotificationTarget, NOTIFICATION_CATEGORIES, TrackerCircuitBreakerConfig, UserRecord } from '../types';
 
 const DEFAULT_TRACKER_CB_CONFIG: TrackerCircuitBreakerConfig = {
   enabled: true,
@@ -105,20 +102,9 @@ export const Settings: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
 
-  // Arr Connection Testing & Visibility States
-  const [showSonarrReplicas, setShowSonarrReplicas] = useState(false);
-  const [showRadarrReplicas, setShowRadarrReplicas] = useState(false);
-  const [showLidarrReplicas, setShowLidarrReplicas] = useState(false);
-  const [testingSonarrMaster, setTestingSonarrMaster] = useState(false);
-  const [sonarrMasterStatus, setSonarrMasterStatus] = useState<string | null>(null);
-  const [testingRadarrMaster, setTestingRadarrMaster] = useState(false);
-  const [radarrMasterStatus, setRadarrMasterStatus] = useState<string | null>(null);
-  const [testingLidarrMaster, setTestingLidarrMaster] = useState(false);
-  const [lidarrMasterStatus, setLidarrMasterStatus] = useState<string | null>(null);
-  const [copiedLidarrWebhook, setCopiedLidarrWebhook] = useState(false);
-  const [copiedSonarrWebhook, setCopiedSonarrWebhook] = useState(false);
-  const [copiedRadarrWebhook, setCopiedRadarrWebhook] = useState(false);
-  const [syncingArr, setSyncingArr] = useState<string | null>(null);
+  // Arr tab: last saved state (to flag unsaved edits) and the "Add Instance" box.
+  const [savedArr, setSavedArr] = useState('');
+  const [addingArr, setAddingArr] = useState<AddArrRequest | null>(null);
 
   // Plex & Trakt States
   const [testingPlexIdx, setTestingPlexIdx] = useState<number | null>(null);
@@ -136,9 +122,7 @@ export const Settings: React.FC = () => {
   const [selectedConnectionUri, setSelectedConnectionUri] = useState<Record<number, string>>({});
   const [testingTrakt, setTestingTrakt] = useState(false);
   const [traktStatus, setTraktStatus] = useState<string | null>(null);
-  const [traktPkceState, setTraktPkceState] = useState<{ state: string; authorizeUrl: string } | null>(null);
-  const [traktPkceCode, setTraktPkceCode] = useState('');
-  const [exchangingTraktPkce, setExchangingTraktPkce] = useState(false);
+  const [traktLogin, setTraktLogin] = useState<TraktDeviceLogin | null>(null);
 
   // Plex & Ombi Inbound Webhook States
   const [scrobbles, setScrobbles] = useState<PlexScrobbleRecord[]>([]);
@@ -248,13 +232,8 @@ export const Settings: React.FC = () => {
     try {
       const [cfg, toks] = await Promise.all([fetchSettings(), fetchTokens().catch(() => [])]);
       setConfig(cfg);
+      setSavedArr(arrSettingsKey(cfg));
       setTokens(toks);
-      if ((cfg?.sonarr?.replicas?.length ?? 0) > 0 || (cfg?.sonarr?.slaves?.length ?? 0) > 0) {
-        setShowSonarrReplicas(true);
-      }
-      if ((cfg?.radarr?.replicas?.length ?? 0) > 0 || (cfg?.radarr?.slaves?.length ?? 0) > 0) {
-        setShowRadarrReplicas(true);
-      }
     } catch (e: any) {
       // Previously uncaught: a failed fetchSettings() left config as null forever with the
       // "Loading settings..." message stuck on screen and no way to retry short of a full reload.
@@ -264,77 +243,22 @@ export const Settings: React.FC = () => {
     }
   };
 
-  const handleSave = async () => {
-    if (!config) return;
+  const handleSave = async (): Promise<boolean> => {
+    if (!config) return false;
     setSaving(true);
     setStatusMsg('');
     try {
       await saveSettings(config);
+      setSavedArr(arrSettingsKey(config));
       window.dispatchEvent(new Event('settings-saved'));
       setStatusMsg('Configuration saved successfully!');
       setTimeout(() => setStatusMsg(''), 3000);
+      return true;
     } catch (e: any) {
       setStatusMsg(`Error: ${e.message}`);
+      return false;
     } finally {
       setSaving(false);
-    }
-  };
-
-  // Arr Test Connections
-  const handleTestSonarrPrimary = async () => {
-    const primary = config?.sonarr.primary || config?.sonarr.master;
-    if (!primary) return;
-    setTestingSonarrMaster(true);
-    setSonarrMasterStatus(null);
-    try {
-      const res = await testArrConnection('sonarr', primary.base_url, primary.api_key);
-      setSonarrMasterStatus(res.success ? `Connected! v${res.app_version || '3.x/4.x'}` : `Failed: ${res.message}`);
-    } catch (e: any) {
-      setSonarrMasterStatus(`Error: ${e.message}`);
-    } finally {
-      setTestingSonarrMaster(false);
-    }
-  };
-
-  const handleTestRadarrPrimary = async () => {
-    const primary = config?.radarr.primary || config?.radarr.master;
-    if (!primary) return;
-    setTestingRadarrMaster(true);
-    setRadarrMasterStatus(null);
-    try {
-      const res = await testArrConnection('radarr', primary.base_url, primary.api_key);
-      setRadarrMasterStatus(res.success ? `Connected! v${res.app_version || '4.x/5.x'}` : `Failed: ${res.message}`);
-    } catch (e: any) {
-      setRadarrMasterStatus(`Error: ${e.message}`);
-    } finally {
-      setTestingRadarrMaster(false);
-    }
-  };
-
-  const handleTestLidarrPrimary = async () => {
-    const primary = config?.lidarr.primary || config?.lidarr.master;
-    if (!primary) return;
-    setTestingLidarrMaster(true);
-    setLidarrMasterStatus(null);
-    try {
-      const res = await testArrConnection('lidarr', primary.base_url, primary.api_key);
-      setLidarrMasterStatus(res.success ? `Connected! v${res.app_version || '1.x/2.x'}` : `Failed: ${res.message}`);
-    } catch (e: any) {
-      setLidarrMasterStatus(`Error: ${e.message}`);
-    } finally {
-      setTestingLidarrMaster(false);
-    }
-  };
-
-  const handleTriggerSync = async (appType: string) => {
-    setSyncingArr(appType);
-    try {
-      const res = await triggerArrSyncNow(appType);
-      alert(`Sync triggered: ${res.message}`);
-    } catch (e: any) {
-      alert(`Sync failed: ${e.message}`);
-    } finally {
-      setSyncingArr(null);
     }
   };
 
@@ -429,6 +353,7 @@ export const Settings: React.FC = () => {
       await addOAuthPlexServer(server.name, uri, plexAccountToken);
       const updated = await fetchSettings();
       setConfig(updated);
+      setSavedArr(arrSettingsKey(updated));
       setPlexDiscoveredServers((prev) => prev.filter((_, i) => i !== idx));
     } catch (e: any) {
       alert(`Failed to add '${server.name}': ${e.message}`);
@@ -454,39 +379,49 @@ export const Settings: React.FC = () => {
     }
   };
 
-  const handleStartTraktPkce = async () => {
+  const handleConnectTrakt = async () => {
     if (!config?.trakt.client_id?.trim()) {
       alert('Enter your Trakt App Client ID first.');
       return;
     }
     setTraktStatus(null);
     try {
-      const res = await startTraktPkce(config.trakt.client_id, config.trakt.client_secret);
-      setTraktPkceState({ state: res.state, authorizeUrl: res.authorize_url });
-      setTraktPkceCode('');
-      window.open(res.authorize_url, '_blank', 'noopener,noreferrer');
+      setTraktLogin(await startTraktDeviceLogin(config.trakt.client_id, config.trakt.client_secret));
     } catch (e: any) {
       setTraktStatus(`Error: ${e.message}`);
     }
   };
 
-  const handleExchangeTraktPkce = async () => {
-    if (!traktPkceState || !traktPkceCode.trim()) return;
-    setExchangingTraktPkce(true);
-    setTraktStatus(null);
-    try {
-      const res = await exchangeTraktPkce(traktPkceState.state, traktPkceCode.trim());
-      setTraktPkceState(null);
-      setTraktPkceCode('');
-      const fresh = await fetchSettings();
-      setConfig(fresh);
-      setTraktStatus(res.message);
-    } catch (e: any) {
-      setTraktStatus(`Error: ${e.message}`);
-    } finally {
-      setExchangingTraktPkce(false);
-    }
-  };
+  // While a Trakt code is on screen, keep asking whether it has been approved.
+  useEffect(() => {
+    if (!traktLogin) return;
+    let cancelled = false;
+    let timer: number;
+    const poll = async () => {
+      try {
+        const res = await pollTraktDeviceLogin(traktLogin.login_id);
+        if (cancelled) return;
+        if (!res.connected) {
+          timer = window.setTimeout(poll, traktLogin.interval * 1000);
+          return;
+        }
+        const fresh = await fetchSettings();
+        if (cancelled) return;
+        // Only the Trakt part: other unsaved edits on this page stay.
+        setConfig((c) => (c ? { ...c, trakt: fresh.trakt } : fresh));
+        setTraktStatus(res.message);
+      } catch (e: any) {
+        if (cancelled) return;
+        setTraktStatus(`Error: ${e.message}`);
+      }
+      setTraktLogin(null);
+    };
+    timer = window.setTimeout(poll, traktLogin.interval * 1000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [traktLogin]);
 
   const loadScrobbles = async () => {
     setLoadingScrobbles(true);
@@ -748,62 +683,6 @@ export const Settings: React.FC = () => {
       </div>
     );
   }
-
-  // Zone-scoped Sonarr/Radarr/Lidarr instances. An instance is either global (the Primary /
-  // replicas above) or belongs to exactly one zone; zone instances only receive that zone's
-  // `?zone=<id>` webhooks and grabs. Rendered inside each app's card on the Arr tab.
-  const renderZoneInstances = (app: 'sonarr' | 'radarr' | 'lidarr') => {
-    if (!config) return null;
-    const zones = config.zones || [];
-    const defaultVersion = app === 'sonarr' ? 3 : app === 'radarr' ? 4 : 1;
-    const free = zones.filter((z) => !z[app]);
-    const setZoneNode = (zoneId: string, node: ArrNodeConfig | undefined) => {
-      setConfig({ ...config, zones: zones.map((z) => (z.id === zoneId ? { ...z, [app]: node } : z)) });
-    };
-    const inputCls = 'w-full rounded-lg border border-slate-700 bg-slate-800 py-1.5 px-3 text-xs text-slate-200 focus:border-brand-500 focus:outline-none';
-    return (
-      <div className="rounded-xl border border-purple-500/20 bg-purple-500/5 p-4 space-y-3">
-        <div className="flex items-center justify-between">
-          <div>
-            <span className="text-xs font-bold uppercase tracking-wider text-purple-300 capitalize">Zone-scoped {app} instances</span>
-            <p className="text-[11px] text-slate-400">The Primary above is global. Instances added here belong to a single zone and are used only for that zone's grabs and webhooks.</p>
-          </div>
-          <select
-            value=""
-            disabled={free.length === 0}
-            onChange={(e) => {
-              if (!e.target.value) return;
-              setZoneNode(e.target.value, { name: `${app}-${e.target.value}`, base_url: '', api_key: '', version: defaultVersion });
-            }}
-            className="rounded-lg bg-slate-800 border border-slate-700 px-2 py-1 text-xs font-semibold text-purple-400 focus:outline-none disabled:opacity-50"
-          >
-            <option value="">{zones.length === 0 ? 'Add a zone first' : free.length === 0 ? 'All zones have one' : '+ Add to zone…'}</option>
-            {free.map((z) => (
-              <option key={z.id} value={z.id}>{z.name}</option>
-            ))}
-          </select>
-        </div>
-        {zones.filter((z) => z[app]).map((z) => {
-          const node = z[app]!;
-          return (
-            <div key={z.id} className="space-y-2 rounded-lg border border-slate-800 bg-slate-800/40 p-3">
-              <div className="flex items-center justify-between">
-                <span className="rounded-full bg-purple-500/10 border border-purple-500/30 px-2 py-0.5 text-[10px] font-semibold text-purple-300">Zone: {z.name}</span>
-                <button type="button" onClick={() => setZoneNode(z.id, undefined)} className="text-rose-400 hover:text-rose-300" title="Remove from zone">
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </div>
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
-                <input type="text" value={node.name} placeholder="Name" onChange={(e) => setZoneNode(z.id, { ...node, name: e.target.value })} className={inputCls} />
-                <input type="text" value={node.base_url} placeholder="Base URL" onChange={(e) => setZoneNode(z.id, { ...node, base_url: e.target.value })} className={inputCls} />
-                <input type="password" value={node.api_key} placeholder="API Key" onChange={(e) => setZoneNode(z.id, { ...node, api_key: e.target.value })} className={inputCls} />
-              </div>
-            </div>
-          );
-        })}
-      </div>
-    );
-  };
 
   return (
     <div className="flex-1 overflow-auto p-8 space-y-6">
@@ -1287,775 +1166,24 @@ export const Settings: React.FC = () => {
         </div>
       )}
 
-      {/* Tab 2: Arr Stack (Sonarr / Radarr / Lidarr) Primary & Replica Ecosystem */}
+      {/* Tab 2: Arr Stack (Sonarr / Radarr / Lidarr instances) */}
       {tab === 'arr' && (
-        <div className="space-y-8 max-w-5xl">
-          {/* Info Banner */}
-          <div className="rounded-xl border border-sky-500/20 bg-sky-500/10 p-4 text-xs text-sky-300 leading-relaxed">
-            <strong>MediaReplacer & Sync:</strong> Configure your Primary instance below to allow Conduit to automatically re-search dead/unregistered torrents when tracker errors occur. If you manage multiple instances (e.g. 4K, Anime, or Remote Seedbox replicas), expand the <em>Library Replication</em> section to synchronize libraries.
-          </div>
-
-          {/* Sonarr Primary & Replicas */}
-          <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-5">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <div className="flex items-center space-x-2.5">
-                <div className="rounded-lg bg-sky-500/10 p-2 text-sky-400 border border-sky-500/20">
-                  <Tv className="h-5 w-5" />
-                </div>
-                <div>
-                  <h2 className="text-base font-bold text-slate-100">Sonarr TV Configuration</h2>
-                  <p className="text-xs text-slate-400">Primary instance for automated episode re-searches and optional replica syncing.</p>
-                </div>
-              </div>
-              <label className="flex items-center space-x-2 text-sm text-slate-300">
-                <input
-                  type="checkbox"
-                  checked={config.sonarr.enabled}
-                  onChange={(e) => setConfig({ ...config, sonarr: { ...config.sonarr, enabled: e.target.checked } })}
-                  className="rounded border-slate-700 bg-slate-800 text-brand-600 focus:ring-brand-500"
-                />
-                <span>Enable Sonarr Integration</span>
-              </label>
-            </div>
-
-            {/* Inbound Webhook Card for Sonarr */}
-            <div className="rounded-xl border border-sky-500/20 bg-sky-500/5 p-4 space-y-2">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center space-x-2">
-                  <Terminal className="h-4 w-4 text-sky-400" />
-                  <span className="text-xs font-bold uppercase tracking-wider text-sky-300">Sonarr Inbound Webhook URL</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    navigator.clipboard.writeText(`${window.location.origin}/api/sonarr/inbound`);
-                    setCopiedSonarrWebhook(true);
-                    setTimeout(() => setCopiedSonarrWebhook(false), 2000);
-                  }}
-                  className="rounded-lg bg-slate-800 border border-slate-700 px-3 py-1 text-xs font-semibold text-slate-200 hover:bg-slate-700 flex items-center space-x-1"
-                >
-                  {copiedSonarrWebhook ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-                  <span>{copiedSonarrWebhook ? 'Copied' : 'Copy Webhook'}</span>
-                </button>
-              </div>
-              <input
-                type="text"
-                readOnly
-                value={`${window.location.origin}/api/sonarr/inbound`}
-                className="w-full rounded border border-sky-500/30 bg-slate-900 px-3 py-1.5 font-mono text-xs text-sky-300 focus:outline-none"
-              />
-              <p className="text-[11px] text-slate-400">
-                In Sonarr, navigate to <strong>Settings &rarr; Connect &rarr; Add Notification &rarr; Webhook</strong>. Paste this URL and check <em>On Grab</em>, <em>On Import</em>, <em>On Upgrade</em>, <em>On Rename</em>, <em>On Series Add/Delete</em>, and <em>On Health Issue</em>.
-              </p>
-            </div>
-
-            {/* Primary Instance Config */}
-            <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-800/40 p-4">
-              <div className="flex items-center justify-between">
-                <div>
-                  <span className="text-xs font-bold uppercase tracking-wider text-sky-400">Primary Instance (MediaReplacer)</span>
-                  <p className="text-[11px] text-slate-400 mt-0.5">Used by Conduit to trigger automatic episode re-searches on dead torrents.</p>
-                </div>
-                <div className="flex items-center space-x-3">
-                  {sonarrMasterStatus && (
-                    <span className="text-xs font-mono text-slate-300">{sonarrMasterStatus}</span>
-                  )}
-                  <button
-                    type="button"
-                    onClick={handleTestSonarrPrimary}
-                    disabled={testingSonarrMaster || !(config.sonarr.primary || config.sonarr.master)}
-                    className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-semibold text-sky-400 hover:bg-slate-700 disabled:opacity-50"
-                  >
-                    {testingSonarrMaster ? 'Testing...' : 'Test Connection'}
-                  </button>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Instance Name</label>
-                  <input
-                    type="text"
-                    value={config.sonarr.primary?.name || config.sonarr.master?.name || ''}
-                    placeholder="Sonarr-Primary"
-                    onChange={(e) => {
-                      const current = config.sonarr.primary || config.sonarr.master || { name: '', base_url: '', api_key: '', version: 3 };
-                      setConfig({ ...config, sonarr: { ...config.sonarr, primary: { ...current, name: e.target.value } } });
-                    }}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-800 py-1.5 px-3 text-sm text-slate-200 focus:border-brand-500 focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Base URL</label>
-                  <input
-                    type="text"
-                    value={config.sonarr.primary?.base_url || config.sonarr.master?.base_url || ''}
-                    placeholder="http://192.168.1.50:8989"
-                    onChange={(e) => {
-                      const current = config.sonarr.primary || config.sonarr.master || { name: '', base_url: '', api_key: '', version: 3 };
-                      setConfig({ ...config, sonarr: { ...config.sonarr, primary: { ...current, base_url: e.target.value } } });
-                    }}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-800 py-1.5 px-3 text-sm text-slate-200 focus:border-brand-500 focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">API Key</label>
-                  <input
-                    type="password"
-                    value={config.sonarr.primary?.api_key || config.sonarr.master?.api_key || ''}
-                    placeholder="Sonarr API Key"
-                    onChange={(e) => {
-                      const current = config.sonarr.primary || config.sonarr.master || { name: '', base_url: '', api_key: '', version: 3 };
-                      setConfig({ ...config, sonarr: { ...config.sonarr, primary: { ...current, api_key: e.target.value } } });
-                    }}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-800 py-1.5 px-3 text-sm text-slate-200 focus:border-brand-500 focus:outline-none"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {renderZoneInstances('sonarr')}
-
-            {/* Collapsible Multi-Instance Replicas */}
-            <div className="rounded-xl border border-slate-800/80 bg-slate-900/40 overflow-hidden">
-              <button
-                type="button"
-                onClick={() => setShowSonarrReplicas(!showSonarrReplicas)}
-                className="w-full flex items-center justify-between p-4 text-left hover:bg-slate-800/30 transition-colors"
-              >
-                <div className="flex items-center space-x-2.5">
-                  {showSonarrReplicas ? (
-                    <ChevronDown className="h-4 w-4 text-slate-400" />
-                  ) : (
-                    <ChevronRight className="h-4 w-4 text-slate-400" />
-                  )}
-                  <span className="text-xs font-bold uppercase tracking-wider text-slate-300">
-                    Multi-Instance Library Replication (Optional Replicas)
-                  </span>
-                  <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[10px] font-mono text-slate-400 border border-slate-700">
-                    {(config.sonarr.replicas || config.sonarr.slaves || []).length} Replicas
-                  </span>
-                </div>
-                <span className="text-xs text-sky-400 font-medium">
-                  {showSonarrReplicas ? 'Hide Replicas' : 'Configure Replicas'}
-                </span>
-              </button>
-
-              {showSonarrReplicas && (
-                <div className="p-4 pt-0 space-y-4 border-t border-slate-800/60">
-                  <div className="flex items-center justify-between pt-3">
-                    <p className="text-xs text-slate-400">
-                      Synchronize series and monitored states from Primary to downstream replicas (e.g. secondary seedboxes).
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const replicas = config.sonarr.replicas || config.sonarr.slaves || [];
-                        const newReplica: ArrNodeConfig = {
-                          name: `Sonarr-Replica-${replicas.length + 1}`,
-                          base_url: 'http://localhost:8989',
-                          api_key: '',
-                          version: 3,
-                        };
-                        setConfig({
-                          ...config,
-                          sonarr: { ...config.sonarr, replicas: [...replicas, newReplica] },
-                        });
-                      }}
-                      className="flex items-center space-x-1 rounded-lg bg-slate-800 px-3 py-1 text-xs font-semibold text-sky-400 hover:bg-slate-700"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      <span>Add Replica</span>
-                    </button>
-                  </div>
-
-                  {(config.sonarr.replicas || config.sonarr.slaves || []).map((replica, idx) => (
-                    <div key={idx} className="rounded-xl border border-slate-800 bg-slate-800/20 p-3.5 space-y-3">
-                      <div className="flex items-center justify-between">
-                        <span className="font-semibold text-sm text-slate-200">{replica.name || `Replica #${idx + 1}`}</span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const replicas = config.sonarr.replicas || config.sonarr.slaves || [];
-                            const updated = replicas.filter((_, i) => i !== idx);
-                            setConfig({ ...config, sonarr: { ...config.sonarr, replicas: updated } });
-                          }}
-                          className="text-rose-400 hover:text-rose-300"
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </button>
-                      </div>
-
-                      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                        <input
-                          type="text"
-                          value={replica.name}
-                          placeholder="Replica Name"
-                          onChange={(e) => {
-                            const replicas = [...(config.sonarr.replicas || config.sonarr.slaves || [])];
-                            replicas[idx] = { ...replicas[idx], name: e.target.value };
-                            setConfig({ ...config, sonarr: { ...config.sonarr, replicas } });
-                          }}
-                          className="rounded-lg border border-slate-700 bg-slate-800 py-1.5 px-3 text-sm text-slate-200 focus:border-brand-500 focus:outline-none"
-                        />
-                        <input
-                          type="text"
-                          value={replica.base_url}
-                          placeholder="http://remote-sonarr:8989"
-                          onChange={(e) => {
-                            const replicas = [...(config.sonarr.replicas || config.sonarr.slaves || [])];
-                            replicas[idx] = { ...replicas[idx], base_url: e.target.value };
-                            setConfig({ ...config, sonarr: { ...config.sonarr, replicas } });
-                          }}
-                          className="rounded-lg border border-slate-700 bg-slate-800 py-1.5 px-3 text-sm text-slate-200 focus:border-brand-500 focus:outline-none"
-                        />
-                        <input
-                          type="password"
-                          value={replica.api_key}
-                          placeholder="Replica API Key"
-                          onChange={(e) => {
-                            const replicas = [...(config.sonarr.replicas || config.sonarr.slaves || [])];
-                            replicas[idx] = { ...replicas[idx], api_key: e.target.value };
-                            setConfig({ ...config, sonarr: { ...config.sonarr, replicas } });
-                          }}
-                          className="rounded-lg border border-slate-700 bg-slate-800 py-1.5 px-3 text-sm text-slate-200 focus:border-brand-500 focus:outline-none"
-                        />
-                      </div>
-                    </div>
-                  ))}
-
-                  {/* Sync Controls */}
-                  <div className="flex items-center justify-between pt-3 border-t border-slate-800">
-                    <div className="flex items-center space-x-3 text-xs text-slate-400">
-                      <span>Sync Interval:</span>
-                      <input
-                        type="number"
-                        value={config.sonarr.sync_interval_mins}
-                        onChange={(e) => setConfig({ ...config, sonarr: { ...config.sonarr, sync_interval_mins: Number(e.target.value) } })}
-                        className="w-20 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-slate-200"
-                      />
-                      <span>minutes</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleTriggerSync('sonarr')}
-                      disabled={syncingArr === 'sonarr' || !config.sonarr.enabled}
-                      className="flex items-center space-x-1.5 rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
-                    >
-                      <RotateCcw className={`h-3.5 w-3.5 ${syncingArr === 'sonarr' ? 'animate-spin' : ''}`} />
-                      <span>Trigger Sonarr Sync Now</span>
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Radarr Primary & Replicas */}
-          <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-5">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <div className="flex items-center space-x-2.5">
-                <div className="rounded-lg bg-amber-500/10 p-2 text-amber-400 border border-amber-500/20">
-                  <Film className="h-5 w-5" />
-                </div>
-                <div>
-                  <h2 className="text-base font-bold text-slate-100">Radarr Movies Configuration</h2>
-                  <p className="text-xs text-slate-400">Primary instance for automated movie re-searches and optional replica syncing.</p>
-                </div>
-              </div>
-              <label className="flex items-center space-x-2 text-sm text-slate-300">
-                <input
-                  type="checkbox"
-                  checked={config.radarr.enabled}
-                  onChange={(e) => setConfig({ ...config, radarr: { ...config.radarr, enabled: e.target.checked } })}
-                  className="rounded border-slate-700 bg-slate-800 text-brand-600 focus:ring-brand-500"
-                />
-                <span>Enable Radarr Integration</span>
-              </label>
-            </div>
-
-            {/* Inbound Webhook Card for Radarr */}
-            <div className="rounded-xl border border-amber-500/20 bg-amber-500/5 p-4 space-y-2">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center space-x-2">
-                  <Terminal className="h-4 w-4 text-amber-400" />
-                  <span className="text-xs font-bold uppercase tracking-wider text-amber-300">Radarr Inbound Webhook URL</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    navigator.clipboard.writeText(`${window.location.origin}/api/radarr/inbound`);
-                    setCopiedRadarrWebhook(true);
-                    setTimeout(() => setCopiedRadarrWebhook(false), 2000);
-                  }}
-                  className="rounded-lg bg-slate-800 border border-slate-700 px-3 py-1 text-xs font-semibold text-slate-200 hover:bg-slate-700 flex items-center space-x-1"
-                >
-                  {copiedRadarrWebhook ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-                  <span>{copiedRadarrWebhook ? 'Copied' : 'Copy Webhook'}</span>
-                </button>
-              </div>
-              <input
-                type="text"
-                readOnly
-                value={`${window.location.origin}/api/radarr/inbound`}
-                className="w-full rounded border border-amber-500/30 bg-slate-900 px-3 py-1.5 font-mono text-xs text-amber-300 focus:outline-none"
-              />
-              <p className="text-[11px] text-slate-400">
-                In Radarr, navigate to <strong>Settings &rarr; Connect &rarr; Add Notification &rarr; Webhook</strong>. Paste this URL and check <em>On Grab</em>, <em>On Import</em>, <em>On Upgrade</em>, <em>On Rename</em>, <em>On Movie Added/Delete</em>, and <em>On Health Issue</em>.
-              </p>
-            </div>
-
-            {/* Primary Instance Config */}
-            <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-800/40 p-4">
-              <div className="flex items-center justify-between">
-                <div>
-                  <span className="text-xs font-bold uppercase tracking-wider text-amber-400">Primary Instance (MediaReplacer)</span>
-                  <p className="text-[11px] text-slate-400 mt-0.5">Used by Conduit to trigger automatic movie re-searches on dead torrents.</p>
-                </div>
-                <div className="flex items-center space-x-3">
-                  {radarrMasterStatus && (
-                    <span className="text-xs font-mono text-slate-300">{radarrMasterStatus}</span>
-                  )}
-                  <button
-                    type="button"
-                    onClick={handleTestRadarrPrimary}
-                    disabled={testingRadarrMaster || !(config.radarr.primary || config.radarr.master)}
-                    className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-semibold text-amber-400 hover:bg-slate-700 disabled:opacity-50"
-                  >
-                    {testingRadarrMaster ? 'Testing...' : 'Test Connection'}
-                  </button>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Instance Name</label>
-                  <input
-                    type="text"
-                    value={config.radarr.primary?.name || config.radarr.master?.name || ''}
-                    placeholder="Radarr-Primary"
-                    onChange={(e) => {
-                      const current = config.radarr.primary || config.radarr.master || { name: '', base_url: '', api_key: '', version: 4 };
-                      setConfig({ ...config, radarr: { ...config.radarr, primary: { ...current, name: e.target.value } } });
-                    }}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-800 py-1.5 px-3 text-sm text-slate-200 focus:border-brand-500 focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Base URL</label>
-                  <input
-                    type="text"
-                    value={config.radarr.primary?.base_url || config.radarr.master?.base_url || ''}
-                    placeholder="http://192.168.1.50:7878"
-                    onChange={(e) => {
-                      const current = config.radarr.primary || config.radarr.master || { name: '', base_url: '', api_key: '', version: 4 };
-                      setConfig({ ...config, radarr: { ...config.radarr, primary: { ...current, base_url: e.target.value } } });
-                    }}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-800 py-1.5 px-3 text-sm text-slate-200 focus:border-brand-500 focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">API Key</label>
-                  <input
-                    type="password"
-                    value={config.radarr.primary?.api_key || config.radarr.master?.api_key || ''}
-                    placeholder="Radarr API Key"
-                    onChange={(e) => {
-                      const current = config.radarr.primary || config.radarr.master || { name: '', base_url: '', api_key: '', version: 4 };
-                      setConfig({ ...config, radarr: { ...config.radarr, primary: { ...current, api_key: e.target.value } } });
-                    }}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-800 py-1.5 px-3 text-sm text-slate-200 focus:border-brand-500 focus:outline-none"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {renderZoneInstances('radarr')}
-
-            {/* Collapsible Multi-Instance Replicas */}
-            <div className="rounded-xl border border-slate-800/80 bg-slate-900/40 overflow-hidden">
-              <button
-                type="button"
-                onClick={() => setShowRadarrReplicas(!showRadarrReplicas)}
-                className="w-full flex items-center justify-between p-4 text-left hover:bg-slate-800/30 transition-colors"
-              >
-                <div className="flex items-center space-x-2.5">
-                  {showRadarrReplicas ? (
-                    <ChevronDown className="h-4 w-4 text-slate-400" />
-                  ) : (
-                    <ChevronRight className="h-4 w-4 text-slate-400" />
-                  )}
-                  <span className="text-xs font-bold uppercase tracking-wider text-slate-300">
-                    Multi-Instance Library Replication (Optional Replicas)
-                  </span>
-                  <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[10px] font-mono text-slate-400 border border-slate-700">
-                    {(config.radarr.replicas || config.radarr.slaves || []).length} Replicas
-                  </span>
-                </div>
-                <span className="text-xs text-amber-400 font-medium">
-                  {showRadarrReplicas ? 'Hide Replicas' : 'Configure Replicas'}
-                </span>
-              </button>
-
-              {showRadarrReplicas && (
-                <div className="p-4 pt-0 space-y-4 border-t border-slate-800/60">
-                  <div className="flex items-center justify-between pt-3">
-                    <p className="text-xs text-slate-400">
-                      Synchronize movies and monitored states from Primary to downstream replicas (e.g. secondary seedboxes).
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const replicas = config.radarr.replicas || config.radarr.slaves || [];
-                        const newReplica: ArrNodeConfig = {
-                          name: `Radarr-Replica-${replicas.length + 1}`,
-                          base_url: 'http://localhost:7878',
-                          api_key: '',
-                          version: 4,
-                        };
-                        setConfig({
-                          ...config,
-                          radarr: { ...config.radarr, replicas: [...replicas, newReplica] },
-                        });
-                      }}
-                      className="flex items-center space-x-1 rounded-lg bg-slate-800 px-3 py-1 text-xs font-semibold text-amber-400 hover:bg-slate-700"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      <span>Add Replica</span>
-                    </button>
-                  </div>
-
-                  {(config.radarr.replicas || config.radarr.slaves || []).map((replica, idx) => (
-                    <div key={idx} className="rounded-xl border border-slate-800 bg-slate-800/20 p-3.5 space-y-3">
-                      <div className="flex items-center justify-between">
-                        <span className="font-semibold text-sm text-slate-200">{replica.name || `Replica #${idx + 1}`}</span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const replicas = config.radarr.replicas || config.radarr.slaves || [];
-                            const updated = replicas.filter((_, i) => i !== idx);
-                            setConfig({ ...config, radarr: { ...config.radarr, replicas: updated } });
-                          }}
-                          className="text-rose-400 hover:text-rose-300"
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </button>
-                      </div>
-
-                      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                        <input
-                          type="text"
-                          value={replica.name}
-                          placeholder="Replica Name"
-                          onChange={(e) => {
-                            const replicas = [...(config.radarr.replicas || config.radarr.slaves || [])];
-                            replicas[idx] = { ...replicas[idx], name: e.target.value };
-                            setConfig({ ...config, radarr: { ...config.radarr, replicas } });
-                          }}
-                          className="rounded-lg border border-slate-700 bg-slate-800 py-1.5 px-3 text-sm text-slate-200 focus:border-brand-500 focus:outline-none"
-                        />
-                        <input
-                          type="text"
-                          value={replica.base_url}
-                          placeholder="http://remote-radarr:7878"
-                          onChange={(e) => {
-                            const replicas = [...(config.radarr.replicas || config.radarr.slaves || [])];
-                            replicas[idx] = { ...replicas[idx], base_url: e.target.value };
-                            setConfig({ ...config, radarr: { ...config.radarr, replicas } });
-                          }}
-                          className="rounded-lg border border-slate-700 bg-slate-800 py-1.5 px-3 text-sm text-slate-200 focus:border-brand-500 focus:outline-none"
-                        />
-                        <input
-                          type="password"
-                          value={replica.api_key}
-                          placeholder="Replica API Key"
-                          onChange={(e) => {
-                            const replicas = [...(config.radarr.replicas || config.radarr.slaves || [])];
-                            replicas[idx] = { ...replicas[idx], api_key: e.target.value };
-                            setConfig({ ...config, radarr: { ...config.radarr, replicas } });
-                          }}
-                          className="rounded-lg border border-slate-700 bg-slate-800 py-1.5 px-3 text-sm text-slate-200 focus:border-brand-500 focus:outline-none"
-                        />
-                      </div>
-                    </div>
-                  ))}
-
-                  {/* Sync Controls */}
-                  <div className="flex items-center justify-between pt-3 border-t border-slate-800">
-                    <div className="flex items-center space-x-3 text-xs text-slate-400">
-                      <span>Sync Interval:</span>
-                      <input
-                        type="number"
-                        value={config.radarr.sync_interval_mins}
-                        onChange={(e) => setConfig({ ...config, radarr: { ...config.radarr, sync_interval_mins: Number(e.target.value) } })}
-                        className="w-20 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-slate-200"
-                      />
-                      <span>minutes</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleTriggerSync('radarr')}
-                      disabled={syncingArr === 'radarr' || !config.radarr.enabled}
-                      className="flex items-center space-x-1.5 rounded-lg bg-amber-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-amber-500 disabled:opacity-50"
-                    >
-                      <RotateCcw className={`h-3.5 w-3.5 ${syncingArr === 'radarr' ? 'animate-spin' : ''}`} />
-                      <span>Trigger Radarr Sync Now</span>
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Lidarr (Music Automation) Card */}
-          <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-6">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <div className="flex items-center space-x-2.5">
-                <div className="rounded-lg bg-emerald-500/10 p-2 text-emerald-400 border border-emerald-500/20">
-                  <Music className="h-5 w-5" />
-                </div>
-                <div>
-                  <h2 className="text-base font-bold text-slate-100">Lidarr (Music Automation)</h2>
-                  <p className="text-xs text-slate-400">Track albums, artist discographies, FLAC/MP3 releases, and propagate across nodes.</p>
-                </div>
-              </div>
-              <label className="relative inline-flex cursor-pointer items-center">
-                <input
-                  type="checkbox"
-                  checked={config.lidarr.enabled}
-                  onChange={(e) => setConfig({ ...config, lidarr: { ...config.lidarr, enabled: e.target.checked } })}
-                  className="peer sr-only"
-                />
-                <div className="peer h-6 w-11 rounded-full bg-slate-800 after:absolute after:top-[2px] after:left-[2px] after:h-5 after:w-5 after:rounded-full after:border after:border-slate-300 after:bg-white after:transition-all after:content-[''] peer-checked:bg-emerald-600 peer-checked:after:translate-x-full peer-checked:after:border-white"></div>
-              </label>
-            </div>
-
-            {/* Inbound Webhook Card for Lidarr */}
-            <div className="rounded-xl border border-emerald-500/20 bg-emerald-500/5 p-4 space-y-2">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center space-x-2">
-                  <Terminal className="h-4 w-4 text-emerald-400" />
-                  <span className="text-xs font-bold uppercase tracking-wider text-emerald-300">Lidarr Inbound Webhook URL</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    navigator.clipboard.writeText(`${window.location.origin}/api/lidarr/inbound`);
-                    setCopiedLidarrWebhook(true);
-                    setTimeout(() => setCopiedLidarrWebhook(false), 2000);
-                  }}
-                  className="rounded-lg bg-slate-800 border border-slate-700 px-3 py-1 text-xs font-semibold text-slate-200 hover:bg-slate-700 flex items-center space-x-1"
-                >
-                  {copiedLidarrWebhook ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-                  <span>{copiedLidarrWebhook ? 'Copied' : 'Copy Webhook'}</span>
-                </button>
-              </div>
-              <input
-                type="text"
-                readOnly
-                value={`${window.location.origin}/api/lidarr/inbound`}
-                className="w-full rounded border border-emerald-500/30 bg-slate-900 px-3 py-1.5 font-mono text-xs text-emerald-300 focus:outline-none"
-              />
-              <p className="text-[11px] text-slate-400">
-                In Lidarr, navigate to <strong>Settings &rarr; Connect &rarr; Add Notification &rarr; Webhook</strong>. Paste this URL and check <em>On Grab</em>, <em>On Download</em>, <em>On Track File Delete</em>, and <em>On Rename</em>.
-              </p>
-            </div>
-
-            {/* Master Node Configuration */}
-            <div className="space-y-4">
-              <div className="flex items-center justify-between border-b border-slate-800/60 pb-2">
-                <div>
-                  <h3 className="text-sm font-semibold text-slate-200">Primary / Master Lidarr Instance</h3>
-                  <p className="text-[11px] text-slate-400 mt-0.5">Used by Conduit to track music library telemetry and propagate discographies.</p>
-                </div>
-                <div className="flex items-center space-x-3">
-                  {lidarrMasterStatus && (
-                    <span className="text-xs font-mono text-slate-300">{lidarrMasterStatus}</span>
-                  )}
-                  <button
-                    type="button"
-                    onClick={handleTestLidarrPrimary}
-                    disabled={testingLidarrMaster || !(config.lidarr.primary || config.lidarr.master)}
-                    className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-semibold text-emerald-400 hover:bg-slate-700 disabled:opacity-50"
-                  >
-                    {testingLidarrMaster ? 'Testing...' : 'Test Connection'}
-                  </button>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Instance Name</label>
-                  <input
-                    type="text"
-                    value={config.lidarr.primary?.name || config.lidarr.master?.name || ''}
-                    placeholder="Lidarr-Primary"
-                    onChange={(e) => {
-                      const current = config.lidarr.primary || config.lidarr.master || { name: '', base_url: '', api_key: '', version: 1 };
-                      setConfig({ ...config, lidarr: { ...config.lidarr, primary: { ...current, name: e.target.value } } });
-                    }}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-800 py-1.5 px-3 text-sm text-slate-200 focus:border-brand-500 focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Base URL</label>
-                  <input
-                    type="text"
-                    value={config.lidarr.primary?.base_url || config.lidarr.master?.base_url || ''}
-                    placeholder="http://192.168.1.50:8686"
-                    onChange={(e) => {
-                      const current = config.lidarr.primary || config.lidarr.master || { name: '', base_url: '', api_key: '', version: 1 };
-                      setConfig({ ...config, lidarr: { ...config.lidarr, primary: { ...current, base_url: e.target.value } } });
-                    }}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-800 py-1.5 px-3 text-sm text-slate-200 focus:border-brand-500 focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">API Key</label>
-                  <input
-                    type="password"
-                    value={config.lidarr.primary?.api_key || config.lidarr.master?.api_key || ''}
-                    placeholder="Lidarr API Key"
-                    onChange={(e) => {
-                      const current = config.lidarr.primary || config.lidarr.master || { name: '', base_url: '', api_key: '', version: 1 };
-                      setConfig({ ...config, lidarr: { ...config.lidarr, primary: { ...current, api_key: e.target.value } } });
-                    }}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-800 py-1.5 px-3 text-sm text-slate-200 focus:border-brand-500 focus:outline-none"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {renderZoneInstances('lidarr')}
-
-            {/* Collapsible Multi-Instance Replicas */}
-            <div className="rounded-xl border border-slate-800/80 bg-slate-900/40 overflow-hidden">
-              <button
-                type="button"
-                onClick={() => setShowLidarrReplicas(!showLidarrReplicas)}
-                className="w-full flex items-center justify-between p-4 text-left hover:bg-slate-800/30 transition-colors"
-              >
-                <div className="flex items-center space-x-2.5">
-                  {showLidarrReplicas ? (
-                    <ChevronDown className="h-4 w-4 text-slate-400" />
-                  ) : (
-                    <ChevronRight className="h-4 w-4 text-slate-400" />
-                  )}
-                  <div>
-                    <h3 className="text-sm font-semibold text-slate-200">
-                      Multi-Node Replicas ({config.lidarr.replicas?.length || config.lidarr.slaves?.length || 0})
-                    </h3>
-                    <p className="text-[11px] text-slate-400">Synchronize artists, albums, and quality profiles from Master to secondary Lidarr instances.</p>
-                  </div>
-                </div>
-                <span className="text-xs text-brand-400 font-semibold">{showLidarrReplicas ? 'Hide Replicas' : 'Manage Replicas'}</span>
-              </button>
-
-              {showLidarrReplicas && (
-                <div className="p-4 pt-0 space-y-4 border-t border-slate-800/60">
-                  <div className="flex items-center justify-between pt-2">
-                    <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">Replica Nodes</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const replicas = [...(config.lidarr.replicas || config.lidarr.slaves || [])];
-                        replicas.push({ name: `Lidarr-Slave-${replicas.length + 1}`, base_url: '', api_key: '', version: 1 });
-                        setConfig({ ...config, lidarr: { ...config.lidarr, replicas } });
-                      }}
-                      className="flex items-center space-x-1 text-xs text-emerald-400 hover:text-emerald-300 font-semibold"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      <span>Add Replica</span>
-                    </button>
-                  </div>
-
-                  {(config.lidarr.replicas || config.lidarr.slaves || []).map((replica, idx) => (
-                    <div key={idx} className="rounded-lg border border-slate-800 bg-slate-900/60 p-3 space-y-2">
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-semibold text-slate-300">Replica #{idx + 1}</span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const replicas = (config.lidarr.replicas || config.lidarr.slaves || []).filter((_, i) => i !== idx);
-                            setConfig({ ...config, lidarr: { ...config.lidarr, replicas } });
-                          }}
-                          className="text-rose-400 hover:text-rose-300 text-xs"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                      <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
-                        <input
-                          type="text"
-                          value={replica.name}
-                          placeholder="Replica Name"
-                          onChange={(e) => {
-                            const replicas = [...(config.lidarr.replicas || config.lidarr.slaves || [])];
-                            replicas[idx] = { ...replicas[idx], name: e.target.value };
-                            setConfig({ ...config, lidarr: { ...config.lidarr, replicas } });
-                          }}
-                          className="rounded-lg border border-slate-700 bg-slate-800 py-1.5 px-3 text-sm text-slate-200 focus:border-brand-500 focus:outline-none"
-                        />
-                        <input
-                          type="text"
-                          value={replica.base_url}
-                          placeholder="http://remote-lidarr:8686"
-                          onChange={(e) => {
-                            const replicas = [...(config.lidarr.replicas || config.lidarr.slaves || [])];
-                            replicas[idx] = { ...replicas[idx], base_url: e.target.value };
-                            setConfig({ ...config, lidarr: { ...config.lidarr, replicas } });
-                          }}
-                          className="rounded-lg border border-slate-700 bg-slate-800 py-1.5 px-3 text-sm text-slate-200 focus:border-brand-500 focus:outline-none"
-                        />
-                        <input
-                          type="password"
-                          value={replica.api_key}
-                          placeholder="Replica API Key"
-                          onChange={(e) => {
-                            const replicas = [...(config.lidarr.replicas || config.lidarr.slaves || [])];
-                            replicas[idx] = { ...replicas[idx], api_key: e.target.value };
-                            setConfig({ ...config, lidarr: { ...config.lidarr, replicas } });
-                          }}
-                          className="rounded-lg border border-slate-700 bg-slate-800 py-1.5 px-3 text-sm text-slate-200 focus:border-brand-500 focus:outline-none"
-                        />
-                      </div>
-                    </div>
-                  ))}
-
-                  {/* Sync Controls */}
-                  <div className="flex items-center justify-between pt-3 border-t border-slate-800">
-                    <div className="flex items-center space-x-3 text-xs text-slate-400">
-                      <span>Sync Interval:</span>
-                      <input
-                        type="number"
-                        value={config.lidarr.sync_interval_mins}
-                        onChange={(e) => setConfig({ ...config, lidarr: { ...config.lidarr, sync_interval_mins: Number(e.target.value) } })}
-                        className="w-20 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-slate-200"
-                      />
-                      <span>minutes</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleTriggerSync('lidarr')}
-                      disabled={syncingArr === 'lidarr' || !config.lidarr.enabled}
-                      className="flex items-center space-x-1.5 rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
-                    >
-                      <RotateCcw className={`h-3.5 w-3.5 ${syncingArr === 'lidarr' ? 'animate-spin' : ''}`} />
-                      <span>Trigger Lidarr Sync Now</span>
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
+        <ArrInstances
+          config={config}
+          setConfig={setConfig}
+          onSave={handleSave}
+          saving={saving}
+          dirty={arrSettingsKey(config) !== savedArr}
+          adding={addingArr}
+          setAdding={setAddingArr}
+        />
       )}
 
       {/* Tab: Multi-Tenant Zones (independent Sonarr/Radarr/Lidarr + Plex/fetcher groupings) */}
       {tab === 'zones' && (
         <div className="space-y-6 max-w-5xl">
           <div className="rounded-xl border border-purple-500/20 bg-purple-500/10 p-4 text-xs text-purple-300 leading-relaxed">
-            <strong>Zones</strong> let you run fully independent stacks (e.g. a "General Library" and a "4K Library"), each with its own Sonarr/Radarr/Lidarr instance (added from the Arr tab and scoped to a zone) and a subset of your Plex servers and fetcher nodes. Point each zone's Sonarr/Radarr/Lidarr webhook at the zone-specific URL below — Conduit tags every grab with its zone, and the sidebar zone switcher filters the Dashboard, Pipeline, and Fetchers views. Leave this empty if you only run one stack; nothing here is required.
+            <strong>Zones</strong> let you run fully independent stacks (e.g. a "General Library" and a "4K Library"), each with its own Sonarr/Radarr/Lidarr instance and a subset of your Plex servers and fetcher nodes. Point each zone's Sonarr/Radarr/Lidarr webhook at the zone-specific URL below — Conduit tags every grab with its zone, and the sidebar zone switcher filters the Dashboard, Pipeline, and Fetchers views. Leave this empty if you only run one stack; nothing here is required.
           </div>
 
           <div className="flex items-center justify-between">
@@ -2123,7 +1251,8 @@ export const Settings: React.FC = () => {
                   <button
                     onClick={() => {
                       if (!window.confirm(`Delete zone '${zone.name}'? Existing tagged grabs keep their zone_id but the zone filter will no longer match it.`)) return;
-                      setConfig({ ...config, zones: (config.zones || []).filter((_, i) => i !== zIdx) });
+                      const cleaned = ARR_APPS.reduce((c, app) => removeArrInstance(c, app, zone.id), config);
+                      setConfig({ ...cleaned, zones: (cleaned.zones || []).filter((z) => z.id !== zone.id) });
                     }}
                     className="text-rose-400 hover:text-rose-300"
                   >
@@ -2142,10 +1271,17 @@ export const Settings: React.FC = () => {
                           <p className="truncate font-mono text-[10px] text-slate-500" title={zone[app]!.base_url}>{zone[app]!.base_url || 'No URL set'}</p>
                         </>
                       ) : (
-                        <p className="text-[11px] text-slate-500">None — uses the global {app} as fallback.</p>
+                        <p className="text-[11px] text-slate-500">None. Uses the global {app}.</p>
                       )}
-                      <button type="button" onClick={() => setTab('arr')} className="text-[10px] font-semibold text-purple-400 hover:text-purple-300">
-                        Manage on Arr tab →
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!zone[app]) setAddingArr({ app, scope: zone.id });
+                          setTab('arr');
+                        }}
+                        className="text-xs font-semibold text-purple-400 hover:text-purple-300"
+                      >
+                        {zone[app] ? 'Edit on the Arr Stack tab →' : `+ Add ${app[0].toUpperCase()}${app.slice(1)} to this zone`}
                       </button>
                     </div>
                   ))}
@@ -3548,7 +2684,7 @@ export const Settings: React.FC = () => {
                 </div>
                 <div>
                   <h2 className="text-base font-bold text-slate-100">Trakt.tv Scrobble & Watch Sync</h2>
-                  <p className="text-xs text-slate-400">Sync watched movie & episode history across nodes and Trakt.</p>
+                  <p className="text-xs text-slate-400">Sends what you finish on Plex to Trakt right away. Only the server owner's plays are sent, never other users'.</p>
                 </div>
               </div>
               <label className="flex items-center space-x-2 text-sm text-slate-300">
@@ -3575,12 +2711,12 @@ export const Settings: React.FC = () => {
               </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">
-                  Client Secret <span className="normal-case font-normal text-slate-500">(optional for PKCE)</span>
+                  Client Secret <span className="normal-case font-normal text-slate-500">(if your app has one)</span>
                 </label>
                 <input
                   type="password"
                   value={config.trakt.client_secret}
-                  placeholder="Leave empty for PKCE apps"
+                  placeholder="Trakt App Client Secret"
                   onChange={(e) => setConfig({ ...config, trakt: { ...config.trakt, client_secret: e.target.value } })}
                   className="w-full rounded-lg border border-slate-700 bg-slate-800 py-2 px-3 text-sm text-slate-200 focus:border-brand-500 focus:outline-none"
                 />
@@ -3605,50 +2741,38 @@ export const Settings: React.FC = () => {
                   className="w-full rounded-lg border border-slate-700 bg-slate-800 py-2 px-3 text-sm text-slate-200 focus:border-brand-500 focus:outline-none"
                 />
                 <p className="mt-1 text-[11px] text-slate-500">
-                  With a Client ID and Refresh Token (no client secret needed for PKCE), Conduit renews the access token before it expires and saves the new pair itself.
+                  With a Client ID and Refresh Token, Conduit renews the access token before it expires and saves the new pair itself.
                 </p>
               </div>
             </div>
 
-            {traktPkceState && (
-              <div className="rounded-xl border border-rose-500/30 bg-rose-500/5 p-4 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
+            {traktLogin && (
+              <div className="rounded-xl border border-rose-500/30 bg-rose-500/5 p-4 flex flex-wrap items-center justify-between gap-4">
+                <div className="space-y-1">
                   <p className="text-xs text-slate-300">
-                    Approve the app in the Trakt window, then paste the authorization code shown by Trakt:
+                    Open{' '}
+                    <a
+                      href={traktLogin.verification_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="font-semibold text-rose-400 hover:text-rose-300 underline"
+                    >
+                      {traktLogin.verification_url.replace(/^https?:\/\//, '')}
+                    </a>{' '}
+                    on any device and enter this code:
                   </p>
-                  <a
-                    href={traktPkceState.authorizeUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="text-xs font-semibold text-rose-400 hover:text-rose-300 underline"
-                  >
-                    Re-open Trakt Sign-In
-                  </a>
+                  <p className="text-2xl font-mono font-bold tracking-widest text-slate-100 select-all">{traktLogin.user_code}</p>
+                  <p className="text-[11px] text-slate-500">
+                    Waiting for approval. The code is valid for {Math.round(traktLogin.expires_in / 60)} minutes.
+                  </p>
                 </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    type="text"
-                    value={traktPkceCode}
-                    onChange={(e) => setTraktPkceCode(e.target.value)}
-                    placeholder="Paste Trakt authorization code..."
-                    className="flex-1 min-w-[220px] rounded-lg border border-slate-700 bg-slate-900 py-1.5 px-3 text-sm font-mono text-slate-200 focus:border-rose-500 focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={handleExchangeTraktPkce}
-                    disabled={exchangingTraktPkce || !traktPkceCode.trim()}
-                    className="rounded-lg bg-rose-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50 cursor-pointer"
-                  >
-                    {exchangingTraktPkce ? 'Connecting...' : 'Complete PKCE Sign-In'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setTraktPkceState(null)}
-                    className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setTraktLogin(null)}
+                  className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
+                >
+                  Cancel
+                </button>
               </div>
             )}
 
@@ -3684,10 +2808,11 @@ export const Settings: React.FC = () => {
                 {traktStatus && <span className="text-xs font-mono text-slate-300">{traktStatus}</span>}
                 <button
                   type="button"
-                  onClick={handleStartTraktPkce}
+                  onClick={handleConnectTrakt}
+                  disabled={!!traktLogin}
                   className="rounded-lg bg-rose-600/20 border border-rose-500/30 px-4 py-1.5 text-xs font-semibold text-rose-300 hover:bg-rose-600/30 cursor-pointer"
                 >
-                  Connect with Trakt (PKCE)
+                  Connect with Trakt
                 </button>
                 <button
                   type="button"
@@ -4346,7 +3471,7 @@ export const Settings: React.FC = () => {
                 </div>
                 <div>
                   <h2 className="text-base font-bold text-slate-100">Space Management & Auto-Purge Engine</h2>
-                  <p className="text-xs text-slate-400">Automate disk headroom maintenance with multi-factor ratio scoring.</p>
+                  <p className="text-xs text-slate-400">Frees disk space when it runs low by removing the most-seeded torrents first.</p>
                 </div>
               </div>
               <label className="flex items-center space-x-2 text-sm text-slate-300">
@@ -4408,80 +3533,47 @@ export const Settings: React.FC = () => {
               </div>
             </div>
 
-            {/* Multi-Factor Scoring Parameters */}
             <div className="pt-4 border-t border-slate-800/80 space-y-3">
-              <h3 className="text-xs font-bold text-slate-300 uppercase tracking-wider">Multi-Factor Scoring & Eligibility Rules</h3>
+              <h3 className="text-xs font-bold text-slate-300 uppercase tracking-wider">What Can Be Removed</h3>
               <p className="text-xs text-slate-400 leading-relaxed">
-                When a node's free disk space drops below the threshold, torrents qualifying under the criteria below are selected for removal in order of highest ratio.
+                Torrents with both the longest seed time and the highest ratio go first, and only as many as needed to get back above the minimum. Nodes sharing the same storage are handled together.
               </p>
 
-              <div className="grid grid-cols-1 md:grid-cols-4 gap-3 pt-2">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2">
                 <div>
                   <label className="block text-xs font-semibold text-slate-400 mb-1">
-                    Target Seed Ratio
+                    Minimum Seed Time (Days)
                   </label>
                   <input
                     type="number"
+                    min="0"
+                    step="1"
+                    value={config.space_manager.min_seed_days}
+                    onChange={(e) => setConfig({
+                      ...config,
+                      space_manager: { ...config.space_manager, min_seed_days: Number(e.target.value) },
+                    })}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-800 py-1.5 px-3 text-sm text-slate-200 focus:border-brand-500 focus:outline-none"
+                  />
+                  <span className="text-[10px] text-slate-500 mt-0.5 block">Never remove a torrent that has seeded for less than this</span>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-400 mb-1">
+                    Minimum Ratio
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
                     step="0.1"
-                    value={config.space_manager.default_target_ratio ?? 2.0}
+                    value={config.space_manager.min_seed_ratio}
                     onChange={(e) => setConfig({
                       ...config,
-                      space_manager: { ...config.space_manager, default_target_ratio: Number(e.target.value) },
+                      space_manager: { ...config.space_manager, min_seed_ratio: Number(e.target.value) },
                     })}
                     className="w-full rounded-lg border border-slate-700 bg-slate-800 py-1.5 px-3 text-sm text-slate-200 focus:border-brand-500 focus:outline-none"
                   />
-                  <span className="text-[10px] text-slate-500 mt-0.5 block">e.g. 2.0 (200% seeded)</span>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-400 mb-1">
-                    Min Seeding Age (Days)
-                  </label>
-                  <input
-                    type="number"
-                    value={config.space_manager.default_target_age_days ?? 14}
-                    onChange={(e) => setConfig({
-                      ...config,
-                      space_manager: { ...config.space_manager, default_target_age_days: Number(e.target.value) },
-                    })}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-800 py-1.5 px-3 text-sm text-slate-200 focus:border-brand-500 focus:outline-none"
-                  />
-                  <span className="text-[10px] text-slate-500 mt-0.5 block">e.g. 14 days finished</span>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-400 mb-1">
-                    Swarm Seeder Pool
-                  </label>
-                  <input
-                    type="number"
-                    value={config.space_manager.default_target_seeds ?? 20}
-                    onChange={(e) => setConfig({
-                      ...config,
-                      space_manager: { ...config.space_manager, default_target_seeds: Number(e.target.value) },
-                    })}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-800 py-1.5 px-3 text-sm text-slate-200 focus:border-brand-500 focus:outline-none"
-                  />
-                  <span className="text-[10px] text-slate-500 mt-0.5 block">e.g. &ge; 20 seeders alive</span>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-400 mb-1">
-                    Required Condition Matches
-                  </label>
-                  <select
-                    value={config.space_manager.default_required_match_count ?? 2}
-                    onChange={(e) => setConfig({
-                      ...config,
-                      space_manager: { ...config.space_manager, default_required_match_count: Number(e.target.value) },
-                    })}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-800 py-1.5 px-3 text-sm text-slate-200 focus:border-brand-500 focus:outline-none"
-                  >
-                    <option value={1}>Match 1 of 3 (Aggressive)</option>
-                    <option value={2}>Match 2 of 3 (Balanced)</option>
-                    <option value={3}>Match 3 of 3 (Conservative)</option>
-                  </select>
-                  <span className="text-[10px] text-slate-500 mt-0.5 block">Ratio + Age + Swarm</span>
+                  <span className="text-[10px] text-slate-500 mt-0.5 block">Never remove a torrent below this ratio. 0 = no minimum</span>
                 </div>
               </div>
             </div>

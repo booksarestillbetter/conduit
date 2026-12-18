@@ -44,8 +44,6 @@ async fn test_create_synapse_client() {
         auto_purge_min_space_gb: None,
         auto_purge_ratio: None,
         auto_purge_age_days: None,
-        auto_purge_seeds: None,
-        auto_purge_match_count: None,
         auto_purge_enabled: true,
         media_dir_overrides: HashMap::new(),
     };

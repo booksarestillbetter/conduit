@@ -688,29 +688,31 @@ export async function testTraktConnection(clientId: string, accessToken?: string
   return res.json();
 }
 
-export async function startTraktPkce(
-  clientId: string,
-  clientSecret?: string
-): Promise<{ authorize_url: string; state: string; redirect_uri: string }> {
-  const res = await apiFetch(`${API_BASE}/api/trakt/pkce/start`, {
+export interface TraktDeviceLogin {
+  login_id: string;
+  user_code: string;
+  verification_url: string;
+  expires_in: number;
+  interval: number;
+}
+
+export async function startTraktDeviceLogin(clientId: string, clientSecret?: string): Promise<TraktDeviceLogin> {
+  const res = await apiFetch(`${API_BASE}/api/trakt/device/start`, {
     method: 'POST',
     headers: getAuthHeaders(),
     body: JSON.stringify({ client_id: clientId, client_secret: clientSecret || '' }),
   });
-  if (!res.ok) return failWith(res, 'Failed to start Trakt PKCE sign-in');
+  if (!res.ok) return failWith(res, 'Failed to start the Trakt sign-in');
   return res.json();
 }
 
-export async function exchangeTraktPkce(
-  state: string,
-  code: string
-): Promise<{ success: boolean; message: string; expires_at: number }> {
-  const res = await apiFetch(`${API_BASE}/api/trakt/pkce/exchange`, {
+export async function pollTraktDeviceLogin(loginId: string): Promise<{ connected: boolean; message: string }> {
+  const res = await apiFetch(`${API_BASE}/api/trakt/device/poll`, {
     method: 'POST',
     headers: getAuthHeaders(),
-    body: JSON.stringify({ state, code }),
+    body: JSON.stringify({ login_id: loginId }),
   });
-  if (!res.ok) return failWith(res, 'Failed to complete Trakt PKCE sign-in');
+  if (!res.ok) return failWith(res, 'The Trakt sign-in failed');
   return res.json();
 }
 

@@ -7,6 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.25.1] - 2026-12-17
+### Changed
+- **The dashboard has tabs:** Overview, Media Apps, Nodes and Swarm & Health. The summary cards and pending fetches stay at the top. The tracker list no longer pushes everything else far down the page. The last tab you opened is remembered.
+- **The sidebar's Media Stack section can be collapsed** and lists each zone's own Sonarr, Radarr and Lidarr under the zone name, below the global ones.
+
+## [0.25.0] - 2026-12-17
+### Added
+- **Add Instance.** The Arr Stack settings now have a button that asks which app to add (Sonarr, Radarr or Lidarr) and where it belongs: global, an existing zone or a new one. There is one global instance of each app plus one per zone, and every instance has its own connection test and webhook URL.
+- **Any instance can copy its library to others,** including another instance already set up in Conduit, such as general to 4K. Each target can have its own root folder and quality profile. "Copy now" shows how many items were added and why any were refused.
+- Down and recovery alerts cover zone instances too.
+
+### Changed
+- Copied items keep the source's monitored state instead of always being monitored.
+
+### Fixed
+- **Replacements for a zone's torrents were requested from the global Sonarr/Radarr/Lidarr,** which could search for an unrelated item with the same ID. Re-search from the pipeline had the same problem.
+- **Two instances could overwrite each other's history,** because items were matched by ID without checking which instance reported them.
+- **Torrents from a zone's instance are now identified** by looking in that instance as well as the global one.
+- **Library replication** put items in the source's folder with the source's quality profile number, and never worked for Radarr entries added in the settings page. Refused items are no longer silently ignored.
+- **API keys of zone instances were not masked** when settings were loaded.
+- "Test Connection" works for saved instances without entering the API key again, and renaming an instance no longer loses its key.
+
+## [0.24.0] - 2026-12-16
+### Changed
+- **Finished plays reach Trakt right away** instead of at the next sync interval. Anything Trakt couldn't take is retried every 15 minutes, and connecting to Trakt starts a sync at once. The interval now only sets how often Trakt's history is brought back to Plex.
+- **Only the Plex server owner's finished movies and episodes are sent to Trakt.** Before, starting, pausing or stopping something counted as watching it, and so did plays by everyone else on the server.
+
+### Fixed
+- **Plex webhooks with a thumbnail were rejected,** so many plays were never recorded.
+- **Bringing watched status from Trakt to Plex never found a match,** because Conduit didn't ask Plex for the IDs it compares. It now also reads each library once per sync instead of once per title, leaves items that are already watched alone, and tries again if a server couldn't be updated.
+
+## [0.23.1] - 2026-12-16
+### Fixed
+- **Trakt refused every request from Conduit.** Conduit didn't send a `User-Agent`, and Trakt blocks requests without one, so sign-in, token renewal and watch sync all failed. Failed syncs are now logged as warnings instead of being hidden.
+- **Test Trakt Credentials** works after connecting; it was sending the masked token instead of the saved one.
+- **Connecting to Trakt no longer opens the wrong app.** Trakt now sends the browser to a `urn:` address after sign-in, which the operating system hands to whatever app claims such links. Conduit uses Trakt's device login instead: it shows a short code to enter on Trakt, then connects by itself. This replaces `/api/trakt/pkce/*` with `/api/trakt/device/start` and `/api/trakt/device/poll`.
+
+## [0.23.0] - 2026-12-16
+
+### Added
+
+- **Pending Fetches on the dashboard.** Shows how many fetches have not finished, split into downloading, stalled, queued, checking, paused and errors, with the amount left to download. Click it to list them; the Fetchers page also has a matching "Pending" status filter.
+
+### Changed
+
+- **Auto-purge now keeps torrents seeding for as long as possible.** When space runs low, Conduit removes the torrents that have both the longest seed time and the highest ratio, instead of the largest ones, and only as many as it takes to get back above the minimum. Torrents that have seeded for less than "Minimum Seed Time" (14 days by default) are never removed, and an optional "Minimum Ratio" protects the rest. Seed time is the time actually spent seeding, where the client reports it. These replace the old target ratio, seeder count and "match N of 3" settings; the old minimum age carries over as the minimum seed time.
+- **Fetchers that share a drive are purged together.** Conduit recognises nodes reporting the same storage and runs one purge across all of them. Previously each node purged separately for the same shortage.
+- Auto-purge skips a torrent when another one on the same storage has the same name, since they may share files.
+
+### Fixed
+
+- A fetcher that does not report its free space is no longer treated as having a full disk.
+
 ## [0.22.3] - 2026-12-16
 
 ### Changed

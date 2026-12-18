@@ -126,6 +126,47 @@ async fn test_plex_webhook_json_and_scrobble_listing() {
     assert_eq!(body_json["items"][0]["episode_number"], 2);
 }
 
+/// Plex attaches a poster JPEG to many events, so the body is not valid UTF-8.
+#[tokio::test]
+async fn test_plex_webhook_with_thumbnail_is_accepted() {
+    let temp_db = NamedTempFile::new().unwrap();
+    let db = Database::init(temp_db.path(), Some("secret_db_pass")).unwrap();
+    let temp_cfg = NamedTempFile::new().unwrap();
+    let config_mgr = ConfigManager::load_or_init(temp_cfg.path().to_str().unwrap()).await.unwrap();
+    let router = build_api_router(AppState {
+        config: config_mgr,
+        db: db.clone(),
+        fetcher_pool: Arc::new(FetcherPool::new()),
+        notifiers: Arc::new(NotificationManager),
+        rate_limiter: conduit::auth::RateLimiter::new(),
+        ws_tickets: conduit::auth::WsTicketStore::new(),
+        mobile_pairs: conduit::auth::MobilePairingStore::new(),
+        arr_stats_cache: conduit::engines::arr_stats_poller::new_cache(),
+        ip_asn_db: conduit::ip_asn::new_cache(),
+        engine_registry: conduit::engines::registry::new_registry(),
+        event_bus: conduit::events::new_bus(),
+        hardlink_cache: Default::default(),
+        oidc_states: Default::default(),
+    });
+
+    let mut body = b"--b1\r\nContent-Disposition: form-data; name=\"payload\"\r\nContent-Type: application/json\r\n\r\n\
+        {\"event\":\"media.scrobble\",\"Account\":{\"id\":1,\"title\":\"Owner\"},\"Metadata\":{\"type\":\"movie\",\"title\":\"A {Movie}\"}}\r\n\
+        --b1\r\nContent-Disposition: form-data; name=\"thumb\"; filename=\"thumb.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n"
+        .to_vec();
+    body.extend_from_slice(b"\xff\xd8\xff\xe0{\x00}\xfe\r\n--b1--\r\n");
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/plex/inbound")
+        .header("Content-Type", "multipart/form-data; boundary=b1")
+        .body(Body::from(body))
+        .unwrap();
+    assert_eq!(router.oneshot(req).await.unwrap().status(), StatusCode::OK);
+    let (plays, total) = db.list_plex_scrobbles(10, 0, None, None).unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(plays[0].title, "A {Movie}");
+}
+
 #[tokio::test]
 async fn test_ombi_webhook_and_request_listing() {
     let temp_db = NamedTempFile::new().expect("Failed to create temp db");

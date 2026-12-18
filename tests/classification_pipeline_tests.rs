@@ -65,8 +65,6 @@ async fn test_four_tier_classification_pipeline() {
         auto_purge_min_space_gb: None,
         auto_purge_ratio: None,
         auto_purge_age_days: None,
-        auto_purge_seeds: None,
-        auto_purge_match_count: None,
         auto_purge_enabled: false,
         media_dir_overrides: overrides,
     });

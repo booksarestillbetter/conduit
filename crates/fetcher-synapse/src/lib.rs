@@ -154,7 +154,7 @@ impl SynapseClient {
             magnet_link: None,
             corrupt_ever: None,
             seconds_downloading: None,
-            seconds_seeding: None,
+            seconds_seeding: s.seconds_seeding.map(|v| v as i64),
             activity_date: None,
             queue_position: s.queue_position as i64,
             sequential_download: false,
@@ -508,6 +508,15 @@ impl TorrentClientTrait for SynapseClient {
     async fn get_free_space(&self, _path: &str) -> anyhow::Result<i64> {
         let stats = self.client.get_session_stats().await?;
         Ok(stats.free_disk_space_bytes as i64)
+    }
+
+    async fn get_disk_space(&self, _path: &str) -> anyhow::Result<fetcher_core::models::DiskSpace> {
+        let stats = self.client.get_session_stats().await?;
+        Ok(fetcher_core::models::DiskSpace {
+            free: stats.free_disk_space_bytes as i64,
+            // 0 from daemons that predate the field.
+            total: Some(stats.total_disk_space_bytes as i64).filter(|t| *t > 0),
+        })
     }
 
     async fn get_session(&self) -> anyhow::Result<serde_json::Value> {

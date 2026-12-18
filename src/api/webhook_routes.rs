@@ -42,21 +42,21 @@ fn extract_plex_json(headers: &HeaderMap, body_bytes: &[u8]) -> Option<serde_jso
         }
     }
 
-    // 2. Multipart form data (Plex standard: form field `payload` containing JSON)
-    if let Ok(body_str) = std::str::from_utf8(body_bytes) {
-        // Look for payload="{...}" or standard urlencoded payload=
-        if let Some(pos) = body_str.find("name=\"payload\"") {
-            let rest = &body_str[pos..];
-            if let Some(start_json) = rest.find('{') {
-                if let Some(end_json) = rest.rfind('}') {
-                    let json_slice = &rest[start_json..=end_json];
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_slice) {
-                        return Some(val);
-                    }
-                }
+    // 2. Multipart form data (Plex standard: form field `payload` containing JSON, often followed
+    // by a `thumb` JPEG, so the body as a whole is not text)
+    let marker = b"name=\"payload\"";
+    if let Some(pos) = body_bytes.windows(marker.len()).position(|w| w == marker) {
+        let rest = &body_bytes[pos + marker.len()..];
+        if let Some(start) = rest.iter().position(|b| *b == b'{') {
+            // Reads exactly one JSON value and ignores whatever follows it.
+            let mut values = serde_json::Deserializer::from_slice(&rest[start..]).into_iter::<serde_json::Value>();
+            if let Some(Ok(val)) = values.next() {
+                return Some(val);
             }
         }
+    }
 
+    if let Ok(body_str) = std::str::from_utf8(body_bytes) {
         // 3. Fallback: urlencoded payload=
         if let Some(encoded) = body_str.strip_prefix("payload=") {
             let decoded = urlencoding_decode(encoded);
@@ -103,14 +103,14 @@ pub async fn plex_inbound(
     State(config_mgr): State<ConfigManager>,
     State(db): State<Database>,
     headers: HeaderMap,
-    body: String,
+    body: axum::body::Bytes,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let config = config_mgr.get().await;
     if !crate::api::arr_routes::verify_webhook_secret_headers(&headers, Some(&config.plex.token), &["x-plex-token", "x-webhook-secret"]) {
         return Err((StatusCode::UNAUTHORIZED, Json(json!({"status": "error", "message": "Invalid Plex webhook token"}))));
     }
 
-    let payload = extract_plex_json(&headers, body.as_bytes()).ok_or_else(|| {
+    let payload = extract_plex_json(&headers, &body).ok_or_else(|| {
         (
             StatusCode::BAD_REQUEST,
             Json(json!({ "status": "error", "message": "Failed to parse Plex webhook payload" })),
@@ -195,6 +195,8 @@ pub async fn plex_inbound(
     if config.plex.digest_scrobbles {
         if let Err(e) = db.save_plex_scrobble(&scrobble_record) {
             warn!("Failed to save Plex scrobble to database: {}", e);
+        } else if event == "media.scrobble" {
+            crate::engines::watch_sync::request_sync();
         }
     }
 
@@ -576,7 +578,7 @@ pub async fn ombi_inbound(
 
             // Also ensure an initial grab record exists or is updated with this post_id so Arr grabs inherit it seamlessly
             let grab_id = format!("ombi_{}", req_id_clone);
-            let existing_grab = db_clone.find_arr_grab_by_ids_or_title(None, None, imdb_id_clone.as_deref(), tmdb_id, tvdb_id, Some(&title_clone)).ok().flatten();
+            let existing_grab = db_clone.find_arr_grab_by_ids_or_title(crate::db::ZoneScope::Any, None, None, imdb_id_clone.as_deref(), tmdb_id, tvdb_id, Some(&title_clone)).ok().flatten();
             let grab_rec = ArrGrabRecord {
                 id: existing_grab.as_ref().map(|g| g.id.clone()).unwrap_or(grab_id),
                 scene_name: title_clone.clone(),

@@ -152,8 +152,8 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/api/plex/oauth/poll/{pin_id}", get(plex_oauth_routes::poll_oauth_pin))
         .route("/api/plex/oauth/add-server", post(plex_oauth_routes::add_oauth_plex_server))
         .route("/api/trakt/test-connection", post(integration_routes::test_trakt_connection))
-        .route("/api/trakt/pkce/start", post(integration_routes::start_trakt_pkce))
-        .route("/api/trakt/pkce/exchange", post(integration_routes::exchange_trakt_pkce))
+        .route("/api/trakt/device/start", post(integration_routes::start_trakt_device_login))
+        .route("/api/trakt/device/poll", post(integration_routes::poll_trakt_device_login))
         .route("/api/notifications/test", post(integration_routes::send_test_notification))
         .route("/api/pipeline/test-regex", post(integration_routes::test_pipeline_regex))
 
@@ -200,6 +200,8 @@ static SHARED_HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::Onc
 pub fn shared_http_client() -> &'static reqwest::Client {
     SHARED_HTTP_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
+            // Some services (Trakt, for one) refuse requests that don't say who is asking.
+            .user_agent(concat!("Conduit/", env!("CARGO_PKG_VERSION")))
             .timeout(std::time::Duration::from_secs(15))
             .pool_max_idle_per_host(16)
             .build()

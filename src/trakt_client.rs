@@ -1,8 +1,6 @@
 // src/trakt_client.rs
-//! Trakt API calls for the watch-status sync's read-back direction (`engines::watch_sync`).
-//! The existing write direction (pushing local Plex scrobbles into Trakt's `/sync/history`) has
-//! lived inline in `watch_sync.rs` since before this module existed — left as-is rather than
-//! moved, to keep this change scoped to the new read-back functionality.
+//! Trakt API calls: signing in, keeping the token fresh, and reading and adding to the account's
+//! watch history (`engines::watch_sync`).
 
 use crate::config::ConfigManager;
 use serde::Deserialize;
@@ -18,46 +16,48 @@ fn http_client() -> reqwest::Client {
     crate::api::shared_http_client().clone()
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct TraktIds {
     pub imdb: Option<String>,
     pub tmdb: Option<i64>,
     pub tvdb: Option<i64>,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct TraktMovie {
+impl TraktIds {
+    /// In the form Plex uses for an item's ids.
+    pub fn plex_guids(&self) -> Vec<String> {
+        [
+            self.imdb.as_ref().map(|id| format!("imdb://{id}")),
+            self.tmdb.map(|id| format!("tmdb://{id}")),
+            self.tvdb.map(|id| format!("tvdb://{id}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TraktTitle {
     pub ids: TraktIds,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct WatchedMovieEntry {
-    pub last_watched_at: String,
-    pub movie: TraktMovie,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct TraktShow {
-    pub ids: TraktIds,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct WatchedEpisode {
+#[derive(Debug, Clone, Deserialize)]
+pub struct TraktEpisode {
+    pub season: i64,
     pub number: i64,
-    pub last_watched_at: String,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct WatchedSeason {
-    pub number: i64,
-    pub episodes: Vec<WatchedEpisode>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct WatchedShowEntry {
-    pub show: TraktShow,
+/// One play in the account's history: a movie, or an episode together with its show.
+#[derive(Debug, Clone, Deserialize)]
+pub struct HistoryEntry {
+    pub watched_at: String,
     #[serde(default)]
-    pub seasons: Vec<WatchedSeason>,
+    pub movie: Option<TraktTitle>,
+    #[serde(default)]
+    pub episode: Option<TraktEpisode>,
+    #[serde(default)]
+    pub show: Option<TraktTitle>,
 }
 
 fn auth_headers(req: reqwest::RequestBuilder, client_id: &str, access_token: &str) -> reqwest::RequestBuilder {
@@ -67,28 +67,50 @@ fn auth_headers(req: reqwest::RequestBuilder, client_id: &str, access_token: &st
         .header("Authorization", format!("Bearer {}", access_token))
 }
 
-/// `GET /sync/watched/movies` — every movie Trakt has ever marked watched for this account, each
-/// with a `last_watched_at` timestamp. The caller (`engines::watch_sync`) filters this against
-/// its own stored watermark rather than this function doing any date filtering itself, since
-/// Trakt's `/sync/watched/*` endpoints don't support a server-side `start_at` filter (unlike
-/// `/sync/history/*`, which does but paginates differently) — sizes here are a single user's
-/// movie library, not expected to be large enough for that to matter.
-pub async fn fetch_watched_movies(client_id: &str, access_token: &str) -> anyhow::Result<Vec<WatchedMovieEntry>> {
-    let res = auth_headers(http_client().get(format!("{API_BASE}/sync/watched/movies")), client_id, access_token)
-        .send()
-        .await?
-        .error_for_status()?;
-    Ok(res.json().await?)
+/// `GET /sync/history`: every play since `since` (or ever), newest first, read page by page.
+pub async fn fetch_history(
+    base_url: &str,
+    client_id: &str,
+    access_token: &str,
+    since: Option<chrono::DateTime<chrono::Utc>>,
+) -> anyhow::Result<Vec<HistoryEntry>> {
+    let mut all = Vec::new();
+    let mut page = 1u32;
+    loop {
+        let mut query = vec![("page", page.to_string()), ("limit", "250".to_string())];
+        if let Some(since) = since {
+            query.push(("start_at", since.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)));
+        }
+        let req = http_client()
+            .get(format!("{}/sync/history", base_url.trim_end_matches('/')))
+            .query(&query);
+        let res = auth_headers(req, client_id, access_token).send().await?.error_for_status()?;
+        let pages: u32 = res
+            .headers()
+            .get("x-pagination-page-count")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        all.extend(res.json::<Vec<HistoryEntry>>().await?);
+        if page >= pages {
+            return Ok(all);
+        }
+        page += 1;
+    }
 }
 
-/// `GET /sync/watched/shows` — every show Trakt has watched episodes for, nested
-/// `seasons[].episodes[]` each with their own `last_watched_at`.
-pub async fn fetch_watched_shows(client_id: &str, access_token: &str) -> anyhow::Result<Vec<WatchedShowEntry>> {
-    let res = auth_headers(http_client().get(format!("{API_BASE}/sync/watched/shows")), client_id, access_token)
+/// `POST /sync/history`. Returns how many plays Trakt recorded.
+pub async fn add_to_history(base_url: &str, client_id: &str, access_token: &str, body: &serde_json::Value) -> anyhow::Result<i64> {
+    let req = http_client().post(format!("{}/sync/history", base_url.trim_end_matches('/')));
+    let res: serde_json::Value = auth_headers(req, client_id, access_token)
+        .json(body)
         .send()
         .await?
-        .error_for_status()?;
-    Ok(res.json().await?)
+        .error_for_status()?
+        .json()
+        .await?;
+    let added = |kind: &str| res["added"][kind].as_i64().unwrap_or(0);
+    Ok(added("movies") + added("episodes"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -144,42 +166,87 @@ pub async fn refresh_tokens(
     })
 }
 
-/// `POST /oauth/token` with `authorization_code` + PKCE `code_verifier` (no `client_secret`
-/// required for PKCE apps).
-pub async fn exchange_pkce_code(
+/// What `POST /oauth/device/code` returns: the user types `user_code` at `verification_url`
+/// while we poll with `device_code` every `interval` seconds.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DeviceCode {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_url: String,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+/// Starts a device login. It needs no redirect: the `urn:ietf:wg:oauth:2.0:oob` address makes
+/// browsers open whatever app is registered for `urn:` links.
+pub async fn start_device_login(base_url: &str, client_id: &str) -> anyhow::Result<DeviceCode> {
+    let res = http_client()
+        .post(format!("{}/oauth/device/code", base_url.trim_end_matches('/')))
+        .json(&serde_json::json!({ "client_id": client_id.trim() }))
+        .send()
+        .await?;
+    match res.status().as_u16() {
+        200 => Ok(res.json().await?),
+        401 => anyhow::bail!("Trakt doesn't recognise this Client ID; check it against your app on Trakt"),
+        s => anyhow::bail!("Trakt refused to start the sign-in (HTTP {s})"),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DevicePoll {
+    /// Not approved yet (or Trakt is briefly unavailable): ask again after the interval.
+    Pending,
+    Connected(RefreshedTokens),
+    /// This login is over; the text says why.
+    Failed(String),
+}
+
+/// Asks once whether the user has approved the device login.
+pub async fn poll_device_login(
     base_url: &str,
     client_id: &str,
     client_secret: &str,
-    code: &str,
-    redirect_uri: &str,
-    code_verifier: &str,
-) -> anyhow::Result<RefreshedTokens> {
-    let mut body = serde_json::json!({
-        "code": code.trim(),
-        "client_id": client_id.trim(),
-        "redirect_uri": redirect_uri,
-        "grant_type": "authorization_code",
-        "code_verifier": code_verifier,
-    });
+    device_code: &str,
+) -> anyhow::Result<DevicePoll> {
+    let mut body = serde_json::json!({ "code": device_code, "client_id": client_id.trim() });
     if !client_secret.trim().is_empty() {
-        body["client_secret"] = serde_json::Value::String(client_secret.to_string());
+        body["client_secret"] = serde_json::Value::String(client_secret.trim().to_string());
     }
     let res = http_client()
-        .post(format!("{}/oauth/token", base_url.trim_end_matches('/')))
-        .header("Content-Type", "application/json")
+        .post(format!("{}/oauth/device/token", base_url.trim_end_matches('/')))
         .json(&body)
         .send()
         .await?;
     let status = res.status();
-    if !status.is_success() {
-        let err_body = res.text().await.unwrap_or_default();
-        anyhow::bail!("Trakt rejected the PKCE code exchange (HTTP {status}): {err_body}");
+    if status.is_success() {
+        let t: TokenResponse = res.json().await?;
+        return Ok(DevicePoll::Connected(RefreshedTokens {
+            access_token: t.access_token,
+            refresh_token: t.refresh_token,
+            expires_at: t.created_at.unwrap_or_else(|| chrono::Utc::now().timestamp()) + t.expires_in,
+        }));
     }
-    let t: TokenResponse = res.json().await?;
-    Ok(RefreshedTokens {
-        access_token: t.access_token,
-        refresh_token: t.refresh_token,
-        expires_at: t.created_at.unwrap_or_else(|| chrono::Utc::now().timestamp()) + t.expires_in,
+    if status.as_u16() == 429 || status.is_server_error() {
+        return Ok(DevicePoll::Pending);
+    }
+    // Trakt answers with bare status codes; a standard OAuth error in the body is honoured too.
+    let error = res
+        .json::<serde_json::Value>()
+        .await
+        .ok()
+        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+        .unwrap_or_default();
+    Ok(match (status.as_u16(), error.as_str()) {
+        (_, "authorization_pending" | "slow_down") | (400, "") => DevicePoll::Pending,
+        (418, _) | (_, "access_denied") => DevicePoll::Failed("The sign-in was declined on Trakt.".into()),
+        (410, _) | (_, "expired_token") => {
+            DevicePoll::Failed("The Trakt code expired before it was approved; please start again.".into())
+        }
+        (404 | 409, _) => DevicePoll::Failed("This Trakt code is no longer valid; please start again.".into()),
+        (401, _) | (_, "invalid_client") => DevicePoll::Failed(
+            "Trakt rejected the app's credentials. Check the Client ID, and enter the Client Secret from your app on Trakt.".into(),
+        ),
+        (s, _) => DevicePoll::Failed(format!("Trakt refused the sign-in (HTTP {s} {error}).")),
     })
 }
 
@@ -292,6 +359,12 @@ mod tests {
                     }
                     buf.extend_from_slice(&chunk[..n]);
                 }
+                // Trakt blocks requests without a User-Agent, so this stand-in does too.
+                let (status, body) = if head.contains("\r\nuser-agent: conduit/") {
+                    (status, body.clone())
+                } else {
+                    (403, serde_json::Value::Null)
+                };
                 if let Ok(v) = serde_json::from_slice(&buf[start..start + len]) {
                     seen2.lock().unwrap().push(v);
                 }
@@ -304,6 +377,68 @@ mod tests {
             }
         });
         (base, seen)
+    }
+
+    #[tokio::test]
+    async fn device_login_start_returns_the_code_to_type() {
+        let (base, seen) = trakt(200, serde_json::json!({
+            "device_code": "dev", "user_code": "ABCD1234",
+            "verification_url": "https://auth.trakt.tv/activate", "expires_in": 600, "interval": 6
+        }))
+        .await;
+        let d = start_device_login(&base, " cid ").await.unwrap();
+        assert_eq!((d.user_code.as_str(), d.interval), ("ABCD1234", 6));
+        assert_eq!(seen.lock().unwrap()[0], serde_json::json!({ "client_id": "cid" }));
+
+        let (base, _) = trakt(401, serde_json::json!({ "error": "invalid_client" })).await;
+        let err = start_device_login(&base, "cid").await.unwrap_err().to_string();
+        assert!(err.contains("Client ID"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn device_login_poll_tells_waiting_from_finished() {
+        let none = serde_json::Value::Null;
+        for (status, body) in [
+            (400, none.clone()),
+            (400, serde_json::json!({ "error": "authorization_pending" })),
+            (429, none.clone()),
+            (503, none.clone()),
+        ] {
+            let (base, _) = trakt(status, body).await;
+            assert_eq!(poll_device_login(&base, "cid", "", "dev").await.unwrap(), DevicePoll::Pending, "{status}");
+        }
+        for (status, body, text) in [
+            (404, none.clone(), "no longer valid"),
+            (409, none.clone(), "no longer valid"),
+            (410, none.clone(), "expired"),
+            (418, none.clone(), "declined"),
+            (401, none.clone(), "Client Secret"),
+            (400, serde_json::json!({ "error": "access_denied" }), "declined"),
+        ] {
+            let (base, _) = trakt(status, body).await;
+            match poll_device_login(&base, "cid", "", "dev").await.unwrap() {
+                DevicePoll::Failed(m) => assert!(m.contains(text), "{status}: {m}"),
+                other => panic!("{status}: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn device_login_poll_returns_tokens_and_sends_the_secret_only_when_set() {
+        let (base, seen) = trakt(200, serde_json::json!({
+            "access_token": "a", "refresh_token": "r", "expires_in": 100, "created_at": 1000
+        }))
+        .await;
+        let want = DevicePoll::Connected(RefreshedTokens {
+            access_token: "a".into(),
+            refresh_token: "r".into(),
+            expires_at: 1100,
+        });
+        assert_eq!(poll_device_login(&base, "cid", "", "dev").await.unwrap(), want);
+        assert_eq!(poll_device_login(&base, "cid", "shh", "dev").await.unwrap(), want);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0], serde_json::json!({ "code": "dev", "client_id": "cid" }));
+        assert_eq!(seen[1]["client_secret"], "shh");
     }
 
     fn cfg(expiry: Option<i64>) -> TraktConfig {

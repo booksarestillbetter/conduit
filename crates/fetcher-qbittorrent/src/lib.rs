@@ -56,6 +56,8 @@ struct QbitTorrentItem {
     #[serde(default)]
     pub completion_on: i64,
     #[serde(default)]
+    pub seeding_time: Option<i64>,
+    #[serde(default)]
     pub save_path: String,
     #[serde(default)]
     pub tracker: String,
@@ -271,7 +273,7 @@ impl QBittorrentClient {
             magnet_link: None,
             corrupt_ever: None,
             seconds_downloading: None,
-            seconds_seeding: None,
+            seconds_seeding: q.seeding_time,
             activity_date: None,
             sequential_download: q.seq_dl.unwrap_or(false),
             pieces: None,

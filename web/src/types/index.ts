@@ -351,6 +351,8 @@ export interface ArrTestConnectionResponse {
   success: boolean;
   message: string;
   app_version?: string;
+  root_folders?: string[];
+  quality_profiles?: string[];
 }
 
 export type FetcherNodeConfig = TransmissionNodeConfig;
@@ -372,8 +374,6 @@ export interface TransmissionNodeConfig {
   auto_purge_min_space_gb?: number;
   auto_purge_ratio?: number;
   auto_purge_age_days?: number;
-  auto_purge_seeds?: number;
-  auto_purge_match_count?: number;
   auto_purge_enabled: boolean;
   media_dir_overrides?: Record<string, string>;
 }
@@ -384,6 +384,10 @@ export interface ArrNodeConfig {
   api_key: string;
   base_path?: string;
   version: number;
+  /** Replicas only: link to an instance configured here, "global" or "zone:<id>". */
+  instance?: string;
+  /** Replicas only: quality profile name for copied items. */
+  quality_profile?: string;
 }
 
 /** An independent stack (e.g. "General Library" / "4K Library") grouping one Sonarr/Radarr/
@@ -395,6 +399,9 @@ export interface ZoneConfig {
   sonarr?: ArrNodeConfig;
   radarr?: ArrNodeConfig;
   lidarr?: ArrNodeConfig;
+  sonarr_replicas?: ArrNodeConfig[];
+  radarr_replicas?: ArrNodeConfig[];
+  lidarr_replicas?: ArrNodeConfig[];
   plex_node_names: string[];
   fetcher_node_names: string[];
   /** @deprecated legacy key name, kept only for reading configs not yet re-saved under `fetcher_node_names` */
@@ -628,10 +635,8 @@ export interface AppConfig {
     check_interval_secs: number;
     global_min_space_gb: number;
     max_purges_per_cycle: number;
-    default_target_ratio: number;
-    default_target_age_days: number;
-    default_target_seeds: number;
-    default_required_match_count: number;
+    min_seed_days: number;
+    min_seed_ratio: number;
   };
   file_sync: {
     enabled: boolean;

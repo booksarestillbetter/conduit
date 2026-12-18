@@ -16,12 +16,24 @@ import {
   AlertCircle,
   RotateCcw,
   ArrowRight,
+  Clock,
+  LayoutDashboard,
+  HeartPulse,
 } from 'lucide-react';
 import { AggregateStats, ArrStats, EventLogRecord, AppConfig, ArrGrabRecord, SystemHealthOverview, EngineStatus } from '../types';
 import { fetchEvents, fetchArrStats, triggerArrSyncNow, fetchSettings, fetchPipelineItems, fetchSystemHealth, fetchEngineHealth, fetchBandwidthHistory } from '../services/api';
 import { BandwidthChart, BandwidthDataPoint } from '../components/BandwidthChart';
 import { HealthPanel } from '../components/HealthPanel';
 import { useToast } from '../context/ToastContext';
+import type { PendingFetches, PendingState } from '../utils/pendingFetches';
+
+type DashboardTab = 'overview' | 'apps' | 'nodes' | 'health';
+const DASHBOARD_TABS: Array<{ id: DashboardTab; label: string; Icon: typeof Layers }> = [
+  { id: 'overview', label: 'Overview', Icon: LayoutDashboard },
+  { id: 'apps', label: 'Media Apps', Icon: Tv },
+  { id: 'nodes', label: 'Nodes', Icon: Server },
+  { id: 'health', label: 'Swarm & Health', Icon: HeartPulse },
+];
 
 interface DashboardProps {
   stats: AggregateStats | null;
@@ -37,7 +49,18 @@ interface DashboardProps {
   zone?: string;
   onNavigate: (route: string) => void;
   onViewDetails?: (compoundId: string) => void;
+  pendingFetches: PendingFetches;
+  onViewPending: () => void;
 }
+
+const PENDING_STATES: { id: PendingState; label: string; color: string; hint: string }[] = [
+  { id: 'downloading', label: 'Downloading', color: 'text-emerald-400', hint: 'Receiving data now' },
+  { id: 'stalled', label: 'Stalled', color: 'text-orange-400', hint: 'Started, but no peer is sending data' },
+  { id: 'queued', label: 'Queued', color: 'text-amber-300', hint: 'Waiting for a download slot' },
+  { id: 'checking', label: 'Checking', color: 'text-sky-400', hint: 'Verifying existing data' },
+  { id: 'paused', label: 'Paused', color: 'text-slate-300', hint: 'Stopped before finishing' },
+  { id: 'error', label: 'Errors', color: 'text-rose-400', hint: 'Unfinished, with an error' },
+];
 
 function formatBytes(bytes: number): string {
   if (bytes <= 0) return '0 B';
@@ -62,6 +85,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
   zone,
   onNavigate,
   onViewDetails,
+  pendingFetches,
+  onViewPending,
 }) => {
   const [events, setEvents] = useState<EventLogRecord[]>([]);
   const [pipelineItems, setPipelineItems] = useState<ArrGrabRecord[]>([]);
@@ -121,6 +146,16 @@ export const Dashboard: React.FC<DashboardProps> = ({
   }, [stats]);
 
   const [loadErrored, setLoadErrored] = useState(false);
+  // Sub-tabs keep the long sections (the tracker list in Swarm & Health can run to hundreds
+  // of rows) from pushing everything else far below the fold. Remembered between visits.
+  const [tab, setTab] = useState<DashboardTab>(() => {
+    const saved = localStorage.getItem('conduit.dashboard.tab');
+    return DASHBOARD_TABS.some((t) => t.id === saved) ? (saved as DashboardTab) : 'overview';
+  });
+  const selectTab = (t: DashboardTab) => {
+    setTab(t);
+    localStorage.setItem('conduit.dashboard.tab', t);
+  };
 
   // Manual/on-demand refresh only now — events/pipeline/arr-stats/engines arrive ambiently via
   // the WS props above, so this is for the explicit "refresh" button and right after a manual
@@ -306,7 +341,67 @@ export const Dashboard: React.FC<DashboardProps> = ({
         </div>
       </div>
 
+      {/* Pending Fetches */}
+      <button
+        type="button"
+        onClick={onViewPending}
+        className="block w-full rounded-2xl border border-slate-800 bg-slate-900/60 p-5 text-left shadow-lg hover:border-slate-700 transition-colors"
+      >
+        <div className="flex flex-col gap-5 lg:flex-row lg:items-center">
+          <div className="flex items-center space-x-4 lg:w-64 shrink-0">
+            <div className="rounded-xl bg-amber-500/10 p-2.5 text-amber-400 border border-amber-500/20">
+              <Clock className="h-5 w-5" />
+            </div>
+            <div>
+              <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">Pending Fetches</div>
+              <div className="text-3xl font-bold font-mono text-slate-100">{pendingFetches.total}</div>
+              <div className="text-xs text-slate-400">
+                {pendingFetches.total === 0 ? 'Nothing waiting' : `${formatBytes(pendingFetches.bytesLeft)} left to download`}
+              </div>
+            </div>
+          </div>
+          <div className="grid flex-1 grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6">
+            {PENDING_STATES.map((s) => {
+              const count = pendingFetches.counts[s.id];
+              return (
+                <div key={s.id} title={s.hint} className="rounded-lg bg-slate-800/60 p-2 text-center">
+                  <div className="text-xs text-slate-400">{s.label}</div>
+                  <div className={`mt-0.5 text-lg font-bold font-mono ${count > 0 ? s.color : 'text-slate-500'}`}>{count}</div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </button>
+
+      {/* Sub-tabs */}
+      <div className="flex flex-wrap items-center gap-1 border-b border-slate-800" role="tablist">
+        {DASHBOARD_TABS.map(({ id, label, Icon }) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={tab === id}
+            onClick={() => selectTab(id)}
+            className={`-mb-px flex items-center space-x-2 border-b-2 px-4 py-2.5 text-sm font-semibold transition-colors ${
+              tab === id
+                ? 'border-brand-500 text-brand-300'
+                : 'border-transparent text-slate-400 hover:text-slate-200 hover:border-slate-600'
+            }`}
+          >
+            <Icon className="h-4 w-4" />
+            <span>{label}</span>
+            {id === 'nodes' && stats && (
+              <span className="rounded-full bg-slate-800 px-1.5 py-0.5 text-[10px] font-mono text-slate-300">
+                {stats.connected_nodes}/{stats.total_nodes}
+              </span>
+            )}
+          </button>
+        ))}
+      </div>
+
       {/* Cluster Bandwidth Real-time Area Chart */}
+      {tab === 'overview' && (
       <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5 shadow-lg space-y-3">
         <div className="flex items-center justify-end space-x-1 bg-slate-950/60 p-1 rounded-xl border border-slate-800/60 w-fit ml-auto">
           {([['live', 'Live 5m'], [3, '3h'], [12, '12h'], [24, '24h'], [72, '72h']] as const).map(([val, label]) => (
@@ -331,8 +426,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
           onViewTorrent={onViewDetails}
         />
       </div>
+      )}
 
       {/* Cluster & Tracker Health Panel */}
+      {tab === 'health' && (
       <HealthPanel
         health={health}
         engines={engines}
@@ -342,8 +439,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
           onNavigate(`/fetchers?tracker=${encodeURIComponent(trackerHost)}`);
         }}
       />
+      )}
 
       {/* Middle Row: Arr Ecosystems & File Sync Queue */}
+      {tab === 'apps' && (
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
         {/* Sonarr TV Ecosystem */}
         <div className="rounded-2xl border border-slate-800 bg-slate-900/50 p-6 space-y-4 shadow-md">
@@ -554,7 +653,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
         </div>
       </div>
 
+      )}
+
       {/* Nodes Health Cards */}
+      {tab === 'nodes' && (
       <div className="space-y-4">
         <h2 className="text-lg font-bold text-slate-200 flex items-center space-x-2">
           <Server className="h-5 w-5 text-brand-400" />
@@ -615,7 +717,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
         </div>
       </div>
 
+      )}
+
       {/* Activity Feed & Ratio Distribution */}
+      {tab === 'overview' && (
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Ratio Distribution */}
         <div className="rounded-2xl border border-slate-800 bg-slate-900/50 p-6 space-y-4">
@@ -784,6 +889,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
           </div>
         </div>
       </div>
+      )}
     </div>
   );
 };

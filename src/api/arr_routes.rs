@@ -1,6 +1,7 @@
 // src/api/arr_routes.rs
 use crate::auth::{AppState, RequireAdmin, RequireArrWrite, RequireRead};
-use crate::db::ArrGrabRecord;
+use crate::config::ArrApp;
+use crate::db::{ArrGrabRecord, ZoneScope};
 use crate::notify::NotificationManager;
 use axum::{
     extract::{Path, Query, State},
@@ -36,6 +37,11 @@ pub struct ArrTestConnectionResponse {
     pub success: bool,
     pub message: String,
     pub app_version: Option<String>,
+    /// Choices the instance offers, for setting up replication.
+    #[serde(default)]
+    pub root_folders: Vec<String>,
+    #[serde(default)]
+    pub quality_profiles: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -564,6 +570,15 @@ async fn handle_arr_manual_interaction(
     Ok(Json(json!({"status": "ok", "event": "ManualInteractionRequired"})))
 }
 
+/// Row id for a grab that starts from a media request. The same request can be fulfilled by
+/// several instances (e.g. 1080p and 4K), each with its own row.
+fn request_stub_id(request_id: &str, zone_id: Option<&str>) -> String {
+    match zone_id {
+        Some(zone) => format!("ombi_{request_id}_{zone}"),
+        None => format!("ombi_{request_id}"),
+    }
+}
+
 async fn handle_arr_media_added(
     state: &AppState,
     app_name: &str,
@@ -612,7 +627,7 @@ async fn handle_arr_media_added(
     let tvdb_id = media_obj.and_then(|m| m.get("tvdbId")).and_then(|v| v.as_i64());
     let imdb_id = media_obj.and_then(|m| m.get("imdbId")).and_then(|v| v.as_str()).map(|s| s.to_string());
 
-    let existing_grab = state.db.find_arr_grab_by_ids_or_title(movie_id, series_id, imdb_id.as_deref(), tmdb_id, tvdb_id, Some(title)).ok().flatten();
+    let existing_grab = state.db.find_arr_grab_by_ids_or_title(ZoneScope::Only(zone_id), movie_id, series_id, imdb_id.as_deref(), tmdb_id, tvdb_id, Some(title)).ok().flatten();
     let existing_ombi = state.db.find_ombi_request_by_title_or_ids(title, imdb_id.as_deref(), tmdb_id, tvdb_id).ok().flatten();
     let existing_post_id = existing_grab.as_ref().and_then(|g| g.mattermost_post_id.clone())
         .or_else(|| existing_ombi.as_ref().and_then(|o| o.mattermost_post_id.clone()));
@@ -633,7 +648,7 @@ async fn handle_arr_media_added(
     let final_post_id = post_id_opt.or(existing_post_id);
 
     let grab_id = existing_grab.as_ref().map(|g| g.id.clone())
-        .or_else(|| existing_ombi.as_ref().map(|o| format!("ombi_{}", o.id)))
+        .or_else(|| existing_ombi.as_ref().map(|o| request_stub_id(&o.id, zone_id)))
         .unwrap_or_else(|| format!("track_{}_{}", app_name, uuid::Uuid::new_v4()));
 
     let grab_record = ArrGrabRecord {
@@ -755,7 +770,7 @@ async fn handle_arr_media_deleted(
 
     // A delete applies to the whole media item, which may have several concurrent grabs
     // (e.g. a 1080p and a 4K torrent) — mark every one of them, not just the newest.
-    let existing_grabs = state.db.find_arr_grabs_for_media(movie_id, series_id, None, None, Some(title)).unwrap_or_default();
+    let existing_grabs = state.db.find_arr_grabs_for_media(zone_id, movie_id, series_id, None, None, Some(title)).unwrap_or_default();
     let now = Utc::now();
     let event_type_name = if is_movie { "MovieDelete" } else { "SeriesDelete" };
 
@@ -889,7 +904,7 @@ async fn handle_lidarr_artist_added(
 
     let artist_id = artist.and_then(|a| a.get("id")).and_then(|v| v.as_i64());
 
-    let existing_grab = state.db.find_arr_grab_by_ids_or_title(None, None, None, None, None, Some(title)).ok().flatten();
+    let existing_grab = state.db.find_arr_grab_by_ids_or_title(ZoneScope::Only(zone_id), None, None, None, None, None, Some(title)).ok().flatten();
     let existing_ombi = state.db.find_ombi_request_by_title_or_ids(title, None, None, None).ok().flatten();
     let existing_post_id = existing_grab.as_ref().and_then(|g| g.mattermost_post_id.clone())
         .or_else(|| existing_ombi.as_ref().and_then(|o| o.mattermost_post_id.clone()));
@@ -910,7 +925,7 @@ async fn handle_lidarr_artist_added(
     let final_post_id = post_id_opt.or(existing_post_id);
 
     let grab_id = existing_grab.as_ref().map(|g| g.id.clone())
-        .or_else(|| existing_ombi.as_ref().map(|o| format!("ombi_{}", o.id)))
+        .or_else(|| existing_ombi.as_ref().map(|o| request_stub_id(&o.id, zone_id)))
         .unwrap_or_else(|| format!("track_lidarr_{}", uuid::Uuid::new_v4()));
 
     let grab_record = ArrGrabRecord {
@@ -1016,7 +1031,7 @@ async fn handle_lidarr_deleted(
     // Prefer the album id for an album delete (so the artist's other albums are untouched);
     // an artist delete matches by artist id. Either way, mark every matching grab row.
     let (match_artist_id, match_album_id) = if album_id.is_some() { (None, album_id) } else { (artist_id, None) };
-    let existing_grabs = state.db.find_arr_grabs_for_media(None, None, match_artist_id, match_album_id, Some(&title)).unwrap_or_default();
+    let existing_grabs = state.db.find_arr_grabs_for_media(zone_id, None, None, match_artist_id, match_album_id, Some(&title)).unwrap_or_default();
     let now = Utc::now();
 
     if !existing_grabs.is_empty() {
@@ -1396,9 +1411,9 @@ pub async fn process_sonarr_inbound_direct(
         .or_else(|| {
             let ep_id = episode_ids.first().copied();
             let ep_num = episode_numbers.first().copied();
-            state.db.find_arr_grab_by_series_episode(series_id, season_number, ep_num, ep_id).ok().flatten()
+            state.db.find_arr_grab_by_series_episode(zone_id.as_deref(), series_id, season_number, ep_num, ep_id).ok().flatten()
         })
-        .or_else(|| state.db.find_arr_grab_by_ids_or_title(None, series_id, imdb_id.as_deref(), None, tvdb_id, Some(series_title)).ok().flatten())
+        .or_else(|| state.db.find_arr_grab_by_ids_or_title(ZoneScope::Only(zone_id.as_deref()), None, series_id, imdb_id.as_deref(), None, tvdb_id, Some(series_title)).ok().flatten())
         .filter(|g| !is_concurrent_distinct_grab(g, download_id.as_deref()));
 
     let grab_id = existing_grab.as_ref().map(|g| g.id.clone())
@@ -1790,7 +1805,7 @@ pub async fn process_radarr_inbound_direct(
                 None
             }
         })
-        .or_else(|| state.db.find_arr_grab_by_ids_or_title(movie_id, None, imdb_id.as_deref(), tmdb_id, None, Some(movie_title)).ok().flatten())
+        .or_else(|| state.db.find_arr_grab_by_ids_or_title(ZoneScope::Only(zone_id.as_deref()), movie_id, None, imdb_id.as_deref(), tmdb_id, None, Some(movie_title)).ok().flatten())
         .filter(|g| !is_concurrent_distinct_grab(g, download_id.as_deref()));
 
     let grab_id = existing_grab.as_ref().map(|g| g.id.clone())
@@ -2207,7 +2222,7 @@ pub async fn process_lidarr_inbound_direct(
                 None
             }
         })
-        .or_else(|| state.db.find_arr_grab_by_ids_or_title(None, None, None, None, None, Some(&media_title)).ok().flatten())
+        .or_else(|| state.db.find_arr_grab_by_ids_or_title(ZoneScope::Only(zone_id.as_deref()), None, None, None, None, None, Some(&media_title)).ok().flatten())
         .filter(|g| !is_concurrent_distinct_grab(g, download_id.as_deref()));
 
     let grab_id = existing_grab.as_ref().map(|g| g.id.clone())
@@ -2389,77 +2404,75 @@ fn format_bytes_str(bytes: i64) -> String {
 )]
 pub async fn test_arr_connection(
     _admin: RequireAdmin,
+    State(state): State<AppState>,
     Json(req): Json<ArrTestConnectionRequest>,
 ) -> Result<Json<ArrTestConnectionResponse>, StatusCode> {
     if crate::api::validate_integration_url(&req.base_url).is_err() {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let app = ArrApp::from_key(&req.app_type).ok_or(StatusCode::BAD_REQUEST)?;
+    let failed = |message: String| {
+        Ok(Json(ArrTestConnectionResponse {
+            success: false,
+            message,
+            app_version: None,
+            root_folders: Vec::new(),
+            quality_profiles: Vec::new(),
+        }))
+    };
+
+    // The settings page only has a masked key for saved instances. The real one is only ever
+    // sent to the address it was saved for.
+    let api_key = if req.api_key == crate::config::SECRET_MASK {
+        match state.config.get().await.saved_arr_key(app, &req.base_url) {
+            Some(key) => key,
+            None => return failed("Enter the API key again to test a changed address".to_string()),
+        }
+    } else {
+        req.api_key
+    };
+
     let client = crate::api::shared_http_client();
-
-    let is_lidarr = req.app_type.eq_ignore_ascii_case("lidarr");
-    let primary_url = if is_lidarr {
-        format!("{}/api/v1/system/status", req.base_url.trim_end_matches('/'))
-    } else {
-        format!("{}/api/v3/system/status", req.base_url.trim_end_matches('/'))
+    let node = crate::config::ArrNodeConfig {
+        name: app.label().to_string(),
+        base_url: req.base_url,
+        api_key,
+        ..Default::default()
     };
-
-    let fallback_url = if is_lidarr {
-        format!("{}/api/v3/system/status", req.base_url.trim_end_matches('/'))
-    } else {
-        format!("{}/api/v1/system/status", req.base_url.trim_end_matches('/'))
+    let status_url = format!("{}/system/status", crate::engines::arr_sync::api_base(app, &node));
+    let res = match client.get(&status_url).header("X-Api-Key", &node.api_key).send().await {
+        Ok(r) => r,
+        Err(e) => return failed(format!("Failed to reach host: {}", e.without_url())),
     };
-
-    let mut res = client.get(&primary_url)
-        .header("X-Api-Key", &req.api_key)
-        .send()
-        .await;
-
-    if let Ok(ref r) = res {
-        if r.status() == reqwest::StatusCode::NOT_FOUND {
-            // Try fallback API version
-            if let Ok(fallback_res) = client.get(&fallback_url)
-                .header("X-Api-Key", &req.api_key)
-                .send()
-                .await
-            {
-                res = Ok(fallback_res);
-            }
-        }
+    match res.status() {
+        s if s.is_success() => {}
+        StatusCode::UNAUTHORIZED => return failed("The API key was rejected".to_string()),
+        s => return failed(format!("Instance returned status HTTP {s}")),
+    }
+    let data: serde_json::Value = res.json().await.unwrap_or_default();
+    if let Some(name) = data["appName"].as_str().filter(|n| !n.eq_ignore_ascii_case(app.label())) {
+        return failed(format!("That address is {name}, not {}", app.label()));
     }
 
-    match res {
-        Ok(r) if r.status().is_success() => {
-            let data: serde_json::Value = r.json().await.unwrap_or_default();
-            let version = data.get("version").and_then(|v| v.as_str()).map(|s| s.to_string());
-            Ok(Json(ArrTestConnectionResponse {
-                success: true,
-                message: "Successfully connected to instance!".to_string(),
-                app_version: version,
-            }))
-        }
-        Ok(r) => {
-            Ok(Json(ArrTestConnectionResponse {
-                success: false,
-                message: format!("Instance returned status HTTP {}", r.status()),
-                app_version: None,
-            }))
-        }
-        Err(e) => {
-            Ok(Json(ArrTestConnectionResponse {
-                success: false,
-                message: format!("Failed to reach host: {}", e),
-                app_version: None,
-            }))
-        }
-    }
+    let names = |list: anyhow::Result<Vec<serde_json::Value>>, key: &str| -> Vec<String> {
+        list.unwrap_or_default().iter().filter_map(|v| v[key].as_str().map(str::to_string)).collect()
+    };
+    use crate::engines::arr_sync::get_list;
+    Ok(Json(ArrTestConnectionResponse {
+        success: true,
+        message: "Successfully connected to instance!".to_string(),
+        app_version: data["version"].as_str().map(str::to_string),
+        root_folders: names(get_list(client, app, &node, "rootfolder").await, "path"),
+        quality_profiles: names(get_list(client, app, &node, "qualityprofile").await, "name"),
+    }))
 }
 
 #[utoipa::path(
     post,
     path = "/api/arr/sync-now",
     tag = "Arr Tracking",
-    summary = "Trigger Master-to-Slave Sync Now",
-    description = "Immediately executes a manual synchronization of libraries from master to slave Arr nodes.",
+    summary = "Copy libraries to replicas now",
+    description = "Copies library entries from every instance (global and per zone) to its replicas. Returns per-replica counts, or status `running` if the copy takes longer than 20 seconds.",
     request_body = ArrSyncNowRequest,
     responses(
         (status = 200, description = "Sync completed")
@@ -2470,38 +2483,47 @@ pub async fn trigger_arr_sync_now(
     State(state): State<AppState>,
     Json(req): Json<ArrSyncNowRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let apps: Vec<ArrApp> = if req.app_type.eq_ignore_ascii_case("all") {
+        ArrApp::ALL.to_vec()
+    } else {
+        let app = ArrApp::from_key(&req.app_type)
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, Json(json!({"error": format!("Unknown app '{}'", req.app_type)}))))?;
+        vec![app]
+    };
     let config = state.config.get().await;
+    let db = state.db.clone();
 
-    let mut sync_logs = Vec::new();
-
-    if req.app_type == "sonarr" || req.app_type == "all" {
-        if let Some(ref primary) = config.sonarr.primary {
-            sync_logs.push(format!("Initiating Sonarr sync from primary '{}' to {} replicas...", primary.name, config.sonarr.replicas.len()));
-            let _ = state.db.log_event("arr_sync", "info", "Manual Sonarr primary-to-replica sync triggered", None);
-            crate::engines::arr_sync::sync_sonarr_instances(&config).await;
+    // A first copy of a large library takes far longer than a request should, so it runs on its
+    // own and only a quick result is waited for.
+    let run = tokio::spawn(async move {
+        let mut results = Vec::new();
+        for app in apps {
+            results.extend(crate::engines::arr_sync::replicate_app(&config, app, &db).await);
         }
-    }
-
-    if req.app_type == "radarr" || req.app_type == "all" {
-        if let Some(ref primary) = config.radarr.primary {
-            sync_logs.push(format!("Initiating Radarr sync from primary '{}' to {} replicas...", primary.name, config.radarr.replicas.len()));
-            let _ = state.db.log_event("arr_sync", "info", "Manual Radarr primary-to-replica sync triggered", None);
-            crate::engines::arr_sync::sync_radarr_instances(&config).await;
+        results
+    });
+    let results = match tokio::time::timeout(std::time::Duration::from_secs(20), run).await {
+        Ok(Ok(results)) => results,
+        Ok(Err(e)) => return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()})))),
+        Err(_) => {
+            return Ok(Json(json!({
+                "status": "running",
+                "message": "Still copying. The result will appear in the events log.",
+                "results": [],
+            })))
         }
-    }
+    };
 
-    if req.app_type == "lidarr" || req.app_type == "all" {
-        if let Some(ref primary) = config.lidarr.primary {
-            sync_logs.push(format!("Initiating Lidarr sync from primary '{}' to {} replicas...", primary.name, config.lidarr.replicas.len()));
-            let _ = state.db.log_event("arr_sync", "info", "Manual Lidarr primary-to-replica sync triggered", None);
-            crate::engines::arr_sync::sync_lidarr_instances(&config).await;
-        }
-    }
-
+    let message = if results.is_empty() {
+        "Nothing to copy: no replicas are configured".to_string()
+    } else {
+        results.iter().map(|r| r.summary()).collect::<Vec<_>>().join("\n")
+    };
+    let ok = results.iter().all(|r| r.error.is_none());
     Ok(Json(json!({
-        "status": "ok",
-        "message": "Library synchronization executed",
-        "logs": sync_logs
+        "status": if ok { "ok" } else { "error" },
+        "message": message,
+        "results": results,
     })))
 }
 
@@ -3184,7 +3206,7 @@ pub async fn re_search_pipeline_item(
     let mut details = String::new();
 
     if grab.item_type == "movie" {
-        if let (Some(primary), Some(movie_id)) = (config.radarr.primary.as_ref(), grab.movie_id) {
+        if let (Some(primary), Some(movie_id)) = (config.arr_for_zone(ArrApp::Radarr, grab.zone_id.as_deref()), grab.movie_id) {
             let cmd_url = format!("{}/api/v3/command", primary.base_url.trim_end_matches('/'));
             let cmd_body = json!({
                 "name": "MoviesSearch",
@@ -3209,7 +3231,7 @@ pub async fn re_search_pipeline_item(
             }
         }
     } else if grab.item_type == "series" {
-        if let (Some(primary), Some(series_id)) = (config.sonarr.primary.as_ref(), grab.series_id) {
+        if let (Some(primary), Some(series_id)) = (config.arr_for_zone(ArrApp::Sonarr, grab.zone_id.as_deref()), grab.series_id) {
             let cmd_url = format!("{}/api/v3/command", primary.base_url.trim_end_matches('/'));
             let cmd_body = json!({
                 "name": "SeriesSearch",
@@ -3234,7 +3256,7 @@ pub async fn re_search_pipeline_item(
             }
         }
     } else if grab.item_type == "music" {
-        if let Some(ref primary) = config.lidarr.primary {
+        if let Some(primary) = config.arr_for_zone(ArrApp::Lidarr, grab.zone_id.as_deref()) {
             // Prefer a targeted AlbumSearchCommand when we know the album; otherwise fall back
             // to ArtistSearchCommand (searches the whole discography). Neither is possible
             // without at least one real Lidarr-side ID — sending an empty `albumIds: []` (the
@@ -3357,29 +3379,17 @@ pub async fn search_releases(
 
     let (base_url, api_key) = match params.item_type.as_str() {
         "movie" => {
-            let node = if let Some(ref zid) = params.zone_id {
-                config.zones.iter().find(|z| &z.id == zid).and_then(|z| z.radarr.as_ref()).or(config.radarr.primary.as_ref())
-            } else {
-                config.radarr.primary.as_ref()
-            };
+            let node = config.arr_for_zone(ArrApp::Radarr, params.zone_id.as_deref());
             let node = node.ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "Radarr is not configured"}))))?;
             (format!("{}/api/v3/release", node.base_url.trim_end_matches('/')), node.api_key.clone())
         }
         "series" => {
-            let node = if let Some(ref zid) = params.zone_id {
-                config.zones.iter().find(|z| &z.id == zid).and_then(|z| z.sonarr.as_ref()).or(config.sonarr.primary.as_ref())
-            } else {
-                config.sonarr.primary.as_ref()
-            };
+            let node = config.arr_for_zone(ArrApp::Sonarr, params.zone_id.as_deref());
             let node = node.ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "Sonarr is not configured"}))))?;
             (format!("{}/api/v3/release", node.base_url.trim_end_matches('/')), node.api_key.clone())
         }
         "music" => {
-            let node = if let Some(ref zid) = params.zone_id {
-                config.zones.iter().find(|z| &z.id == zid).and_then(|z| z.lidarr.as_ref()).or(config.lidarr.primary.as_ref())
-            } else {
-                config.lidarr.primary.as_ref()
-            };
+            let node = config.arr_for_zone(ArrApp::Lidarr, params.zone_id.as_deref());
             let node = node.ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "Lidarr is not configured"}))))?;
             let ver = if node.version == 3 { 1 } else { node.version };
             (format!("{}/api/v{}/release", node.base_url.trim_end_matches('/'), ver), node.api_key.clone())
@@ -3453,29 +3463,17 @@ pub async fn grab_release(
 
     let (base_url, api_key) = match payload.item_type.as_str() {
         "movie" => {
-            let node = if let Some(ref zid) = payload.zone_id {
-                config.zones.iter().find(|z| &z.id == zid).and_then(|z| z.radarr.as_ref()).or(config.radarr.primary.as_ref())
-            } else {
-                config.radarr.primary.as_ref()
-            };
+            let node = config.arr_for_zone(ArrApp::Radarr, payload.zone_id.as_deref());
             let node = node.ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "Radarr is not configured"}))))?;
             (format!("{}/api/v3/release", node.base_url.trim_end_matches('/')), node.api_key.clone())
         }
         "series" => {
-            let node = if let Some(ref zid) = payload.zone_id {
-                config.zones.iter().find(|z| &z.id == zid).and_then(|z| z.sonarr.as_ref()).or(config.sonarr.primary.as_ref())
-            } else {
-                config.sonarr.primary.as_ref()
-            };
+            let node = config.arr_for_zone(ArrApp::Sonarr, payload.zone_id.as_deref());
             let node = node.ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "Sonarr is not configured"}))))?;
             (format!("{}/api/v3/release", node.base_url.trim_end_matches('/')), node.api_key.clone())
         }
         "music" => {
-            let node = if let Some(ref zid) = payload.zone_id {
-                config.zones.iter().find(|z| &z.id == zid).and_then(|z| z.lidarr.as_ref()).or(config.lidarr.primary.as_ref())
-            } else {
-                config.lidarr.primary.as_ref()
-            };
+            let node = config.arr_for_zone(ArrApp::Lidarr, payload.zone_id.as_deref());
             let node = node.ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "Lidarr is not configured"}))))?;
             let ver = if node.version == 3 { 1 } else { node.version };
             (format!("{}/api/v{}/release", node.base_url.trim_end_matches('/'), ver), node.api_key.clone())

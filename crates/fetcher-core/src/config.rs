@@ -61,14 +61,12 @@ pub struct FetcherNodeConfig {
     pub music_pre: Option<String>,
     #[serde(default)]
     pub auto_purge_min_space_gb: Option<u64>,
+    /// Overrides `space_manager.min_seed_ratio` for this node.
     #[serde(default)]
     pub auto_purge_ratio: Option<f64>,
+    /// Overrides `space_manager.min_seed_days` for this node.
     #[serde(default)]
     pub auto_purge_age_days: Option<u64>,
-    #[serde(default)]
-    pub auto_purge_seeds: Option<u64>,
-    #[serde(default)]
-    pub auto_purge_match_count: Option<u32>,
     #[serde(default = "default_true")]
     pub auto_purge_enabled: bool,
     #[serde(default)]

@@ -287,6 +287,13 @@ pub struct Torrent {
     pub first_last_piece_priority: bool,
 }
 
+/// Space on the drive holding a path, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskSpace {
+    pub free: i64,
+    pub total: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct TorrentPeer {
     #[serde(default)]

@@ -175,6 +175,7 @@ pub async fn refresh_plex_sections(
 )]
 pub async fn test_trakt_connection(
     _admin: RequireAdmin,
+    State(state): State<AppState>,
     Json(req): Json<TraktTestRequest>,
 ) -> Result<Json<IntegrationTestResponse>, StatusCode> {
     let client = crate::api::shared_http_client();
@@ -185,7 +186,12 @@ pub async fn test_trakt_connection(
         .header("trakt-api-key", &req.client_id)
         .header("Content-Type", "application/json");
 
-    if let Some(ref token) = req.access_token {
+    // The settings page only ever sees the saved token masked.
+    let access_token = match req.access_token {
+        Some(t) if t == "********" => state.config.get().await.trakt.access_token,
+        other => other,
+    };
+    if let Some(token) = access_token {
         request = request.header("Authorization", format!("Bearer {}", token));
     }
 
@@ -216,137 +222,105 @@ pub async fn test_trakt_connection(
 }
 
 #[derive(Clone)]
-struct PendingTraktPkce {
+struct PendingTraktDevice {
     client_id: String,
     client_secret: String,
-    code_verifier: String,
-    redirect_uri: String,
-    created_at: std::time::Instant,
+    device_code: String,
+    expires_at: std::time::Instant,
 }
 
-static TRAKT_PKCE_STATES: std::sync::OnceLock<
-    parking_lot::Mutex<std::collections::HashMap<String, PendingTraktPkce>>,
+static TRAKT_DEVICE_LOGINS: std::sync::OnceLock<
+    parking_lot::Mutex<std::collections::HashMap<String, PendingTraktDevice>>,
 > = std::sync::OnceLock::new();
 
-fn pkce_store() -> &'static parking_lot::Mutex<std::collections::HashMap<String, PendingTraktPkce>> {
-    TRAKT_PKCE_STATES.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()))
+fn trakt_device_logins() -> &'static parking_lot::Mutex<std::collections::HashMap<String, PendingTraktDevice>> {
+    TRAKT_DEVICE_LOGINS.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()))
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
-pub struct TraktPkceStartRequest {
+pub struct TraktDeviceStartRequest {
     pub client_id: String,
     #[serde(default)]
     pub client_secret: String,
-    pub redirect_uri: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
-pub struct TraktPkceStartResponse {
-    pub authorize_url: String,
-    pub state: String,
-    pub redirect_uri: String,
+pub struct TraktDeviceStartResponse {
+    /// Identifies this sign-in when polling.
+    pub login_id: String,
+    /// What the user types at `verification_url`.
+    pub user_code: String,
+    pub verification_url: String,
+    pub expires_in: u64,
+    pub interval: u64,
 }
 
-pub async fn start_trakt_pkce(
+pub async fn start_trakt_device_login(
     _admin: RequireAdmin,
-    Json(req): Json<TraktPkceStartRequest>,
-) -> Result<Json<TraktPkceStartResponse>, (StatusCode, String)> {
-    use base64::Engine;
-    use rand::RngCore;
-    use sha2::{Digest, Sha256};
-
+    Json(req): Json<TraktDeviceStartRequest>,
+) -> Result<Json<TraktDeviceStartResponse>, (StatusCode, String)> {
     let client_id = req.client_id.trim().to_string();
     if client_id.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "Client ID is required".to_string()));
     }
+    let code = crate::trakt_client::start_device_login(crate::trakt_client::API_BASE, &client_id)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
 
-    let redirect_uri = req
-        .redirect_uri
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("urn:ietf:wg:oauth:2.0:oob")
-        .to_string();
-
-    let mut verifier_bytes = [0u8; 32];
-    rand::rng().fill_bytes(&mut verifier_bytes);
-    let code_verifier = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(verifier_bytes);
-
-    let challenge_digest = Sha256::digest(code_verifier.as_bytes());
-    let code_challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(challenge_digest);
-
-    let mut state_bytes = [0u8; 16];
-    rand::rng().fill_bytes(&mut state_bytes);
-    let state = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(state_bytes);
-
-    let authorize_url = format!(
-        "https://trakt.tv/oauth/authorize?response_type=code&client_id={}&redirect_uri={}&state={}&code_challenge={}&code_challenge_method=S256",
-        urlencoding::encode(&client_id),
-        urlencoding::encode(&redirect_uri),
-        urlencoding::encode(&state),
-        urlencoding::encode(&code_challenge),
-    );
-
-    let mut store = pkce_store().lock();
-    store.retain(|_, v| v.created_at.elapsed() < std::time::Duration::from_secs(900));
+    let login_id = crate::auth::oidc::random_urlsafe_token(16);
+    let now = std::time::Instant::now();
+    let mut store = trakt_device_logins().lock();
+    store.retain(|_, v| v.expires_at > now);
     store.insert(
-        state.clone(),
-        PendingTraktPkce {
+        login_id.clone(),
+        PendingTraktDevice {
             client_id,
             client_secret: req.client_secret,
-            code_verifier,
-            redirect_uri: redirect_uri.clone(),
-            created_at: std::time::Instant::now(),
+            device_code: code.device_code,
+            expires_at: now + std::time::Duration::from_secs(code.expires_in.min(3600)),
         },
     );
 
-    Ok(Json(TraktPkceStartResponse {
-        authorize_url,
-        state,
-        redirect_uri,
+    Ok(Json(TraktDeviceStartResponse {
+        login_id,
+        user_code: code.user_code,
+        verification_url: code.verification_url,
+        expires_in: code.expires_in,
+        interval: code.interval,
     }))
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
-pub struct TraktPkceExchangeRequest {
-    pub state: String,
-    pub code: String,
+pub struct TraktDevicePollRequest {
+    pub login_id: String,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
-pub struct TraktPkceExchangeResponse {
-    pub success: bool,
+pub struct TraktDevicePollResponse {
+    /// False while waiting for the user to approve the code on Trakt.
+    pub connected: bool,
     pub message: String,
-    pub expires_at: i64,
 }
 
-pub async fn exchange_trakt_pkce(
+pub async fn poll_trakt_device_login(
     _admin: RequireAdmin,
     State(app_state): State<AppState>,
-    Json(req): Json<TraktPkceExchangeRequest>,
-) -> Result<Json<TraktPkceExchangeResponse>, (StatusCode, String)> {
-    let pending = {
-        let mut store = pkce_store().lock();
-        store.remove(req.state.trim())
-    }
-    .ok_or_else(|| {
-        (
-            StatusCode::BAD_REQUEST,
-            "PKCE authorization session expired or not found; please start again".to_string(),
-        )
-    })?;
+    Json(req): Json<TraktDevicePollRequest>,
+) -> Result<Json<TraktDevicePollResponse>, (StatusCode, String)> {
+    use crate::trakt_client::DevicePoll;
 
-    if pending.created_at.elapsed() > std::time::Duration::from_secs(900) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "PKCE authorization session expired; please start again".to_string(),
-        ));
-    }
-
-    let code = req.code.trim();
-    if code.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "Authorization code is required".to_string()));
-    }
+    let login_id = req.login_id.trim();
+    let pending = trakt_device_logins()
+        .lock()
+        .get(login_id)
+        .filter(|p| p.expires_at > std::time::Instant::now())
+        .cloned()
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "This Trakt sign-in expired; please start again".to_string(),
+            )
+        })?;
 
     let secret = if pending.client_secret == "********" {
         app_state.config.get().await.trakt.client_secret
@@ -354,16 +328,35 @@ pub async fn exchange_trakt_pkce(
         pending.client_secret
     };
 
-    let tokens = crate::trakt_client::exchange_pkce_code(
+    let result = crate::trakt_client::poll_device_login(
         crate::trakt_client::API_BASE,
         &pending.client_id,
         &secret,
-        code,
-        &pending.redirect_uri,
-        &pending.code_verifier,
+        &pending.device_code,
     )
-    .await
-    .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    .await;
+    let tokens = match result {
+        Ok(DevicePoll::Connected(tokens)) => tokens,
+        Ok(DevicePoll::Failed(reason)) => {
+            trakt_device_logins().lock().remove(login_id);
+            return Err((StatusCode::BAD_REQUEST, reason));
+        }
+        Ok(DevicePoll::Pending) => {
+            return Ok(Json(TraktDevicePollResponse {
+                connected: false,
+                message: "Waiting for approval on Trakt".to_string(),
+            }))
+        }
+        Err(e) => {
+            // A dropped connection shouldn't end the sign-in; it expires on its own.
+            tracing::warn!("Couldn't check the Trakt sign-in, will retry: {e}");
+            return Ok(Json(TraktDevicePollResponse {
+                connected: false,
+                message: "Couldn't reach Trakt; retrying".to_string(),
+            }));
+        }
+    };
+    trakt_device_logins().lock().remove(login_id);
 
     let mut cfg = app_state.config.get().await;
     cfg.trakt.enabled = true;
@@ -380,10 +373,11 @@ pub async fn exchange_trakt_pkce(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    Ok(Json(TraktPkceExchangeResponse {
-        success: true,
-        message: "Connected to Trakt via PKCE and saved tokens!".to_string(),
-        expires_at: tokens.expires_at,
+    crate::engines::watch_sync::request_sync();
+
+    Ok(Json(TraktDevicePollResponse {
+        connected: true,
+        message: "Connected to Trakt!".to_string(),
     }))
 }
 

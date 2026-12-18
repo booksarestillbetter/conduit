@@ -170,7 +170,7 @@ fn test_sonarr_import_reconciliation_from_queue_source_path() {
     assert_eq!(found_by_source.release_title, "Lanterns.2026.S01E03.1080p.WEB.h264-ETHEL");
 
     // 3. Test lookup by series_id and episode_id / episode_number
-    let found_by_ep = db.find_arr_grab_by_series_episode(Some(101), Some(1), Some(3), Some(503))
+    let found_by_ep = db.find_arr_grab_by_series_episode(None, Some(101), Some(1), Some(3), Some(503))
         .expect("Query failed")
         .expect("Should match grab by series and episode IDs");
     assert_eq!(found_by_ep.id, grab_id);

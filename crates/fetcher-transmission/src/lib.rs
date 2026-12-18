@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use async_trait::async_trait;
+use fetcher_core::models::DiskSpace;
 use fetcher_core::{
     FetcherDriverFactory, FetcherNodeConfig, RetrieverClientType, Torrent, TorrentClientTrait,
 };
@@ -217,7 +218,7 @@ impl TransmissionClient {
             "sizeWhenDone", "leftUntilDone", "percentDone", "eta", "etaIdle",
             "error", "errorString", "peersConnected", "peersSendingToUs",
             "peersGettingFromUs", "addedDate", "doneDate", "downloadDir",
-            "trackerStats", "queuePosition", "sequential_download",
+            "trackerStats", "queuePosition", "sequential_download", "secondsSeeding",
         ]
     }
 
@@ -514,6 +515,14 @@ impl TransmissionClient {
         Ok(bytes)
     }
 
+    pub async fn get_disk_space(&self, path: &str) -> anyhow::Result<DiskSpace> {
+        let res = self.send_rpc("free-space", Some(json!({ "path": path }))).await?;
+        let read = |keys: [&str; 3]| keys.iter().find_map(|k| res.get(*k)).and_then(|v| v.as_i64()).filter(|n| *n >= 0);
+        let free = read(["size-bytes", "size_bytes", "sizeBytes"])
+            .ok_or_else(|| anyhow::anyhow!("Node {} did not report free space for {}", self.config.name, path))?;
+        Ok(DiskSpace { free, total: read(["total_size", "total-size", "totalSize"]).filter(|n| *n > 0) })
+    }
+
     pub async fn get_session(&self) -> anyhow::Result<Value> {
         self.send_rpc("session-get", None).await
     }
@@ -632,6 +641,10 @@ impl TorrentClientTrait for TransmissionAdapter {
 
     async fn get_free_space(&self, path: &str) -> anyhow::Result<i64> {
         self.inner.get_free_space(path).await
+    }
+
+    async fn get_disk_space(&self, path: &str) -> anyhow::Result<DiskSpace> {
+        self.inner.get_disk_space(path).await
     }
 
     async fn get_session(&self) -> anyhow::Result<Value> {

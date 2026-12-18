@@ -268,7 +268,7 @@ Interactive Swagger documentation is available at **`http://localhost:4242/swagg
 | | `PUT` | `/api/nodes/{name}/media-overrides` | Update node-specific folder mappings |
 | **Arr Pipeline** | `POST` | `/api/{sonarr,radarr,lidarr}/inbound` | Webhook intake (unauthenticated or shared-secret) |
 | | `POST` | `/api/arr/test-connection` | Test connection to Sonarr/Radarr/Lidarr |
-| | `POST` | `/api/arr/sync-now` | Trigger primary-to-replica library sync |
+| | `POST` | `/api/arr/sync-now` | Copy libraries from each instance to its replicas |
 | | `GET` | `/api/arr/stats` | Sonarr/Radarr/Lidarr live telemetry & counts |
 | | `GET` | `/api/arr/pipeline` | Conduit's Scent Trail pipeline browser |
 | | `POST` | `/api/arr/pipeline/{id}/re-search` | Trigger automatic re-search in Sonarr/Radarr |

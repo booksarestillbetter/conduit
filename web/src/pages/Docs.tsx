@@ -193,14 +193,14 @@ export const Docs: React.FC = () => {
             </div>
 
             <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-3">
-              <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">Step 3: Primary Configuration & API Keys</h3>
+              <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">Step 3: Add Your Instances</h3>
               <p className="text-xs text-slate-300 leading-relaxed">
-                Navigate to <strong className="text-brand-400">Conduit Settings &rarr; Sonarr & Radarr</strong> and enter the Primary instance URL (e.g. <code className="text-sky-300">http://192.168.1.100:8989</code>) and API Key.
+                Navigate to <strong className="text-brand-400">Conduit Settings &rarr; Arr Stack</strong>, click <strong>Add Instance</strong>, choose the app and whether it is global or belongs to a zone, then enter its URL (e.g. <code className="text-sky-300">http://192.168.1.100:8989</code>) and API Key.
               </p>
               <div className="rounded-xl bg-amber-500/10 border border-amber-500/20 p-3 text-xs text-amber-300 flex items-start space-x-2">
                 <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
                 <span>
-                  <strong>What if no Primary is configured?</strong> Conduit will still clean up dead torrents according to your rules and record the event in the System Audit Log, but automated re-search triggers will be safely skipped.
+                  <strong>What if no instance is configured?</strong> Conduit will still clean up dead torrents according to your rules and record the event in the System Audit Log, but automated re-search triggers will be safely skipped.
                 </span>
               </div>
             </div>

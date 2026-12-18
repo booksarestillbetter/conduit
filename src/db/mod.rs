@@ -101,6 +101,14 @@ pub struct ArrGrabHistoryEntry {
     pub created_at: String,
 }
 
+/// Which grabs a lookup may match. Instances number their items independently, so anything
+/// matched by an Arr id must stay within the zone (`None` = global) that reported it.
+#[derive(Debug, Clone, Copy)]
+pub enum ZoneScope<'a> {
+    Any,
+    Only(Option<&'a str>),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ArrGrabRecord {
     pub id: String,
@@ -1032,12 +1040,13 @@ impl Database {
             format!("AND NOT (status = 'fetched' AND download_id IS NOT NULL AND download_id != '' AND ?{n} != '' AND LOWER(download_id) != LOWER(?{n}))")
         };
 
-        // 2. Check by movie_id or series_id + season
+        // 2. Check by movie_id or series_id + season. Only within the same zone: another zone's
+        // instance uses the same ids for different items.
         if target_id == record.id {
             if let Some(mid) = record.movie_id {
                 let existing: Option<String> = conn.query_row(
-                    &format!("SELECT id FROM arr_grabs WHERE movie_id = ?1 {} LIMIT 1", not_other_active_torrent(2)),
-                    params![mid, incoming_did],
+                    &format!("SELECT id FROM arr_grabs WHERE movie_id = ?1 AND zone_id IS ?3 {} LIMIT 1", not_other_active_torrent(2)),
+                    params![mid, incoming_did, record.zone_id],
                     |row| row.get(0),
                 ).optional().unwrap_or(None);
                 if let Some(eid) = existing {
@@ -1048,10 +1057,10 @@ impl Database {
                 // so a new episode or season pack never overwrites an unrelated episode's row.
                 let existing: Option<String> = conn.query_row(
                     &format!(
-                        "SELECT id FROM arr_grabs WHERE series_id = ?1 AND season_number IS ?2 AND episode_numbers IS ?3 {} LIMIT 1",
+                        "SELECT id FROM arr_grabs WHERE series_id = ?1 AND season_number IS ?2 AND episode_numbers IS ?3 AND zone_id IS ?5 {} LIMIT 1",
                         not_other_active_torrent(4)
                     ),
-                    params![sid, record.season_number, record.episode_numbers, incoming_did],
+                    params![sid, record.season_number, record.episode_numbers, incoming_did, record.zone_id],
                     |row| row.get(0),
                 ).optional().unwrap_or(None);
                 if let Some(eid) = existing {
@@ -1063,8 +1072,8 @@ impl Database {
         // 3. Check by scene_name or release_title
         if target_id == record.id && !record.scene_name.is_empty() {
             let existing: Option<String> = conn.query_row(
-                &format!("SELECT id FROM arr_grabs WHERE (scene_name = ?1 OR release_title = ?1) {} LIMIT 1", not_other_active_torrent(2)),
-                params![record.scene_name, incoming_did],
+                &format!("SELECT id FROM arr_grabs WHERE (scene_name = ?1 OR release_title = ?1) AND zone_id IS ?3 {} LIMIT 1", not_other_active_torrent(2)),
+                params![record.scene_name, incoming_did, record.zone_id],
                 |row| row.get(0),
             ).optional().unwrap_or(None);
             if let Some(eid) = existing {
@@ -1595,6 +1604,7 @@ impl Database {
 
     pub fn find_arr_grab_by_series_episode(
         &self,
+        zone_id: Option<&str>,
         series_id: Option<i64>,
         season_number: Option<i64>,
         episode_number: Option<i64>,
@@ -1612,10 +1622,10 @@ impl Database {
                             quality, size_bytes, imdb_id, tmdb_id, tvdb_id, runtime_mins, rating,
                             mattermost_post_id, payload_json, created_at, updated_at, artist_id, album_id, zone_id
                      FROM arr_grabs
-                     WHERE series_id = ?1 AND episode_ids LIKE ?2
+                     WHERE series_id = ?1 AND episode_ids LIKE ?2 AND zone_id IS ?3
                      ORDER BY created_at DESC LIMIT 1"
                 )?;
-                let grab = stmt.query_row(params![s_id, ep_pattern], Self::map_arr_grab_row).optional()?;
+                let grab = stmt.query_row(params![s_id, ep_pattern, zone_id], Self::map_arr_grab_row).optional()?;
                 if grab.is_some() {
                     return Ok(grab);
                 }
@@ -1631,10 +1641,10 @@ impl Database {
                             quality, size_bytes, imdb_id, tmdb_id, tvdb_id, runtime_mins, rating,
                             mattermost_post_id, payload_json, created_at, updated_at, artist_id, album_id, zone_id
                      FROM arr_grabs
-                     WHERE series_id = ?1 AND season_number = ?2 AND (episode_numbers LIKE ?3 OR episode_numbers IS NULL)
+                     WHERE series_id = ?1 AND season_number = ?2 AND (episode_numbers LIKE ?3 OR episode_numbers IS NULL) AND zone_id IS ?4
                      ORDER BY created_at DESC LIMIT 1"
                 )?;
-                let grab = stmt.query_row(params![s_id, s_num, ep_pattern], Self::map_arr_grab_row).optional()?;
+                let grab = stmt.query_row(params![s_id, s_num, ep_pattern, zone_id], Self::map_arr_grab_row).optional()?;
                 if grab.is_some() {
                     return Ok(grab);
                 }
@@ -1680,8 +1690,10 @@ impl Database {
     /// Every grab row for one media item (for events that apply to the whole item, like a
     /// delete, where several concurrent torrents may each have their own row). Matches by
     /// the provided Arr ids; only when no id is available falls back to an exact title match.
+    /// Only rows of `zone_id` are considered: another instance uses the same ids for other items.
     pub fn find_arr_grabs_for_media(
         &self,
+        zone_id: Option<&str>,
         movie_id: Option<i64>,
         series_id: Option<i64>,
         artist_id: Option<i64>,
@@ -1699,22 +1711,28 @@ impl Database {
                     quality, size_bytes, imdb_id, tmdb_id, tvdb_id, runtime_mins, rating,
                     mattermost_post_id, payload_json, created_at, updated_at, artist_id, album_id, zone_id
              FROM arr_grabs
-             WHERE (?1 IS NOT NULL AND movie_id = ?1)
+             WHERE zone_id IS ?7
+               AND ((?1 IS NOT NULL AND movie_id = ?1)
                 OR (?2 IS NOT NULL AND series_id = ?2)
                 OR (?3 IS NOT NULL AND artist_id = ?3)
                 OR (?4 IS NOT NULL AND album_id = ?4)
-                OR (?5 = 0 AND ?6 != '' AND LOWER(title) = LOWER(?6))
+                OR (?5 = 0 AND ?6 != '' AND LOWER(title) = LOWER(?6)))
              ORDER BY created_at DESC"
         )?;
         let rows = stmt.query_map(
-            params![movie_id, series_id, artist_id, album_id, has_id as i64, title_clean],
+            params![movie_id, series_id, artist_id, album_id, has_id as i64, title_clean, zone_id],
             Self::map_arr_grab_row,
         )?;
         Ok(rows.flatten().collect())
     }
 
+    /// The newest grab row for a media item within `scope`. `ZoneScope::Only` also accepts a
+    /// request stub that no instance has claimed yet, so a zone's grab can pick up the request
+    /// that started it.
+    #[allow(clippy::too_many_arguments)]
     pub fn find_arr_grab_by_ids_or_title(
         &self,
+        scope: ZoneScope<'_>,
         movie_id: Option<i64>,
         series_id: Option<i64>,
         imdb_id: Option<&str>,
@@ -1733,17 +1751,24 @@ impl Database {
                     quality, size_bytes, imdb_id, tmdb_id, tvdb_id, runtime_mins, rating,
                     mattermost_post_id, payload_json, created_at, updated_at, artist_id, album_id, zone_id
              FROM arr_grabs
-             WHERE (movie_id IS NOT NULL AND ?1 IS NOT NULL AND movie_id = ?1)
+             WHERE (?7 OR zone_id IS ?8
+                    OR (zone_id IS NULL AND substr(id, 1, 5) = 'ombi_' AND movie_id IS NULL
+                        AND series_id IS NULL AND COALESCE(download_id, '') = ''))
+               AND ((movie_id IS NOT NULL AND ?1 IS NOT NULL AND movie_id = ?1)
                 OR (series_id IS NOT NULL AND ?2 IS NOT NULL AND series_id = ?2)
                 OR (imdb_id IS NOT NULL AND ?3 IS NOT NULL AND imdb_id != '' AND ?3 != '' AND LOWER(imdb_id) = LOWER(?3))
                 OR (tmdb_id IS NOT NULL AND ?4 IS NOT NULL AND tmdb_id = ?4)
                 OR (tvdb_id IS NOT NULL AND ?5 IS NOT NULL AND tvdb_id = ?5)
-                OR (?6 != '' AND (LOWER(title) = LOWER(?6) OR ?6 LIKE '%' || title || '%' OR title LIKE '%' || ?6 || '%'))
+                OR (?6 != '' AND (LOWER(title) = LOWER(?6) OR ?6 LIKE '%' || title || '%' OR title LIKE '%' || ?6 || '%')))
              ORDER BY created_at DESC LIMIT 1"
         )?;
 
+        let (any_zone, zone_id) = match scope {
+            ZoneScope::Any => (true, None),
+            ZoneScope::Only(z) => (false, z),
+        };
         let grab = stmt.query_row(
-            params![movie_id, series_id, imdb_id, tmdb_id, tvdb_id, title_clean],
+            params![movie_id, series_id, imdb_id, tmdb_id, tvdb_id, title_clean, any_zone, zone_id],
             Self::map_arr_grab_row,
         ).optional()?;
         Ok(grab)
@@ -2718,10 +2743,10 @@ impl Database {
         Ok(items)
     }
 
-    /// Unsynced scrobbles originating from a `sync_watch_status=true` Plex node, oldest first —
-    /// the actual eligible set for `engines::watch_sync`'s push-to-Trakt pass. Scrobbles from
-    /// non-participating (or unmatched-origin) servers are excluded here but still visible via
-    /// `list_plex_scrobbles` for the UI.
+    /// What `engines::watch_sync` sends to Trakt, oldest first: movies and episodes that the
+    /// server's owner finished (`media.scrobble`) on a `sync_watch_status=true` Plex node. This
+    /// table also holds play/pause/stop events and everyone else's plays; those must never reach
+    /// the owner's Trakt profile. Plex always gives the owner account ID 1 in webhooks.
     pub fn list_unsynced_scrobbles_from_nodes(&self, node_names: &[String], limit: usize) -> anyhow::Result<Vec<PlexScrobbleRecord>> {
         if node_names.is_empty() {
             return Ok(Vec::new());
@@ -2734,7 +2759,10 @@ impl Database {
                     rating_key, duration_ms, view_offset_ms, trakt_synced, raw_json, created_at,
                     source_node_name
              FROM plex_scrobbles
-             WHERE trakt_synced = 0 AND source_node_name IN ({})
+             WHERE trakt_synced = 0 AND event = 'media.scrobble'
+               AND media_type IN ('movie', 'episode')
+               AND json_extract(raw_json, '$.Account.id') = 1
+               AND source_node_name IN ({})
              ORDER BY created_at ASC LIMIT ?",
             placeholders
         );

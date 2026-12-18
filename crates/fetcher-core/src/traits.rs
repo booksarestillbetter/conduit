@@ -63,6 +63,10 @@ pub trait TorrentClientTrait: Send + Sync {
     async fn set_turtle_mode(&self, enabled: bool) -> anyhow::Result<()>;
     async fn update_blocklist(&self) -> anyhow::Result<i64>;
     async fn get_free_space(&self, path: &str) -> anyhow::Result<i64>;
+    /// Free space plus, where the daemon reports it, the drive's total size.
+    async fn get_disk_space(&self, path: &str) -> anyhow::Result<crate::models::DiskSpace> {
+        Ok(crate::models::DiskSpace { free: self.get_free_space(path).await?, total: None })
+    }
     async fn get_session(&self) -> anyhow::Result<serde_json::Value>;
     async fn set_session(&self, settings: serde_json::Value) -> anyhow::Result<()>;
     async fn get_session_stats(&self) -> anyhow::Result<serde_json::Value>;

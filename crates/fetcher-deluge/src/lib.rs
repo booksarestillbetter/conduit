@@ -227,7 +227,7 @@ impl DelugeClient {
             magnet_link: None,
             corrupt_ever: None,
             seconds_downloading: None,
-            seconds_seeding: None,
+            seconds_seeding: obj.get("seeding_time").and_then(|v| v.as_i64()),
             activity_date: None,
             sequential_download: false,
             pieces: None,
@@ -261,7 +261,7 @@ impl TorrentClientTrait for DelugeClient {
             "name", "hash", "state", "progress", "upload_payload_rate", "download_payload_rate",
             "total_uploaded", "total_done", "total_size", "tracker_status", "trackers",
             "save_path", "time_added", "num_seeds", "num_peers", "total_seeds", "total_peers",
-            "eta", "ratio",
+            "eta", "ratio", "seeding_time",
         ];
 
         let result = self.send_rpc("core.get_torrents_status", json!([{}, fields])).await?;
@@ -287,7 +287,7 @@ impl TorrentClientTrait for DelugeClient {
         let fields = vec![
             "name", "hash", "state", "progress", "upload_payload_rate", "download_payload_rate",
             "total_uploaded", "total_done", "total_size", "tracker_status", "trackers",
-            "save_path", "time_added", "num_seeds", "num_peers", "files", "file_progress", "peers", "ratio", "eta",
+            "save_path", "time_added", "num_seeds", "num_peers", "files", "file_progress", "peers", "ratio", "eta", "seeding_time",
         ];
 
         let result = self.send_rpc("core.get_torrent_status", json!([hash, fields])).await?;

@@ -1,5 +1,5 @@
 // src/engines/pipeline.rs
-use crate::config::ConfigManager;
+use crate::config::{ArrApp, ConfigManager};
 use crate::db::{ArrGrabRecord, Database};
 use crate::engines::registry::{heartbeat_sleep, TaskHandle};
 use crate::notify::NotificationManager;
@@ -227,7 +227,7 @@ pub async fn run_pipeline_loop(
                 // they import something better.
                 if let Some(grab) = grab {
                     if grab.item_type == "series" {
-                        if let Some(ref primary) = config.sonarr.primary {
+                        if let Some(primary) = config.arr_for_zone(ArrApp::Sonarr, grab.zone_id.as_deref()) {
                             let ep_ids: Vec<i64> = grab.episode_ids
                                 .as_deref()
                                 .and_then(|s| serde_json::from_str(s).ok())
@@ -295,7 +295,7 @@ pub async fn run_pipeline_loop(
                             }
                         }
                     } else if grab.item_type == "movie" {
-                        if let Some(ref primary) = config.radarr.primary {
+                        if let Some(primary) = config.arr_for_zone(ArrApp::Radarr, grab.zone_id.as_deref()) {
                             if let Some(movie_id) = grab.movie_id {
                                 // Step 1: Find in Radarr Queue, Blocklist release, and delete queue item
                                 let queue_url = format!("{}/api/v3/queue?pageSize=1000", primary.base_url.trim_end_matches('/'));
@@ -352,7 +352,7 @@ pub async fn run_pipeline_loop(
                             }
                         }
                     } else if grab.item_type == "music" {
-                        if let Some(ref primary) = config.lidarr.primary {
+                        if let Some(primary) = config.arr_for_zone(ArrApp::Lidarr, grab.zone_id.as_deref()) {
                             // Step 1: Find in Lidarr Queue, Blocklist release, and delete queue item
                             let queue_url = format!("{}/api/v1/queue?pageSize=1000", primary.base_url.trim_end_matches('/'));
                             if let Ok(res) = client.get(&queue_url).header("X-Api-Key", &primary.api_key).send().await {

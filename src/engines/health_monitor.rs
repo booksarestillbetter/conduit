@@ -1,5 +1,5 @@
 // src/engines/health_monitor.rs
-use crate::config::ConfigManager;
+use crate::config::{ArrApp, ConfigManager};
 use crate::db::Database;
 use crate::engines::arr_stats_poller::ArrStatsCache;
 use crate::engines::registry::{heartbeat_sleep, TaskHandle};
@@ -56,35 +56,33 @@ pub async fn run_health_monitor_loop(
         // endpoints every 30s for the dashboard; this used to duplicate that exact traffic on
         // its own uncoordinated timer. A stale-by-up-to-30s read is fine here since alerts only
         // fire after 2 consecutive Offline observations (60s) anyway.
-        if let Some(stats) = arr_stats_cache.read().global.clone() {
-            if config.sonarr.enabled {
-                if let Some(ref primary) = config.sonarr.primary {
-                    let display = format!("Sonarr TV ({})", primary.base_url);
-                    let status = match stats.sonarr_error {
-                        Some(err) => ServiceStatus::Offline(err),
+        {
+            let cache = arr_stats_cache.read();
+            for app in ArrApp::ALL {
+                for instance in config.arr_instances(app) {
+                    let stats = match instance.zone {
+                        Some(zone) => cache.zones.get(&zone.id),
+                        None => cache.global.as_ref(),
+                    };
+                    let Some(stats) = stats else { continue };
+                    let error = match app {
+                        ArrApp::Sonarr => &stats.sonarr_error,
+                        ArrApp::Radarr => &stats.radarr_error,
+                        ArrApp::Lidarr => &stats.lidarr_error,
+                    };
+                    let (key, kind) = match instance.zone {
+                        Some(zone) => (format!("arr:{}:{}", app.key(), zone.id), zone.name.as_str()),
+                        None => (format!("arr:{}", app.key()), match app {
+                            ArrApp::Sonarr => "TV",
+                            ArrApp::Radarr => "Movies",
+                            ArrApp::Lidarr => "Music",
+                        }),
+                    };
+                    let status = match error {
+                        Some(err) => ServiceStatus::Offline(err.clone()),
                         None => ServiceStatus::Online,
                     };
-                    current_checks.push(("arr:sonarr".to_string(), display, status));
-                }
-            }
-            if config.radarr.enabled {
-                if let Some(ref primary) = config.radarr.primary {
-                    let display = format!("Radarr Movies ({})", primary.base_url);
-                    let status = match stats.radarr_error {
-                        Some(err) => ServiceStatus::Offline(err),
-                        None => ServiceStatus::Online,
-                    };
-                    current_checks.push(("arr:radarr".to_string(), display, status));
-                }
-            }
-            if config.lidarr.enabled {
-                if let Some(ref primary) = config.lidarr.primary {
-                    let display = format!("Lidarr Music ({})", primary.base_url);
-                    let status = match stats.lidarr_error {
-                        Some(err) => ServiceStatus::Offline(err),
-                        None => ServiceStatus::Online,
-                    };
-                    current_checks.push(("arr:lidarr".to_string(), display, status));
+                    current_checks.push((key, format!("{} {} ({})", app.label(), kind, instance.node.base_url), status));
                 }
             }
         }

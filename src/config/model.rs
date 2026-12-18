@@ -46,7 +46,7 @@ pub struct AppConfig {
     /// opt-in: empty by default, in which case every existing single-instance behavior (global
     /// webhook URLs, unfiltered dashboard/pipeline/fetchers views) is unchanged. Distinct from
     /// `sonarr.primary`/`.replicas`, which is a library-*mirroring* concept, not multi-tenancy —
-    /// a zone's Sonarr/Radarr/Lidarr is never auto-synced with any other zone's.
+    /// a zone's Sonarr/Radarr/Lidarr is only ever copied to the replicas listed for it.
     #[serde(default)]
     pub zones: Vec<ZoneConfig>,
     #[serde(default)]
@@ -59,7 +59,7 @@ pub struct AppConfig {
     pub offsite_backup: OffsiteBackupConfig,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct ZoneConfig {
     /// Stable slug used as the routing key (e.g. "general", "4k") — this is what goes in the
     /// `?zone=` query param on each zone's webhook URLs.
@@ -72,6 +72,14 @@ pub struct ZoneConfig {
     pub radarr: Option<ArrNodeConfig>,
     #[serde(default)]
     pub lidarr: Option<ArrNodeConfig>,
+    /// Instances that receive a copy of this zone's Sonarr/Radarr/Lidarr library, exactly like
+    /// the global instance's `replicas`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sonarr_replicas: Vec<ArrNodeConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub radarr_replicas: Vec<ArrNodeConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lidarr_replicas: Vec<ArrNodeConfig>,
     /// References `PlexConfig.nodes[].name` — which of the configured Plex servers belong to
     /// this zone (for scoping the Plex notify-takeover to just this zone's server(s)).
     #[serde(default)]
@@ -263,7 +271,7 @@ impl Default for LidarrConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct ArrNodeConfig {
     pub name: String,
     pub base_url: String,
@@ -272,9 +280,92 @@ pub struct ArrNodeConfig {
     pub base_path: Option<String>,
     #[serde(default = "default_arr_version")]
     pub version: u32,
+    /// Replicas only: copy to an instance Conduit already knows instead of a separate server.
+    /// `"global"` or `"zone:<id>"`; the address and API key then come from that instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    /// Replicas only: quality profile (by name) for copied items. Unset uses the profile with
+    /// the same name as on the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_profile: Option<String>,
 }
 
 fn default_arr_version() -> u32 { 3 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArrApp {
+    Sonarr,
+    Radarr,
+    Lidarr,
+}
+
+impl ArrApp {
+    pub const ALL: [ArrApp; 3] = [ArrApp::Sonarr, ArrApp::Radarr, ArrApp::Lidarr];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            ArrApp::Sonarr => "sonarr",
+            ArrApp::Radarr => "radarr",
+            ArrApp::Lidarr => "lidarr",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ArrApp::Sonarr => "Sonarr",
+            ArrApp::Radarr => "Radarr",
+            ArrApp::Lidarr => "Lidarr",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|a| a.key().eq_ignore_ascii_case(key))
+    }
+}
+
+/// One configured instance and the zone it belongs to (`None` = global).
+#[derive(Debug, Clone, Copy)]
+pub struct ArrInstance<'a> {
+    pub zone: Option<&'a ZoneConfig>,
+    pub node: &'a ArrNodeConfig,
+    pub replicas: &'a [ArrNodeConfig],
+}
+
+impl ArrInstance<'_> {
+    pub fn zone_id(&self) -> Option<String> {
+        self.zone.map(|z| z.id.clone())
+    }
+}
+
+impl ZoneConfig {
+    pub fn arr(&self, app: ArrApp) -> Option<&ArrNodeConfig> {
+        match app {
+            ArrApp::Sonarr => self.sonarr.as_ref(),
+            ArrApp::Radarr => self.radarr.as_ref(),
+            ArrApp::Lidarr => self.lidarr.as_ref(),
+        }
+    }
+
+    pub fn arr_replicas(&self, app: ArrApp) -> &[ArrNodeConfig] {
+        match app {
+            ArrApp::Sonarr => &self.sonarr_replicas,
+            ArrApp::Radarr => &self.radarr_replicas,
+            ArrApp::Lidarr => &self.lidarr_replicas,
+        }
+    }
+
+    fn arr_nodes_mut(&mut self, app: ArrApp) -> (Option<&mut ArrNodeConfig>, &mut Vec<ArrNodeConfig>) {
+        match app {
+            ArrApp::Sonarr => (self.sonarr.as_mut(), &mut self.sonarr_replicas),
+            ArrApp::Radarr => (self.radarr.as_mut(), &mut self.radarr_replicas),
+            ArrApp::Lidarr => (self.lidarr.as_mut(), &mut self.lidarr_replicas),
+        }
+    }
+}
+
+fn same_base_url(a: &str, b: &str) -> bool {
+    a.trim().trim_end_matches('/').eq_ignore_ascii_case(b.trim().trim_end_matches('/'))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct PlexConfig {
@@ -569,23 +660,18 @@ pub struct SpaceManagerConfig {
     pub global_min_space_gb: u64,
     #[serde(default = "default_max_purges")]
     pub max_purges_per_cycle: usize,
-    #[serde(default = "default_target_ratio")]
-    pub default_target_ratio: f64,
-    #[serde(default = "default_target_age_days")]
-    pub default_target_age_days: u64,
-    #[serde(default = "default_target_seeds")]
-    pub default_target_seeds: u64,
-    #[serde(default = "default_required_match_count")]
-    pub default_required_match_count: u32,
+    /// Torrents that have seeded for less than this are never purged.
+    #[serde(default = "default_min_seed_days", alias = "default_target_age_days")]
+    pub min_seed_days: u64,
+    /// Torrents below this ratio are never purged. 0 means no minimum.
+    #[serde(default)]
+    pub min_seed_ratio: f64,
 }
 
 fn default_check_interval() -> u64 { 300 }
 fn default_min_space_gb() -> u64 { 50 }
 fn default_max_purges() -> usize { 5 }
-fn default_target_ratio() -> f64 { 2.0 }
-fn default_target_age_days() -> u64 { 14 }
-fn default_target_seeds() -> u64 { 20 }
-fn default_required_match_count() -> u32 { 2 }
+fn default_min_seed_days() -> u64 { 14 }
 
 impl Default for SpaceManagerConfig {
     fn default() -> Self {
@@ -594,10 +680,8 @@ impl Default for SpaceManagerConfig {
             check_interval_secs: default_check_interval(),
             global_min_space_gb: default_min_space_gb(),
             max_purges_per_cycle: default_max_purges(),
-            default_target_ratio: default_target_ratio(),
-            default_target_age_days: default_target_age_days(),
-            default_target_seeds: default_target_seeds(),
-            default_required_match_count: default_required_match_count(),
+            min_seed_days: default_min_seed_days(),
+            min_seed_ratio: 0.0,
         }
     }
 }
@@ -1159,6 +1243,112 @@ fn restore_notification_channel(curr: &mut NotificationChannel, prev: &Notificat
 }
 
 impl AppConfig {
+    pub fn arr_enabled(&self, app: ArrApp) -> bool {
+        match app {
+            ArrApp::Sonarr => self.sonarr.enabled,
+            ArrApp::Radarr => self.radarr.enabled,
+            ArrApp::Lidarr => self.lidarr.enabled,
+        }
+    }
+
+    pub fn arr_sync_interval_mins(&self, app: ArrApp) -> u64 {
+        match app {
+            ArrApp::Sonarr => self.sonarr.sync_interval_mins,
+            ArrApp::Radarr => self.radarr.sync_interval_mins,
+            ArrApp::Lidarr => self.lidarr.sync_interval_mins,
+        }
+    }
+
+    pub fn arr_primary(&self, app: ArrApp) -> Option<&ArrNodeConfig> {
+        match app {
+            ArrApp::Sonarr => self.sonarr.primary.as_ref(),
+            ArrApp::Radarr => self.radarr.primary.as_ref(),
+            ArrApp::Lidarr => self.lidarr.primary.as_ref(),
+        }
+    }
+
+    fn arr_primary_replicas(&self, app: ArrApp) -> &[ArrNodeConfig] {
+        match app {
+            ArrApp::Sonarr => &self.sonarr.replicas,
+            ArrApp::Radarr => &self.radarr.replicas,
+            ArrApp::Lidarr => &self.lidarr.replicas,
+        }
+    }
+
+    fn arr_primary_nodes_mut(&mut self, app: ArrApp) -> (Option<&mut ArrNodeConfig>, &mut Vec<ArrNodeConfig>) {
+        match app {
+            ArrApp::Sonarr => (self.sonarr.primary.as_mut(), &mut self.sonarr.replicas),
+            ArrApp::Radarr => (self.radarr.primary.as_mut(), &mut self.radarr.replicas),
+            ArrApp::Lidarr => (self.lidarr.primary.as_mut(), &mut self.lidarr.replicas),
+        }
+    }
+
+    /// The instance that owns items tagged with `zone_id`. Movie, series and album IDs only mean
+    /// something to the instance that issued them, so this must be used (never the global
+    /// instance directly) whenever a stored ID is sent back. A zone without its own instance uses
+    /// the global one; an unknown zone has no instance, because the global one would treat the ID
+    /// as some other item.
+    pub fn arr_for_zone(&self, app: ArrApp, zone_id: Option<&str>) -> Option<&ArrNodeConfig> {
+        match zone_id {
+            None => self.arr_primary(app),
+            Some(id) => self.zones.iter().find(|z| z.id == id)?.arr(app).or_else(|| self.arr_primary(app)),
+        }
+    }
+
+    /// Every active instance of `app`: the global one (when enabled), then one per zone.
+    pub fn arr_instances(&self, app: ArrApp) -> Vec<ArrInstance<'_>> {
+        let global = self
+            .arr_primary(app)
+            .filter(|_| self.arr_enabled(app))
+            .map(|node| ArrInstance { zone: None, node, replicas: self.arr_primary_replicas(app) });
+        global
+            .into_iter()
+            .chain(self.zones.iter().filter_map(|z| {
+                z.arr(app).map(|node| ArrInstance { zone: Some(z), node, replicas: z.arr_replicas(app) })
+            }))
+            .collect()
+    }
+
+    /// `arr_instances`, with the zone(s) containing `fetcher` first, so a torrent is looked up in
+    /// the instance most likely to have grabbed it.
+    pub fn arr_instances_for_fetcher(&self, app: ArrApp, fetcher: &str) -> Vec<ArrInstance<'_>> {
+        let mut instances = self.arr_instances(app);
+        instances.sort_by_key(|i| !i.zone.is_some_and(|z| z.fetcher_node_names.iter().any(|n| n == fetcher)));
+        instances
+    }
+
+    /// Every configured node of `app`, replicas and disabled instances included.
+    pub fn all_arr_nodes(&self, app: ArrApp) -> Vec<&ArrNodeConfig> {
+        self.arr_primary(app)
+            .into_iter()
+            .chain(self.arr_primary_replicas(app))
+            .chain(self.zones.iter().flat_map(|z| z.arr(app).into_iter().chain(z.arr_replicas(app))))
+            .collect()
+    }
+
+    /// The saved API key for `base_url`, for requests from a UI that only has the masked one.
+    pub fn saved_arr_key(&self, app: ArrApp, base_url: &str) -> Option<String> {
+        self.all_arr_nodes(app)
+            .into_iter()
+            .find(|n| !n.base_url.trim().is_empty() && same_base_url(&n.base_url, base_url))
+            .map(|n| n.api_key.clone())
+    }
+
+    /// Put back a masked API key. The address is the best identity (instances can be renamed or
+    /// moved to another zone), then the same slot (address edited), then the name.
+    fn restore_arr_key(node: &mut ArrNodeConfig, slot: Option<&ArrNodeConfig>, saved: &[&ArrNodeConfig]) {
+        if node.api_key != SECRET_MASK {
+            return;
+        }
+        let found = saved
+            .iter()
+            .copied()
+            .find(|p| !p.base_url.trim().is_empty() && same_base_url(&p.base_url, &node.base_url))
+            .or(slot)
+            .or_else(|| saved.iter().copied().find(|p| p.name == node.name));
+        node.api_key = found.map(|p| p.api_key.clone()).unwrap_or_default();
+    }
+
     /// Return a clone with all secret/credential fields replaced by [`SECRET_MASK`]
     /// for safe exposure over `GET /api/settings`.
     pub fn redacted(&self) -> Self {
@@ -1170,27 +1360,17 @@ impl AppConfig {
         for zone in &mut out.zones {
             mask_opt(&mut zone.webhook_secret);
         }
+        for app in ArrApp::ALL {
+            let (primary, replicas) = out.arr_primary_nodes_mut(app);
+            primary.into_iter().chain(replicas).for_each(|n| mask_str(&mut n.api_key));
+            for zone in &mut out.zones {
+                let (node, replicas) = zone.arr_nodes_mut(app);
+                node.into_iter().chain(replicas).for_each(|n| mask_str(&mut n.api_key));
+            }
+        }
         mask_opt(&mut out.sonarr.webhook_secret);
-        if let Some(ref mut p) = out.sonarr.primary {
-            mask_str(&mut p.api_key);
-        }
-        for n in &mut out.sonarr.replicas {
-            mask_str(&mut n.api_key);
-        }
         mask_opt(&mut out.radarr.webhook_secret);
-        if let Some(ref mut p) = out.radarr.primary {
-            mask_str(&mut p.api_key);
-        }
-        for n in &mut out.radarr.replicas {
-            mask_str(&mut n.api_key);
-        }
         mask_opt(&mut out.lidarr.webhook_secret);
-        if let Some(ref mut p) = out.lidarr.primary {
-            mask_str(&mut p.api_key);
-        }
-        for n in &mut out.lidarr.replicas {
-            mask_str(&mut n.api_key);
-        }
         mask_str(&mut out.plex.token);
         for n in &mut out.plex.nodes {
             mask_opt(&mut n.token_override);
@@ -1238,33 +1418,29 @@ impl AppConfig {
                 restore_opt(&mut zone.webhook_secret, &prev_zone.webhook_secret);
             }
         }
+        for app in ArrApp::ALL {
+            let saved = prev.all_arr_nodes(app);
+            let (primary, replicas) = self.arr_primary_nodes_mut(app);
+            if let Some(node) = primary {
+                Self::restore_arr_key(node, prev.arr_primary(app), &saved);
+            }
+            for (i, node) in replicas.iter_mut().enumerate() {
+                Self::restore_arr_key(node, prev.arr_primary_replicas(app).get(i), &saved);
+            }
+            for zone in &mut self.zones {
+                let prev_zone = prev.zones.iter().find(|z| z.id == zone.id);
+                let (node, replicas) = zone.arr_nodes_mut(app);
+                if let Some(node) = node {
+                    Self::restore_arr_key(node, prev_zone.and_then(|z| z.arr(app)), &saved);
+                }
+                for (i, node) in replicas.iter_mut().enumerate() {
+                    Self::restore_arr_key(node, prev_zone.and_then(|z| z.arr_replicas(app).get(i)), &saved);
+                }
+            }
+        }
         restore_opt(&mut self.sonarr.webhook_secret, &prev.sonarr.webhook_secret);
-        if let (Some(c), Some(p)) = (&mut self.sonarr.primary, &prev.sonarr.primary) {
-            restore_str(&mut c.api_key, &p.api_key);
-        }
-        for n in &mut self.sonarr.replicas {
-            if let Some(pn) = prev.sonarr.replicas.iter().find(|p| p.name == n.name) {
-                restore_str(&mut n.api_key, &pn.api_key);
-            }
-        }
         restore_opt(&mut self.radarr.webhook_secret, &prev.radarr.webhook_secret);
-        if let (Some(c), Some(p)) = (&mut self.radarr.primary, &prev.radarr.primary) {
-            restore_str(&mut c.api_key, &p.api_key);
-        }
-        for n in &mut self.radarr.replicas {
-            if let Some(pn) = prev.radarr.replicas.iter().find(|p| p.name == n.name) {
-                restore_str(&mut n.api_key, &pn.api_key);
-            }
-        }
         restore_opt(&mut self.lidarr.webhook_secret, &prev.lidarr.webhook_secret);
-        if let (Some(c), Some(p)) = (&mut self.lidarr.primary, &prev.lidarr.primary) {
-            restore_str(&mut c.api_key, &p.api_key);
-        }
-        for n in &mut self.lidarr.replicas {
-            if let Some(pn) = prev.lidarr.replicas.iter().find(|p| p.name == n.name) {
-                restore_str(&mut n.api_key, &pn.api_key);
-            }
-        }
         restore_str(&mut self.plex.token, &prev.plex.token);
         for n in &mut self.plex.nodes {
             if let Some(pn) = prev.plex.nodes.iter().find(|p| p.name == n.name) {

@@ -80,9 +80,9 @@ fn name_match_never_steals_a_grab_bound_to_another_hash() {
 #[test]
 fn media_level_lookup_returns_every_concurrent_grab() {
     let (db, _t) = setup();
-    let all = db.find_arr_grabs_for_media(Some(42), None, None, None, Some("Some Movie")).unwrap();
+    let all = db.find_arr_grabs_for_media(None, Some(42), None, None, None, Some("Some Movie")).unwrap();
     assert_eq!(all.len(), 2);
     // With no ids, title must match exactly (no "Alien" vs "Aliens" style substring hits).
-    assert!(db.find_arr_grabs_for_media(None, None, None, None, Some("Some Mov")).unwrap().is_empty());
-    assert_eq!(db.find_arr_grabs_for_media(None, None, None, None, Some("some movie")).unwrap().len(), 2);
+    assert!(db.find_arr_grabs_for_media(None, None, None, None, None, Some("Some Mov")).unwrap().is_empty());
+    assert_eq!(db.find_arr_grabs_for_media(None, None, None, None, None, Some("some movie")).unwrap().len(), 2);
 }

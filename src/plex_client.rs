@@ -299,6 +299,8 @@ struct LibraryItemsContainer {
 struct LibraryItem {
     #[serde(rename = "ratingKey")]
     rating_key: String,
+    #[serde(rename = "viewCount", default)]
+    view_count: i64,
     #[serde(rename = "parentIndex", default)]
     parent_index: Option<i64>,
     #[serde(default)]
@@ -312,40 +314,9 @@ struct PlexItemGuid {
     id: String,
 }
 
-/// The cross-server identity of a watched item — whichever of imdb/tmdb/tvdb ids Trakt gave us
-/// for it. Matched against a Plex item's own `Guid[]` array, which uses the identical
-/// `imdb://`/`tmdb://`/`tvdb://` id format already parsed from incoming webhooks (see
-/// `api::webhook_routes`).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct GuidMatch<'a> {
-    pub imdb_id: Option<&'a str>,
-    pub tmdb_id: Option<i64>,
-    pub tvdb_id: Option<i64>,
-}
-
-fn guid_matches(item_guids: &[PlexItemGuid], target: &GuidMatch) -> bool {
-    item_guids.iter().any(|g| {
-        if let Some(rest) = g.id.strip_prefix("imdb://") {
-            if let Some(imdb) = target.imdb_id {
-                return rest == imdb;
-            }
-        }
-        if let Some(rest) = g.id.strip_prefix("tmdb://") {
-            if let Some(tmdb) = target.tmdb_id {
-                return rest.parse::<i64>().ok() == Some(tmdb);
-            }
-        }
-        if let Some(rest) = g.id.strip_prefix("tvdb://") {
-            if let Some(tvdb) = target.tvdb_id {
-                return rest.parse::<i64>().ok() == Some(tvdb);
-            }
-        }
-        false
-    })
-}
-
 async fn fetch_section_items(base_url: &str, token: &str, client_identifier: &str, section_key: &str) -> anyhow::Result<Vec<LibraryItem>> {
-    let url = format!("{}/library/sections/{}/all", base_url.trim_end_matches('/'), section_key);
+    // Without `includeGuids` Plex leaves out the IMDb/TMDb/TVDb ids that everything here matches on.
+    let url = format!("{}/library/sections/{}/all?includeGuids=1", base_url.trim_end_matches('/'), section_key);
     let res = identity_headers(http_client().get(&url), client_identifier)
         .header("X-Plex-Token", token)
         .send()
@@ -355,57 +326,73 @@ async fn fetch_section_items(base_url: &str, token: &str, client_identifier: &st
     Ok(parsed.media_container.metadata)
 }
 
-/// Searches this server's movie library sections for an item matching `target`, returning its
-/// local `ratingKey` if found. `None` (not an error) means this server simply doesn't own the
-/// title — an expected, common outcome in a multi-server setup, not a fault.
-pub async fn find_movie_rating_key(base_url: &str, token: &str, client_identifier: &str, target: &GuidMatch<'_>) -> anyhow::Result<Option<String>> {
-    let sections = fetch_sections(base_url, token, client_identifier).await?;
-    for section in sections.iter().filter(|s| s.section_type == "movie") {
-        let items = fetch_section_items(base_url, token, client_identifier, &section.key).await?;
-        if let Some(item) = items.iter().find(|i| guid_matches(&i.guid, target)) {
-            return Ok(Some(item.rating_key.clone()));
-        }
-    }
-    Ok(None)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlexItem {
+    pub rating_key: String,
+    pub watched: bool,
 }
 
-/// Same idea as `find_movie_rating_key` but for one specific episode: first finds the show by
-/// `show_target`'s ids, then looks within that show's own episode list for a season/episode
-/// number match. Returns `None` (not an error) if this server doesn't have the show at all, or
-/// has the show but not that particular episode yet.
-pub async fn find_episode_rating_key(
+/// One server's movies or shows, looked up by `imdb://`/`tmdb://`/`tvdb://` id. A title can be
+/// there more than once (several libraries), so an id leads to every copy.
+#[derive(Debug, Default)]
+pub struct LibraryIndex {
+    by_guid: std::collections::HashMap<String, Vec<PlexItem>>,
+}
+
+impl LibraryIndex {
+    /// Every copy that carries one of `guids`, each listed once.
+    pub fn find(&self, guids: &[String]) -> Vec<PlexItem> {
+        let mut found: Vec<PlexItem> = Vec::new();
+        for item in guids.iter().filter_map(|g| self.by_guid.get(g)).flatten() {
+            if !found.contains(item) {
+                found.push(item.clone());
+            }
+        }
+        found
+    }
+}
+
+/// Reads all of a server's `section_type` ("movie" or "show") libraries once, so that matching
+/// many titles doesn't download them again for each one.
+pub async fn index_library(base_url: &str, token: &str, client_identifier: &str, section_type: &str) -> anyhow::Result<LibraryIndex> {
+    let mut index = LibraryIndex::default();
+    let sections = fetch_sections(base_url, token, client_identifier).await?;
+    for section in sections.iter().filter(|s| s.section_type == section_type) {
+        for item in fetch_section_items(base_url, token, client_identifier, &section.key).await? {
+            let entry = PlexItem { rating_key: item.rating_key, watched: item.view_count > 0 };
+            for guid in item.guid {
+                index.by_guid.entry(guid.id).or_default().push(entry.clone());
+            }
+        }
+    }
+    Ok(index)
+}
+
+/// A show's episodes on this server, by (season, episode).
+pub async fn fetch_episodes(
     base_url: &str,
     token: &str,
     client_identifier: &str,
-    show_target: &GuidMatch<'_>,
-    season: i64,
-    episode: i64,
-) -> anyhow::Result<Option<String>> {
-    let sections = fetch_sections(base_url, token, client_identifier).await?;
-    for section in sections.iter().filter(|s| s.section_type == "show") {
-        let shows = fetch_section_items(base_url, token, client_identifier, &section.key).await?;
-        let Some(show) = shows.iter().find(|s| guid_matches(&s.guid, show_target)) else {
-            continue;
-        };
-
-        let leaves_url = format!("{}/library/metadata/{}/allLeaves", base_url.trim_end_matches('/'), show.rating_key);
-        let res = identity_headers(http_client().get(&leaves_url), client_identifier)
-            .header("X-Plex-Token", token)
-            .send()
-            .await?
-            .error_for_status()?;
-        let leaves: LibraryItemsResponse = res.json().await?;
-        let matched = leaves.media_container.metadata.iter()
-            .find(|e| e.parent_index == Some(season) && e.index == Some(episode))
-            .map(|e| e.rating_key.clone());
-        return Ok(matched);
-    }
-    Ok(None)
+    show_rating_key: &str,
+) -> anyhow::Result<std::collections::HashMap<(i64, i64), PlexItem>> {
+    let url = format!("{}/library/metadata/{}/allLeaves", base_url.trim_end_matches('/'), show_rating_key);
+    let res = identity_headers(http_client().get(&url), client_identifier)
+        .header("X-Plex-Token", token)
+        .send()
+        .await?
+        .error_for_status()?;
+    let leaves: LibraryItemsResponse = res.json().await?;
+    Ok(leaves
+        .media_container
+        .metadata
+        .into_iter()
+        .filter_map(|e| Some(((e.parent_index?, e.index?), PlexItem { rating_key: e.rating_key, watched: e.view_count > 0 })))
+        .collect())
 }
 
 /// Marks an item watched on this server — Plex's own scrobble endpoint, the same one Sonarr/
-/// Radarr/other tools use. Re-marking an already-watched item is a harmless no-op, which is why
-/// the watch-sync engine doesn't bother excluding a title's origin server from this call.
+/// Radarr/other tools use. Doing it to an already watched item adds another play to its count,
+/// so callers check `PlexItem::watched` first.
 pub async fn mark_watched(base_url: &str, token: &str, client_identifier: &str, rating_key: &str) -> anyhow::Result<()> {
     let url = format!("{}/:/scrobble", base_url.trim_end_matches('/'));
     identity_headers(http_client().get(&url), client_identifier)

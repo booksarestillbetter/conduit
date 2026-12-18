@@ -39,6 +39,7 @@ interface SidebarProps {
   stats: AggregateStats | null;
   torrentCounts: {
     all: number;
+    pending: number;
     downloading: number;
     seeding: number;
     active: number;
@@ -51,6 +52,32 @@ interface SidebarProps {
   activeZone?: string;
   onSelectZone?: (zoneId: string) => void;
 }
+
+const ARR_LINK_STYLE = {
+  sonarr: { label: 'Sonarr TV', Icon: Tv, text: 'text-sky-300', hover: 'hover:bg-sky-500/10 hover:border-sky-500/30', icon: 'text-sky-400', ext: 'group-hover:text-sky-400' },
+  radarr: { label: 'Radarr Movies', Icon: Film, text: 'text-amber-300', hover: 'hover:bg-amber-500/10 hover:border-amber-500/30', icon: 'text-amber-400', ext: 'group-hover:text-amber-400' },
+  lidarr: { label: 'Lidarr Music', Icon: Music, text: 'text-emerald-300', hover: 'hover:bg-emerald-500/10 hover:border-emerald-500/30', icon: 'text-emerald-400', ext: 'group-hover:text-emerald-400' },
+} as const;
+
+const ArrLink: React.FC<{ app: keyof typeof ARR_LINK_STYLE; url: string }> = ({ app, url }) => {
+  const st = ARR_LINK_STYLE[app];
+  const Icon = st.Icon;
+  return (
+    <a
+      href={url}
+      target="_blank"
+      rel="noopener noreferrer"
+      className={`flex items-center justify-between rounded-lg px-3 py-1.5 text-xs ${st.text} ${st.hover} border border-slate-800/60 transition-all group`}
+      title={`Open ${st.label.split(' ')[0]} (${url})`}
+    >
+      <div className="flex items-center space-x-2">
+        <Icon className={`h-3.5 w-3.5 ${st.icon} group-hover:scale-110 transition-transform`} />
+        <span className="font-semibold">{st.label}</span>
+      </div>
+      <ExternalLink className={`h-3 w-3 text-slate-500 ${st.ext}`} />
+    </a>
+  );
+};
 
 export const Sidebar: React.FC<SidebarProps> = ({
   currentRoute,
@@ -74,6 +101,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [isTrackersOpen, setIsTrackersOpen] = useState(true);
   const [trackerSearch, setTrackerSearch] = useState('');
   const [config, setConfig] = useState<AppConfig | null>(null);
+  const [isStackOpen, setIsStackOpen] = useState(() => localStorage.getItem('conduit.sidebar.mediaStackOpen') !== 'false');
+  const toggleStack = () => {
+    setIsStackOpen((open) => {
+      localStorage.setItem('conduit.sidebar.mediaStackOpen', String(!open));
+      return !open;
+    });
+  };
 
   useEffect(() => {
     fetchSettings().then(setConfig).catch((e) => console.error('Sidebar failed to load settings (quick links will be hidden):', e));
@@ -82,6 +116,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const sonarrUrl = config?.sonarr?.master?.base_url || config?.sonarr?.primary?.base_url || (config?.sonarr?.enabled ? 'http://localhost:8989' : undefined);
   const radarrUrl = config?.radarr?.master?.base_url || config?.radarr?.primary?.base_url || (config?.radarr?.enabled ? 'http://localhost:7878' : undefined);
   const lidarrUrl = config?.lidarr?.master?.base_url || config?.lidarr?.primary?.base_url || (config?.lidarr?.enabled ? 'http://localhost:8686' : undefined);
+  // Zone-specific instances, from the saved settings (the `zones` prop can lag a save).
+  const zoneLinks = (config?.zones ?? zones)
+    .map((z) => ({ id: z.id, name: z.name, sonarr: z.sonarr?.base_url, radarr: z.radarr?.base_url, lidarr: z.lidarr?.base_url }))
+    .filter((z) => z.sonarr || z.radarr || z.lidarr);
   const requestPortalUrl = config?.system?.request_portal_url;
   const requestPortalLabel = config?.system?.request_portal_label || 'Media Requests';
   const mediaPortalUrl = config?.system?.media_portal_url;
@@ -101,6 +139,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const statusFilters = [
     { id: 'all', label: 'All', count: torrentCounts.all },
+    { id: 'pending', label: 'Pending', count: torrentCounts.pending, color: 'text-amber-300' },
     { id: 'downloading', label: 'Downloading', count: torrentCounts.downloading, color: 'text-emerald-400' },
     { id: 'seeding', label: 'Seeding', count: torrentCounts.seeding, color: 'text-sky-400' },
     { id: 'active', label: 'Active', count: torrentCounts.active, color: 'text-brand-400' },
@@ -140,13 +179,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
           })}
         </div>
 
-        {/* Media Stack External Quick Links */}
-        {(requestPortalUrl || mediaPortalUrl || sonarrUrl || radarrUrl || lidarrUrl) && (
+        {/* Media Stack External Quick Links — global apps first, then one group per zone
+            that has its own Sonarr/Radarr/Lidarr. Collapsible; the state is remembered. */}
+        {(requestPortalUrl || mediaPortalUrl || sonarrUrl || radarrUrl || lidarrUrl || zoneLinks.length > 0) && (
         <div className="space-y-1 border-t border-slate-800/80 pt-4">
-          <p className="px-3 text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2 flex items-center justify-between">
+          <button
+            type="button"
+            onClick={toggleStack}
+            className="flex items-center justify-between w-full px-3 mb-2 text-xs font-semibold text-slate-400 uppercase tracking-wider hover:text-slate-200"
+          >
             <span>🐕 Media Stack</span>
-            <span className="text-[10px] text-slate-500 font-mono">External</span>
-          </p>
+            <span className="flex items-center space-x-1">
+              <span className="text-[10px] text-slate-500 font-mono normal-case">External</span>
+              {isStackOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+            </span>
+          </button>
+          {isStackOpen && (
           <div className="space-y-1">
             {requestPortalUrl && (
               <a
@@ -164,51 +212,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </a>
             )}
 
-            {sonarrUrl && (
-              <a
-                href={sonarrUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="flex items-center justify-between rounded-lg px-3 py-1.5 text-xs text-sky-300 hover:bg-sky-500/10 border border-slate-800/60 hover:border-sky-500/30 transition-all group"
-                title={`Open Sonarr (${sonarrUrl})`}
-              >
-                <div className="flex items-center space-x-2">
-                  <Tv className="h-3.5 w-3.5 text-sky-400 group-hover:scale-110 transition-transform" />
-                  <span className="font-semibold">Sonarr TV</span>
-                </div>
-                <ExternalLink className="h-3 w-3 text-slate-500 group-hover:text-sky-400" />
-              </a>
+            {zoneLinks.length > 0 && (sonarrUrl || radarrUrl || lidarrUrl) && (
+              <p className="px-3 pt-1 text-[10px] font-semibold text-slate-500 uppercase tracking-wider">Global</p>
             )}
-            {radarrUrl && (
-              <a
-                href={radarrUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="flex items-center justify-between rounded-lg px-3 py-1.5 text-xs text-amber-300 hover:bg-amber-500/10 border border-slate-800/60 hover:border-amber-500/30 transition-all group"
-                title={`Open Radarr (${radarrUrl})`}
-              >
-                <div className="flex items-center space-x-2">
-                  <Film className="h-3.5 w-3.5 text-amber-400 group-hover:scale-110 transition-transform" />
-                  <span className="font-semibold">Radarr Movies</span>
-                </div>
-                <ExternalLink className="h-3 w-3 text-slate-500 group-hover:text-amber-400" />
-              </a>
-            )}
-            {lidarrUrl && (
-              <a
-                href={lidarrUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="flex items-center justify-between rounded-lg px-3 py-1.5 text-xs text-emerald-300 hover:bg-emerald-500/10 border border-slate-800/60 hover:border-emerald-500/30 transition-all group"
-                title={`Open Lidarr (${lidarrUrl})`}
-              >
-                <div className="flex items-center space-x-2">
-                  <Music className="h-3.5 w-3.5 text-emerald-400 group-hover:scale-110 transition-transform" />
-                  <span className="font-semibold">Lidarr Music</span>
-                </div>
-                <ExternalLink className="h-3 w-3 text-slate-500 group-hover:text-emerald-400" />
-              </a>
-            )}
+            {sonarrUrl && <ArrLink app="sonarr" url={sonarrUrl} />}
+            {radarrUrl && <ArrLink app="radarr" url={radarrUrl} />}
+            {lidarrUrl && <ArrLink app="lidarr" url={lidarrUrl} />}
+
+            {zoneLinks.map((z) => (
+              <div key={z.id} className="space-y-1">
+                <p className="px-3 pt-1 text-[10px] font-semibold text-purple-300/80 uppercase tracking-wider flex items-center space-x-1">
+                  <Boxes className="h-3 w-3" />
+                  <span className="truncate">{z.name}</span>
+                </p>
+                {z.sonarr && <ArrLink app="sonarr" url={z.sonarr} />}
+                {z.radarr && <ArrLink app="radarr" url={z.radarr} />}
+                {z.lidarr && <ArrLink app="lidarr" url={z.lidarr} />}
+              </div>
+            ))}
 
             {mediaPortalUrl && (
               <a
@@ -226,6 +247,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </a>
             )}
           </div>
+          )}
         </div>
         )}
 

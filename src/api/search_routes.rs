@@ -352,6 +352,7 @@ mod tests {
             api_key: "key".to_string(),
             base_path: None,
             version: 3,
+            ..Default::default()
         }
     }
 
@@ -366,21 +367,13 @@ mod tests {
                 id: "z1".into(),
                 name: "4K".into(),
                 sonarr: Some(zone_a_node.clone()),
-                radarr: None,
-                lidarr: None,
-                plex_node_names: vec![],
-                fetcher_node_names: vec![],
-                webhook_secret: None,
+                ..Default::default()
             },
             crate::config::ZoneConfig {
                 id: "z2".into(),
                 name: "General".into(),
                 sonarr: Some(zone_b_node),
-                radarr: None,
-                lidarr: None,
-                plex_node_names: vec![],
-                fetcher_node_names: vec![],
-                webhook_secret: None,
+                ..Default::default()
             },
         ];
 
@@ -401,11 +394,7 @@ mod tests {
             id: "z1".into(),
             name: "4K".into(),
             sonarr: Some(zone_node),
-            radarr: None,
-            lidarr: None,
-            plex_node_names: vec![],
-            fetcher_node_names: vec![],
-            webhook_secret: None,
+            ..Default::default()
         }];
 
         let nodes = arr_nodes(false, Some(&global), &zones, |z| z.sonarr.as_ref());

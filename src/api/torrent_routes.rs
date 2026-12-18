@@ -1,6 +1,7 @@
 // src/api/torrent_routes.rs
 use crate::api::op_error::{is_unsupported, op_failure, status_only, ApiError};
 use crate::auth::{RequireRead, RequireTorrentsWrite};
+use crate::config::{ArrApp, ArrNodeConfig};
 use crate::db::Database;
 use crate::fetcher::{
     AddTorrentPayload, AggregateStats, BulkTorrentActionPayload, DetailedTorrent,
@@ -1041,11 +1042,18 @@ struct SonarrGrabMatch {
     pub raw_json: String,
 }
 
-async fn find_sonarr_queue_or_history(cfg: &crate::config::AppConfig, hash: &str, name: &str) -> Option<SonarrGrabMatch> {
-    if !cfg.sonarr.enabled {
-        return None;
+/// Look the torrent up in every Sonarr, starting with the one of the fetcher's zone, and return the
+/// match together with the zone it came from.
+async fn find_sonarr_grab(cfg: &crate::config::AppConfig, fetcher: &str, hash: &str, name: &str) -> Option<(SonarrGrabMatch, Option<String>)> {
+    for instance in cfg.arr_instances_for_fetcher(ArrApp::Sonarr, fetcher) {
+        if let Some(found) = find_sonarr_queue_or_history(cfg, instance.node, hash, name).await {
+            return Some((found, instance.zone_id()));
+        }
     }
-    let primary = cfg.sonarr.primary.as_ref()?;
+    None
+}
+
+async fn find_sonarr_queue_or_history(cfg: &crate::config::AppConfig, primary: &ArrNodeConfig, hash: &str, name: &str) -> Option<SonarrGrabMatch> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .connect_timeout(std::time::Duration::from_secs(5))
@@ -1226,11 +1234,18 @@ struct RadarrGrabMatch {
     pub raw_json: String,
 }
 
-async fn find_radarr_queue_or_history(cfg: &crate::config::AppConfig, hash: &str, name: &str) -> Option<RadarrGrabMatch> {
-    if !cfg.radarr.enabled {
-        return None;
+/// Look the torrent up in every Radarr, starting with the one of the fetcher's zone, and return the
+/// match together with the zone it came from.
+async fn find_radarr_grab(cfg: &crate::config::AppConfig, fetcher: &str, hash: &str, name: &str) -> Option<(RadarrGrabMatch, Option<String>)> {
+    for instance in cfg.arr_instances_for_fetcher(ArrApp::Radarr, fetcher) {
+        if let Some(found) = find_radarr_queue_or_history(cfg, instance.node, hash, name).await {
+            return Some((found, instance.zone_id()));
+        }
     }
-    let primary = cfg.radarr.primary.as_ref()?;
+    None
+}
+
+async fn find_radarr_queue_or_history(cfg: &crate::config::AppConfig, primary: &ArrNodeConfig, hash: &str, name: &str) -> Option<RadarrGrabMatch> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .connect_timeout(std::time::Duration::from_secs(5))
@@ -1385,51 +1400,43 @@ fn pick_best_arr_lookup_match(
     best_item.or_else(|| results.first()).cloned()
 }
 
-async fn lookup_sonarr(cfg: &crate::config::AppConfig, query_str: &str, hint_year: Option<i64>) -> Option<serde_json::Value> {
-    if cfg.sonarr.enabled {
-        if let Some(primary) = cfg.sonarr.primary.as_ref() {
-            let client = crate::api::shared_http_client();
-            let url = format!("{}/api/v3/series/lookup", primary.base_url.trim_end_matches('/'));
-            if let Ok(resp) = client.get(&url).header("X-Api-Key", &primary.api_key).query(&[("term", query_str)]).send().await {
-                if let Ok(results) = resp.json::<Vec<serde_json::Value>>().await {
-                    return pick_best_arr_lookup_match(&results, query_str, hint_year);
-                }
-            }
-        }
-    }
-    None
+async fn lookup_sonarr(primary: &ArrNodeConfig, query_str: &str, hint_year: Option<i64>) -> Option<serde_json::Value> {
+    let url = format!("{}/api/v3/series/lookup", primary.base_url.trim_end_matches('/'));
+    let resp = crate::api::shared_http_client()
+        .get(&url)
+        .header("X-Api-Key", &primary.api_key)
+        .query(&[("term", query_str)])
+        .send()
+        .await
+        .ok()?;
+    let results = resp.json::<Vec<serde_json::Value>>().await.ok()?;
+    pick_best_arr_lookup_match(&results, query_str, hint_year)
 }
 
-async fn lookup_radarr(cfg: &crate::config::AppConfig, query_str: &str, hint_year: Option<i64>) -> Option<serde_json::Value> {
-    if cfg.radarr.enabled {
-        if let Some(primary) = cfg.radarr.primary.as_ref() {
-            let client = crate::api::shared_http_client();
-            let url = format!("{}/api/v3/movie/lookup", primary.base_url.trim_end_matches('/'));
-            if let Ok(resp) = client.get(&url).header("X-Api-Key", &primary.api_key).query(&[("term", query_str)]).send().await {
-                if let Ok(results) = resp.json::<Vec<serde_json::Value>>().await {
-                    return pick_best_arr_lookup_match(&results, query_str, hint_year);
-                }
-            }
-        }
-    }
-    None
+async fn lookup_radarr(primary: &ArrNodeConfig, query_str: &str, hint_year: Option<i64>) -> Option<serde_json::Value> {
+    let url = format!("{}/api/v3/movie/lookup", primary.base_url.trim_end_matches('/'));
+    let resp = crate::api::shared_http_client()
+        .get(&url)
+        .header("X-Api-Key", &primary.api_key)
+        .query(&[("term", query_str)])
+        .send()
+        .await
+        .ok()?;
+    let results = resp.json::<Vec<serde_json::Value>>().await.ok()?;
+    pick_best_arr_lookup_match(&results, query_str, hint_year)
 }
 
-async fn lookup_lidarr(cfg: &crate::config::AppConfig, query_str: &str) -> Option<serde_json::Value> {
-    if cfg.lidarr.enabled {
-        if let Some(primary) = cfg.lidarr.primary.as_ref() {
-            let client = crate::api::shared_http_client();
-            let url = format!("{}/api/v1/search", primary.base_url.trim_end_matches('/'));
-            if let Ok(resp) = client.get(&url).header("X-Api-Key", &primary.api_key).query(&[("term", query_str)]).send().await {
-                if let Ok(results) = resp.json::<Vec<serde_json::Value>>().await {
-                    if let Some(first) = results.first() {
-                        return Some(first.clone());
-                    }
-                }
-            }
-        }
-    }
-    None
+async fn lookup_lidarr(primary: &ArrNodeConfig, query_str: &str) -> Option<serde_json::Value> {
+    let url = format!("{}/api/v1/search", primary.base_url.trim_end_matches('/'));
+    let resp = crate::api::shared_http_client()
+        .get(&url)
+        .header("X-Api-Key", &primary.api_key)
+        .query(&[("term", query_str)])
+        .send()
+        .await
+        .ok()?;
+    let results = resp.json::<Vec<serde_json::Value>>().await.ok()?;
+    results.first().cloned()
 }
 
 fn parse_media_metadata_from_name(name: &str) -> (Option<i64>, Option<String>, Option<String>) {
@@ -1493,7 +1500,7 @@ pub async fn perform_enrichment_for_torrent(
     let (parsed_season, parsed_episodes, parsed_quality) = parse_media_metadata_from_name(name);
 
     // ── Priority 1: Check Live Sonarr Queue & History ──
-    if let Some(sonarr_match) = find_sonarr_queue_or_history(config, hash, name).await {
+    if let Some((sonarr_match, match_zone)) = find_sonarr_grab(config, node, hash, name).await {
         let existing_ombi = db.find_ombi_request_by_title_or_ids(&sonarr_match.series_title, sonarr_match.imdb_id.as_deref(), None, sonarr_match.tvdb_id).ok().flatten();
         let maybe_post_id = existing_ombi.as_ref().and_then(|o| o.mattermost_post_id.clone());
 
@@ -1511,7 +1518,7 @@ pub async fn perform_enrichment_for_torrent(
             movie_id: None,
             artist_id: None,
             album_id: None,
-            zone_id: None,
+            zone_id: match_zone,
             season_number: final_season,
             episode_numbers: final_episodes,
             episode_ids: None,
@@ -1591,7 +1598,7 @@ pub async fn perform_enrichment_for_torrent(
     }
 
     // ── Priority 2: Check Live Radarr Queue & History ──
-    if let Some(radarr_match) = find_radarr_queue_or_history(config, hash, name).await {
+    if let Some((radarr_match, match_zone)) = find_radarr_grab(config, node, hash, name).await {
         let existing_ombi = db.find_ombi_request_by_title_or_ids(&radarr_match.movie_title, radarr_match.imdb_id.as_deref(), radarr_match.tmdb_id, None).ok().flatten();
         let maybe_post_id = existing_ombi.as_ref().and_then(|o| o.mattermost_post_id.clone());
         let final_quality = radarr_match.quality.or(parsed_quality).unwrap_or_else(|| "HD".to_string());
@@ -1606,7 +1613,7 @@ pub async fn perform_enrichment_for_torrent(
             movie_id: radarr_match.movie_id,
             artist_id: None,
             album_id: None,
-            zone_id: None,
+            zone_id: match_zone,
             season_number: None,
             episode_numbers: None,
             episode_ids: None,
@@ -1691,8 +1698,24 @@ pub async fn perform_enrichment_for_torrent(
 
     let inferred_indexer = infer_tracker_name_from_string(name, &config.queue_routing);
 
+    // One catalog lookup is enough: they all search the same public catalog. Ask the instance of
+    // the fetcher's zone, since the result also carries that instance's own item id.
+    let [sonarr, radarr, lidarr] = ArrApp::ALL.map(|app| config.arr_instances_for_fetcher(app, node).into_iter().next());
+    let series = match sonarr {
+        Some(i) if is_likely_series => lookup_sonarr(i.node, &query, hint_year).await.map(|v| (v, i.zone_id())),
+        _ => None,
+    };
+    let movie = match radarr {
+        Some(i) if !is_likely_series => lookup_radarr(i.node, &query, hint_year).await.map(|v| (v, i.zone_id())),
+        _ => None,
+    };
+    let music = match lidarr {
+        Some(i) if !is_likely_series && movie.is_none() => lookup_lidarr(i.node, &query).await.map(|v| (v, i.zone_id())),
+        _ => None,
+    };
+
     if is_likely_series {
-        if let Some(first) = lookup_sonarr(config, &query, hint_year).await {
+        if let Some((first, match_zone)) = series {
             let series_title = first.get("title").and_then(|v| v.as_str()).unwrap_or(&query);
             let year = first.get("year").and_then(|v| v.as_i64());
             let overview = first.get("overview").and_then(|v| v.as_str()).map(|s| s.to_string());
@@ -1721,7 +1744,7 @@ pub async fn perform_enrichment_for_torrent(
                 movie_id: None,
                 artist_id: None,
                 album_id: None,
-                zone_id: None,
+                zone_id: match_zone,
                 season_number: parsed_season,
                 episode_numbers: parsed_episodes.clone(),
                 episode_ids: None,
@@ -1795,7 +1818,7 @@ pub async fn perform_enrichment_for_torrent(
 
             return Some(grab_record);
         }
-    } else if let Some(first) = lookup_radarr(config, &query, hint_year).await {
+    } else if let Some((first, match_zone)) = movie {
         let movie_title = first.get("title").and_then(|v| v.as_str()).unwrap_or(&query);
         let year = first.get("year").and_then(|v| v.as_i64());
         let overview = first.get("overview").and_then(|v| v.as_str()).map(|s| s.to_string());
@@ -1824,7 +1847,7 @@ pub async fn perform_enrichment_for_torrent(
             movie_id: first.get("id").and_then(|v| v.as_i64()),
             artist_id: None,
             album_id: None,
-            zone_id: None,
+            zone_id: match_zone,
             season_number: None,
             episode_numbers: None,
             episode_ids: None,
@@ -1896,7 +1919,7 @@ pub async fn perform_enrichment_for_torrent(
         });
 
         return Some(grab_record);
-    } else if let Some(first) = lookup_lidarr(config, &query).await {
+    } else if let Some((first, match_zone)) = music {
         // Lidarr's `/api/v1/search` returns a `SearchResource` per hit: `{ id, foreignId, artist,
         // album }` where `id` is a synthetic 1-based list-index counter (NOT the real Lidarr
         // artist/album ID) and the actual data lives nested under `album` (with its own nested
@@ -1931,7 +1954,7 @@ pub async fn perform_enrichment_for_torrent(
             movie_id: None,
             artist_id: lidarr_artist_id,
             album_id: lidarr_album_id,
-            zone_id: None,
+            zone_id: match_zone,
             season_number: None,
             episode_numbers: None,
             episode_ids: None,

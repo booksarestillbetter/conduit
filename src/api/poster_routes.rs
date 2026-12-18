@@ -139,15 +139,9 @@ async fn is_allowed_poster_url(state: &AppState, url: &reqwest::Url) -> bool {
 
     // Allow local/LAN URLs only when they match a configured media integration host
     let cfg = state.config.get().await;
-    let configured_urls = cfg
-        .sonarr
-        .primary
-        .iter()
-        .chain(cfg.sonarr.replicas.iter())
-        .chain(cfg.radarr.primary.iter())
-        .chain(cfg.radarr.replicas.iter())
-        .chain(cfg.lidarr.primary.iter())
-        .chain(cfg.lidarr.replicas.iter())
+    let configured_urls = crate::config::ArrApp::ALL
+        .into_iter()
+        .flat_map(|app| cfg.all_arr_nodes(app))
         .map(|n| n.base_url.as_str())
         .chain(cfg.plex.nodes.iter().map(|n| n.url.as_str()));
 

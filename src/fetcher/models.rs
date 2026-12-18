@@ -57,6 +57,9 @@ pub struct UnifiedTorrent {
     pub super_seeding: bool,
     #[serde(default)]
     pub first_last_piece_priority: bool,
+    /// Internal only: `DetailedTorrent` already publishes this under the same name.
+    #[serde(skip)]
+    pub seconds_seeding: Option<i64>,
 }
 
 impl UnifiedTorrent {
@@ -110,6 +113,7 @@ impl UnifiedTorrent {
             seed_time_limit_secs: t.seed_time_limit_secs,
             super_seeding: t.super_seeding,
             first_last_piece_priority: t.first_last_piece_priority,
+            seconds_seeding: t.seconds_seeding,
         }
     }
 }
