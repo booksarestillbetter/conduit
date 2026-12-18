@@ -195,7 +195,7 @@ pub struct NotifyDownloadPayload {
 
 #[utoipa::path(
     get,
-    path = "/api/sync/events",
+    path = "/api/events",
     tag = "System",
     summary = "List audit & event logs",
     description = "Retrieves recent system events, file sync events, and pipeline auto-purge records with level and module filters.",

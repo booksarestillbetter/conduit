@@ -10,7 +10,7 @@ use axum::{
 use conduit::api::build_api_router;
 use conduit::auth::AppState;
 use conduit::config::{AppConfig, ArrApp, ArrNodeConfig, ConfigManager, ZoneConfig, SECRET_MASK};
-use conduit::db::{Database, ZoneScope};
+use conduit::db::{ArrGrabRecord, Database, GrabKind, ZoneScope};
 use conduit::engines::arr_sync::replicate_app;
 use conduit::fetcher::FetcherPool;
 use conduit::notify::NotificationManager;
@@ -155,7 +155,7 @@ async fn same_movie_id_in_two_instances_stays_apart_and_re_search_asks_the_right
     send(&router, &token, "POST", "/api/radarr/inbound?zone=4K", delete).await;
     assert_eq!(db.get_arr_grab_by_id(&alpha.id).unwrap().unwrap().status, "imported");
     assert_eq!(db.get_arr_grab_by_id(&zulu.id).unwrap().unwrap().status, "deleted");
-    assert!(db.find_arr_grab_by_ids_or_title(ZoneScope::Only(None), Some(12), None, None, None, None, None).unwrap().unwrap().id == alpha.id);
+    assert!(db.find_arr_grab_by_ids_or_title(ZoneScope::Only(None), GrabKind::Movie, Some(12), None, None, None, None, None).unwrap().unwrap().id == alpha.id);
 }
 
 #[test]
@@ -261,4 +261,50 @@ async fn copies_missing_items_to_a_linked_zone_instance() {
     // A link to an instance that was removed is an error, not a copy to somewhere else.
     config.zones.clear();
     assert!(replicate_app(&config, ArrApp::Radarr, &db).await[0].error.as_ref().unwrap().contains("no longer exists"));
+}
+
+#[test]
+fn item_types_have_one_spelling() {
+    use conduit::db::canonical_item_type;
+    assert_eq!(canonical_item_type("tv"), "series");
+    assert_eq!(canonical_item_type("Series"), "series");
+    assert_eq!(canonical_item_type("movie"), "movie");
+    assert_eq!(canonical_item_type("album"), "music");
+    assert_eq!(canonical_item_type("books"), "books");
+}
+
+
+fn record(id: &str, item_type: &str, title: &str, extra: Value) -> ArrGrabRecord {
+    let mut v = json!({
+        "id": id, "scene_name": title, "release_title": title, "event_type": "Grab",
+        "item_type": item_type, "status": "fetched", "re_searched": false, "re_search_count": 0,
+        "title": title, "payload_json": "{}",
+        "created_at": "2026-12-16T00:00:00Z", "updated_at": "2026-12-16T00:00:00Z",
+    });
+    for (k, val) in extra.as_object().unwrap() {
+        v[k] = val.clone();
+    }
+    serde_json::from_value(v).unwrap()
+}
+
+/// A new episode must not be merged into a movie record with the same title (that routed a TV
+/// episode to the movie queue) or into another episode's record (that hid new episodes from
+/// the pipeline). It may take over a series-level record such as an Ombi request.
+#[test]
+fn new_episode_grab_matches_only_series_level_records_of_that_show() {
+    let dir = TempDir::new().unwrap();
+    let db = Database::init(dir.path().join("t.db"), Some("secret")).unwrap();
+    db.save_arr_grab(&record("del_radarr_1", "movie", "Dexter: Resurrection", json!({"scene_name": "Dexter.Resurrection.2025.1080p", "release_title": "Dexter.Resurrection.2025.1080p", "movie_id": 5, "status": "deleted", "event_type": "MovieDelete", "created_at": "2026-12-17T00:00:00Z"}))).unwrap();
+    db.save_arr_grab(&record("ep7", "series", "Dexter: Resurrection", json!({"scene_name": "Dexter.Resurrection.S02E07.1080p.WEB.H264-CAKES", "release_title": "Dexter.Resurrection.S02E07.1080p.WEB.H264-CAKES", "series_id": 42, "season_number": 2, "episode_numbers": "[7]", "episode_ids": "[700]"}))).unwrap();
+
+    let found = db.find_arr_grab_by_ids_or_title(ZoneScope::Only(None), GrabKind::SeriesLevel, None, Some(42), None, None, Some(77), Some("Dexter: Resurrection")).unwrap();
+    assert!(found.is_none(), "matched {:?}", found.map(|g| g.id));
+
+    db.save_arr_grab(&record("ombi_9", "tv", "Dexter: Resurrection", json!({"tvdb_id": 77, "status": "requested", "event_type": "OmbiRequest"}))).unwrap();
+    let found = db.find_arr_grab_by_ids_or_title(ZoneScope::Only(None), GrabKind::SeriesLevel, None, Some(42), None, None, Some(77), Some("Dexter: Resurrection")).unwrap();
+    assert_eq!(found.map(|g| g.id).as_deref(), Some("ombi_9"));
+
+    // Movies only ever match movie records.
+    let found = db.find_arr_grab_by_ids_or_title(ZoneScope::Only(None), GrabKind::Movie, None, None, None, None, None, Some("Dexter: Resurrection")).unwrap();
+    assert_eq!(found.map(|g| g.id).as_deref(), Some("del_radarr_1"));
 }

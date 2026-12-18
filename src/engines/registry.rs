@@ -89,6 +89,11 @@ impl TaskHandle {
         Self { registry, name }
     }
 
+    /// The shared registry, for engines (health_monitor) that watch the others.
+    pub fn registry(&self) -> &EngineRegistry {
+        &self.registry
+    }
+
     pub fn tick(&self) {
         let mut reg = self.registry.write();
         if let Some(status) = reg.get_mut(self.name) {

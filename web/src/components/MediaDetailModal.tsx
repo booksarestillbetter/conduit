@@ -42,6 +42,24 @@ interface MediaDetailModalProps {
   onViewTorrent?: (compoundId: string) => void;
 }
 
+interface SeasonChoice {
+  season_number: number;
+  monitored: boolean;
+  episode_count?: number | null;
+  episode_file_count?: number | null;
+}
+
+/** `episode_ids` is stored as a JSON array string, e.g. "[123805]". */
+function parseEpisodeIds(raw?: string | null): number[] {
+  if (!raw) return [];
+  try {
+    const v = JSON.parse(raw);
+    return Array.isArray(v) ? v.filter((n) => typeof n === 'number') : [];
+  } catch {
+    return [];
+  }
+}
+
 export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
   item,
   onClose,
@@ -57,6 +75,10 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
   const [loadingReleases, setLoadingReleases] = useState(false);
   const [releases, setReleases] = useState<any[]>([]);
   const [releasesError, setReleasesError] = useState<string | null>(null);
+  // Sonarr searches one episode or one season at a time. When the item names neither, the
+  // server answers with the series' seasons and we ask which one to search.
+  const [seasonChoices, setSeasonChoices] = useState<SeasonChoice[] | null>(null);
+  const [searchedSeason, setSearchedSeason] = useState<number | null>(null);
   const [grabbingGuid, setGrabbingGuid] = useState<string | null>(null);
 
   if (!item) return null;
@@ -109,16 +131,32 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
     }
   };
 
-  const handleFetchReleases = async () => {
+  const handleFetchReleases = async (season?: number) => {
     setLoadingReleases(true);
     setReleasesError(null);
+    setSeasonChoices(null);
+    setReleases([]);
     try {
       const params = new URLSearchParams();
       params.set('item_type', item.item_type || 'movie');
       if (item.movie_id) params.set('movie_id', String(item.movie_id));
       if (item.series_id) params.set('series_id', String(item.series_id));
       if (item.album_id) params.set('album_id', String(item.album_id));
+      // TMDB/TVDB IDs are the same in every Radarr/Sonarr; the server prefers them.
+      if (item.tmdb_id) params.set('tmdb_id', String(item.tmdb_id));
+      if (item.tvdb_id) params.set('tvdb_id', String(item.tvdb_id));
+      if (item.title) params.set('title', item.title);
       if (item.zone_id) params.set('zone_id', item.zone_id);
+      if (!isMovie && !isMusic) {
+        const episodeIds = parseEpisodeIds(item.episode_ids);
+        const seasonToSearch = season ?? item.season_number;
+        if (season === undefined && episodeIds.length === 1) {
+          params.set('episode_id', String(episodeIds[0]));
+        } else if (seasonToSearch !== undefined && seasonToSearch !== null) {
+          params.set('season_number', String(seasonToSearch));
+        }
+        setSearchedSeason(season === undefined && episodeIds.length === 1 ? null : seasonToSearch ?? null);
+      }
 
       const token = getStoredToken();
       const resp = await fetch(`/api/arr/search/releases?${params.toString()}`, {
@@ -126,6 +164,10 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
       });
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({}));
+        if (err.need_season && Array.isArray(err.seasons)) {
+          setSeasonChoices(err.seasons);
+          return;
+        }
         throw new Error(err.error || `HTTP ${resp.status}`);
       }
       const data = await resp.json();
@@ -372,7 +414,7 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
                 key={t.id}
                 onClick={() => {
                   setActiveTab(t.id as any);
-                  if (t.id === 'releases' && releases.length === 0) {
+                  if (t.id === 'releases' && releases.length === 0 && !seasonChoices) {
                     handleFetchReleases();
                   }
                 }}
@@ -580,7 +622,7 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={handleFetchReleases}
+                  onClick={() => handleFetchReleases(searchedSeason ?? undefined)}
                   disabled={loadingReleases}
                   className="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-brand-500/10 text-brand-400 border border-brand-500/20 text-xs font-semibold hover:bg-brand-500/20 disabled:opacity-50"
                 >
@@ -603,7 +645,41 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
                 </div>
               )}
 
-              {!loadingReleases && releases.length === 0 && !releasesError && (
+              {!loadingReleases && seasonChoices && (
+                <div className="space-y-2">
+                  <p className="text-xs text-slate-300">Sonarr searches one season at a time. Which season should it search?</p>
+                  <div className="flex flex-wrap gap-2">
+                    {seasonChoices.map((s) => (
+                      <button
+                        key={s.season_number}
+                        type="button"
+                        onClick={() => handleFetchReleases(s.season_number)}
+                        className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                          s.monitored
+                            ? 'border-brand-500/30 bg-brand-500/10 text-brand-300 hover:bg-brand-500/20'
+                            : 'border-slate-700 bg-slate-800/60 text-slate-400 hover:text-slate-200'
+                        }`}
+                        title={s.monitored ? 'Monitored in Sonarr' : 'Not monitored in Sonarr'}
+                      >
+                        {s.season_number === 0 ? 'Specials' : `Season ${s.season_number}`}
+                        {s.episode_count != null && (
+                          <span className="ml-1.5 font-mono text-[10px] text-slate-500">
+                            {s.episode_file_count ?? 0}/{s.episode_count}
+                          </span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {!loadingReleases && searchedSeason !== null && releases.length > 0 && (
+                <p className="text-xs text-slate-400">
+                  Showing releases for {searchedSeason === 0 ? 'Specials' : `Season ${searchedSeason}`}.
+                </p>
+              )}
+
+              {!loadingReleases && releases.length === 0 && !releasesError && !seasonChoices && (
                 <div className="text-center py-10 text-xs text-slate-500">
                   Click <strong>Search Indexers</strong> above to retrieve available releases from your indexers.
                 </div>

@@ -225,7 +225,7 @@ export const Docs: React.FC = () => {
                   <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-sky-500/20 text-sky-400 font-bold text-xs">1</div>
                   <div>
                     <h4 className="font-bold text-slate-200">Grab Recorded</h4>
-                    <p className="text-slate-400 mt-0.5">Sonarr/Radarr sends <code className="text-sky-300">On Grab</code> webhook with torrent infohash, release title, and series/episode/movie ID. Conduit indexes this in the SQLCipher database.</p>
+                    <p className="text-slate-400 mt-0.5">Sonarr/Radarr sends <code className="text-sky-300">On Grab</code> webhook with torrent infohash, release title, and series/episode/movie ID. Conduit records it in the SQLCipher database: it updates the record for the same release or episode if there is one, takes over a show- or movie-level record (such as an Ombi request) of the same app, and otherwise creates a new record. Records are never shared between Sonarr and Radarr, or between zones.</p>
                   </div>
                 </div>
 
@@ -241,7 +241,7 @@ export const Docs: React.FC = () => {
                   <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-emerald-500/20 text-emerald-400 font-bold text-xs">3</div>
                   <div>
                     <h4 className="font-bold text-slate-200">Automated Re-Search Command</h4>
-                    <p className="text-slate-400 mt-0.5">Conduit sends an API command to the configured Primary instance:
+                    <p className="text-slate-400 mt-0.5">Conduit sends an API command to the Sonarr/Radarr instance the grab came from (the global one, or the zone's own):
                       <br /><code className="text-emerald-300">POST /api/v3/command &#123; name: "EpisodeSearch", episodeIds: [...] &#125;</code> (Sonarr)
                       <br /><code className="text-emerald-300">POST /api/v3/command &#123; name: "MoviesSearch", movieIds: [...] &#125;</code> (Radarr)
                     </p>
@@ -252,10 +252,26 @@ export const Docs: React.FC = () => {
                   <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-purple-500/20 text-purple-400 font-bold text-xs">4</div>
                   <div>
                     <h4 className="font-bold text-slate-200">Dead Torrent Cleaned & Dispatched</h4>
-                    <p className="text-slate-400 mt-0.5">The dead download is purged from the fetcher node with files deleted, and an alert is broadcast to your configured Mattermost/Discord channels.</p>
+                    <p className="text-slate-400 mt-0.5">The dead download and its data are removed from the fetcher node only (never from your media library; Sonarr/Radarr replace the library file when the new download imports), and an alert is sent to your Mattermost/Discord channels.</p>
                   </div>
                 </div>
               </div>
+            </div>
+
+            <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-3 text-xs text-slate-400">
+              <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">Interactive Release Search</h3>
+              <p>Open an item in the Pipeline and choose <strong className="text-slate-200">Interactive Release Search</strong> to see what your indexers offer and grab a specific release. Conduit asks the item's own Sonarr/Radarr/Lidarr instance and always names exactly what to search for, because these apps answer a vague request with their recent RSS feed (releases for everything).</p>
+              <ul className="list-disc pl-5 space-y-1">
+                <li>Movies are found in Radarr by TMDB ID, and shows in Sonarr by TVDB ID, when the stored Arr ID doesn't match (IDs are numbered per instance).</li>
+                <li>An item for one episode searches that episode; otherwise Conduit searches its season, or shows the series' seasons to pick from, since Sonarr searches one season at a time.</li>
+                <li>If the movie or show isn't in Sonarr/Radarr yet, add it there first.</li>
+              </ul>
+            </div>
+
+            <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-3 text-xs text-slate-400">
+              <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">When Something Is Down</h3>
+              <p><strong className="text-slate-200">Dashboard → Swarm & Health → Platform Health</strong> shows each background engine's state and latest error. The same problems are written to the <strong className="text-slate-200">System Log</strong> (filter: Errors &amp; Warnings Only) when they start, change and clear, and again every 6 hours while they last.</p>
+              <p>Errors name the app, the instance and its zone and say what failed. For example, <code className="text-rose-300">connection refused</code> means nothing is listening at that address (the app isn't running or the port is wrong), a timeout points to an overloaded app or a firewall, and a host-name error means the address can't be looked up. To stop alerts for an app you no longer use, remove its instance in <strong className="text-slate-200">Settings → Arr Stack</strong>.</p>
             </div>
           </section>
         )}
@@ -272,29 +288,30 @@ export const Docs: React.FC = () => {
             </div>
 
             <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-4">
-              <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">Multi-Factor Eligibility Formula</h3>
-              <p className="text-xs text-slate-300 leading-relaxed">
-                When a node's available disk space drops below <strong className="text-slate-100">Min Free Space (GB)</strong>, Conduit evaluates completed seeding torrents against 3 criteria:
+              <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">Which Torrents Are Removed</h3>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                When a node's free space drops below <strong className="text-slate-100">Global Min Free Space (GB)</strong>, Conduit removes finished torrents until it is back above the minimum, and no more. The goal is to keep everything seeding for as long as possible.
               </p>
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                <div className="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
-                  <span className="text-xs font-bold text-sky-400">1. Target Seed Ratio</span>
-                  <p className="text-xs text-slate-400">Torrent upload ratio &ge; <strong className="text-slate-200">Target Ratio</strong> (e.g. 2.0).</p>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800">
+                  <span className="font-bold text-emerald-400">1. Protected while young</span>
+                  <p className="text-slate-400 mt-1">Torrents that have seeded for less than <strong className="text-slate-200">Minimum Seed Time (Days)</strong> (14 by default) are never removed. Seed time is time actually spent seeding, where the client reports it.</p>
                 </div>
-                <div className="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
-                  <span className="text-xs font-bold text-emerald-400">2. Seeding Age</span>
-                  <p className="text-xs text-slate-400">Days since download completed &ge; <strong className="text-slate-200">Target Age Days</strong> (e.g. 14).</p>
+                <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800">
+                  <span className="font-bold text-amber-400">2. Optional ratio floor</span>
+                  <p className="text-slate-400 mt-1">Torrents below <strong className="text-slate-200">Minimum Ratio</strong> are never removed. 0 turns this off.</p>
                 </div>
-                <div className="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
-                  <span className="text-xs font-bold text-purple-400">3. Swarm Seeder Pool</span>
-                  <p className="text-xs text-slate-400">Tracker reports &ge; <strong className="text-slate-200">Target Seeders</strong> (e.g. 20) active.</p>
+                <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800">
+                  <span className="font-bold text-sky-400">3. Most-seeded first</span>
+                  <p className="text-slate-400 mt-1">The rest are ranked by seed time and ratio together, so a torrent goes first only when it is high on both. A long-seeded torrent that never uploaded, or a popular one that just finished, stays near the back.</p>
                 </div>
               </div>
 
-              <div className="rounded-xl bg-slate-950/80 border border-slate-800 p-4 text-xs text-slate-300 space-y-2">
-                <p><strong>Required Match Count:</strong> Specifies whether 1, 2, or all 3 conditions must be satisfied before a torrent becomes eligible for purge.</p>
-                <p>Eligible torrents are purged in order of highest ratio first, up to the <strong className="text-slate-100">Max Purges Per Cycle</strong> safety cap.</p>
+              <div className="p-4 rounded-xl bg-slate-950/80 border border-slate-800 text-xs text-slate-400 space-y-2">
+                <p><strong className="text-slate-200">Shared drives:</strong> fetchers that report the same storage are treated as one pool and purged once, instead of each removing torrents for the same shortage. A torrent is skipped when another one on the same storage has the same name, since they may share files.</p>
+                <p><strong className="text-slate-200">Safety cap:</strong> at most <strong className="text-slate-200">Max Purges Per Cycle</strong> torrents are removed per check.</p>
+                <p><strong className="text-slate-200">Library files are never touched:</strong> a purge removes the torrent and its data from the fetcher only.</p>
               </div>
             </div>
           </section>

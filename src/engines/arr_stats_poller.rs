@@ -1,5 +1,6 @@
 // src/engines/arr_stats_poller.rs
 use crate::api::arr_routes::{compute_arr_stats, compute_zone_arr_stats, ArrStatsResponse};
+use crate::config::ArrApp;
 use crate::config::ConfigManager;
 use crate::db::Database;
 use crate::engines::registry::TaskHandle;
@@ -39,27 +40,42 @@ pub async fn run_arr_stats_poller_loop(config_mgr: ConfigManager, db: Database, 
     loop {
         let stats = compute_arr_stats(&config_mgr, &db).await;
 
-        // Report degraded (not just "alive") when an enabled+configured app failed to respond —
-        // this shows up distinctly from a plain crash in the Platform Health panel.
-        let errors: Vec<&str> = [&stats.sonarr_error, &stats.radarr_error, &stats.lidarr_error]
-            .into_iter()
-            .filter_map(|e| e.as_deref())
-            .collect();
-        if errors.is_empty() {
-            handle.tick();
-        } else {
-            handle.tick_err(errors.join("; "));
-        }
-
         // WS `arr_stats` topic stays global-only (unchanged wire contract) — zone-scoped stats
         // are fetched on demand via `GET /api/arr/stats?zone=<id>` (see arr_routes::get_arr_stats)
         // rather than pushed, since only a zone actively being viewed needs live refreshes.
         crate::events::publish(&bus, crate::events::TOPIC_ARR_STATS, &stats);
 
-        let zones = config_mgr.get().await.zones.clone();
-        let mut zone_stats = HashMap::with_capacity(zones.len());
-        for zone in &zones {
+        let config = config_mgr.get().await;
+        let mut zone_stats = HashMap::with_capacity(config.zones.len());
+        for zone in &config.zones {
             zone_stats.insert(zone.id.clone(), compute_zone_arr_stats(&db, zone).await);
+        }
+
+        // Report degraded (not just "alive") when an enabled+configured app failed to respond —
+        // this shows up distinctly from a plain crash in the Platform Health panel. Each error
+        // names the app, the instance and its zone, so it is clear which one is failing.
+        let mut errors: Vec<String> = Vec::new();
+        for app in ArrApp::ALL {
+            for instance in config.arr_instances(app) {
+                let (snapshot, scope) = match instance.zone {
+                    Some(zone) => (zone_stats.get(&zone.id), zone.name.as_str()),
+                    None => (Some(&stats), "global"),
+                };
+                let Some(snapshot) = snapshot else { continue };
+                let err = match app {
+                    ArrApp::Sonarr => &snapshot.sonarr_error,
+                    ArrApp::Radarr => &snapshot.radarr_error,
+                    ArrApp::Lidarr => &snapshot.lidarr_error,
+                };
+                if let Some(err) = err {
+                    errors.push(format!("{} \"{}\" ({}): {}", app.label(), instance.node.name, scope, err));
+                }
+            }
+        }
+        if errors.is_empty() {
+            handle.tick();
+        } else {
+            handle.tick_err(errors.join("; "));
         }
 
         *cache.write() = ArrStatsSnapshot { global: Some(stats), zones: zone_stats };

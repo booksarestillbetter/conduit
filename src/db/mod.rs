@@ -101,6 +101,34 @@ pub struct ArrGrabHistoryEntry {
     pub created_at: String,
 }
 
+/// What kind of record a loose (ID/title) grab lookup may return. Matching by title or by an
+/// external ID across kinds attached TV grabs to movie records (and so routed episodes to the
+/// movie queue); matching any record of a series merged every new episode into an older
+/// episode's record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrabKind {
+    Any,
+    Movie,
+    Music,
+    /// Any record of a series.
+    Series,
+    /// Only a series-level record with no episodes on it (e.g. an Ombi request or SeriesAdd),
+    /// which a first episode grab may take over.
+    SeriesLevel,
+}
+
+impl GrabKind {
+    fn as_sql(self) -> &'static str {
+        match self {
+            GrabKind::Any => "any",
+            GrabKind::Movie => "movie",
+            GrabKind::Music => "music",
+            GrabKind::Series => "series",
+            GrabKind::SeriesLevel => "series_level",
+        }
+    }
+}
+
 /// Which grabs a lookup may match. Instances number their items independently, so anything
 /// matched by an Arr id must stay within the zone (`None` = global) that reported it.
 #[derive(Debug, Clone, Copy)]
@@ -1260,7 +1288,7 @@ impl Database {
             scene_name: row.get(1)?,
             release_title: row.get(2)?,
             event_type: row.get(3)?,
-            item_type: row.get(4)?,
+            item_type: canonical_item_type(&row.get::<_, String>(4)?),
             series_id: row.get(5)?,
             movie_id: row.get(6)?,
             season_number: row.get(7)?,
@@ -1730,9 +1758,11 @@ impl Database {
     /// request stub that no instance has claimed yet, so a zone's grab can pick up the request
     /// that started it.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn find_arr_grab_by_ids_or_title(
         &self,
         scope: ZoneScope<'_>,
+        kind: GrabKind,
         movie_id: Option<i64>,
         series_id: Option<i64>,
         imdb_id: Option<&str>,
@@ -1760,6 +1790,12 @@ impl Database {
                 OR (tmdb_id IS NOT NULL AND ?4 IS NOT NULL AND tmdb_id = ?4)
                 OR (tvdb_id IS NOT NULL AND ?5 IS NOT NULL AND tvdb_id = ?5)
                 OR (?6 != '' AND (LOWER(title) = LOWER(?6) OR ?6 LIKE '%' || title || '%' OR title LIKE '%' || ?6 || '%')))
+               AND (?9 = 'any'
+                    OR (?9 = 'movie' AND item_type = 'movie')
+                    OR (?9 = 'music' AND item_type IN ('music', 'album', 'artist'))
+                    OR (?9 IN ('series', 'series_level') AND item_type IN ('series', 'tv')
+                        AND (?9 = 'series'
+                             OR (COALESCE(episode_ids, '') IN ('', '[]') AND COALESCE(episode_numbers, '') IN ('', '[]')))))
              ORDER BY created_at DESC LIMIT 1"
         )?;
 
@@ -1768,7 +1804,7 @@ impl Database {
             ZoneScope::Only(z) => (false, z),
         };
         let grab = stmt.query_row(
-            params![movie_id, series_id, imdb_id, tmdb_id, tvdb_id, title_clean, any_zone, zone_id],
+            params![movie_id, series_id, imdb_id, tmdb_id, tvdb_id, title_clean, any_zone, zone_id, kind.as_sql()],
             Self::map_arr_grab_row,
         ).optional()?;
         Ok(grab)
@@ -3070,6 +3106,17 @@ impl Database {
     }
 }
 
+/// One spelling per media kind for `arr_grabs.item_type`: "series", "movie" or "music". Older
+/// rows (and Ombi requests) used "tv", and code that compares against "series" skipped them.
+pub fn canonical_item_type(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "series" | "tv" | "show" | "episode" | "anime" => "series".to_string(),
+        "movie" | "movies" | "film" => "movie".to_string(),
+        "music" | "album" | "artist" => "music".to_string(),
+        other => other.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3163,3 +3210,4 @@ mod tests {
         assert_eq!(ep2_match.episode_numbers.as_deref(), Some("[2]"));
     }
 }
+

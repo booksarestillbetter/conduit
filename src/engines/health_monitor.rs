@@ -2,13 +2,18 @@
 use crate::config::{ArrApp, ConfigManager};
 use crate::db::Database;
 use crate::engines::arr_stats_poller::ArrStatsCache;
-use crate::engines::registry::{heartbeat_sleep, TaskHandle};
+use crate::engines::registry::{heartbeat_sleep, snapshot, EngineState, TaskHandle};
 use crate::notify::NotificationManager;
 use crate::fetcher::FetcherPool;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
+
+/// While a service or engine stays down, repeat its System Log entry this often (log only; the
+/// notification is sent once per outage). Without it a long outage is a single entry that the
+/// rest of the log quickly buries.
+const STILL_DOWN_REMINDER: Duration = Duration::from_secs(6 * 3600);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ServiceStatus {
@@ -30,9 +35,16 @@ pub async fn run_health_monitor_loop(
     // Map of service_key -> previous known status
     let mut status_map: HashMap<String, ServiceStatus> = HashMap::new();
     let mut failure_counts: HashMap<String, usize> = HashMap::new();
+    // When each still-down service was last written to the System Log.
+    let mut last_down_log: HashMap<String, Instant> = HashMap::new();
+    // Last state seen for every engine, and when a problem with it was last logged.
+    let mut engine_seen: HashMap<String, (EngineState, Option<String>)> = HashMap::new();
+    let mut engine_logged: HashMap<String, Instant> = HashMap::new();
 
     loop {
         heartbeat_sleep(&handle, Duration::from_secs(30)).await;
+
+        log_engine_changes(&db, &handle, &mut engine_seen, &mut engine_logged);
 
         let config = config_mgr.get().await;
         let mut current_checks: Vec<(String, String, ServiceStatus)> = Vec::new();
@@ -70,19 +82,15 @@ pub async fn run_health_monitor_loop(
                         ArrApp::Radarr => &stats.radarr_error,
                         ArrApp::Lidarr => &stats.lidarr_error,
                     };
-                    let (key, kind) = match instance.zone {
+                    let (key, scope) = match instance.zone {
                         Some(zone) => (format!("arr:{}:{}", app.key(), zone.id), zone.name.as_str()),
-                        None => (format!("arr:{}", app.key()), match app {
-                            ArrApp::Sonarr => "TV",
-                            ArrApp::Radarr => "Movies",
-                            ArrApp::Lidarr => "Music",
-                        }),
+                        None => (format!("arr:{}", app.key()), "global"),
                     };
                     let status = match error {
                         Some(err) => ServiceStatus::Offline(err.clone()),
                         None => ServiceStatus::Online,
                     };
-                    current_checks.push((key, format!("{} {} ({})", app.label(), kind, instance.node.base_url), status));
+                    current_checks.push((key, format!("{} \"{}\" ({})", app.label(), instance.node.name, scope), status));
                 }
             }
         }
@@ -94,6 +102,7 @@ pub async fn run_health_monitor_loop(
             match &status {
                 ServiceStatus::Online => {
                     failure_counts.insert(key.clone(), 0);
+                    last_down_log.remove(&key);
                     if let ServiceStatus::Offline(err_msg) = prev_status {
                         info!("✅ Service Restored: {} (was offline: {})", display_name, err_msg);
                         let log_msg = format!("✅ Service Restored: {} is back online and responding normally", display_name);
@@ -143,10 +152,61 @@ pub async fn run_health_monitor_loop(
                                 Some("#EF4444"),
                             ).await;
                         });
+                        last_down_log.insert(key.clone(), Instant::now());
                         status_map.insert(key, ServiceStatus::Offline(err.clone()));
+                    } else if *count > 2 && last_down_log.get(&key).is_none_or(|t| t.elapsed() >= STILL_DOWN_REMINDER) {
+                        let hours = (*count as u64 * 30) / 3600;
+                        let log_msg = format!("🚨 Still unreachable after about {} h: {}: {}", hours.max(1), display_name, err);
+                        let _ = db.log_event("health_monitor", "error", &log_msg, None);
+                        last_down_log.insert(key.clone(), Instant::now());
                     }
                 }
             }
         }
+    }
+}
+
+/// Writes engine problems to the System Log. Platform Health only shows an engine's latest
+/// error; this records when an engine starts failing, when its error changes, when it crashes and
+/// when it recovers, plus a reminder every few hours while it stays degraded.
+fn log_engine_changes(
+    db: &Database,
+    handle: &TaskHandle,
+    seen: &mut HashMap<String, (EngineState, Option<String>)>,
+    logged: &mut HashMap<String, Instant>,
+) {
+    for engine in snapshot(handle.registry()) {
+        let prev = seen.get(&engine.name).cloned();
+        let err = engine.last_error.clone().unwrap_or_else(|| "no details".to_string());
+        let was_bad = matches!(prev, Some((EngineState::Degraded | EngineState::Crashed, _)));
+        match engine.state {
+            EngineState::Degraded | EngineState::Crashed => {
+                let changed = match &prev {
+                    Some((state, prev_err)) => *state != engine.state || prev_err.as_deref() != engine.last_error.as_deref(),
+                    None => true,
+                };
+                let due = logged.get(&engine.name).is_none_or(|t| t.elapsed() >= STILL_DOWN_REMINDER);
+                if changed || due {
+                    let (level, msg) = if engine.state == EngineState::Crashed {
+                        ("error", format!("💥 Engine '{}' crashed and is restarting (restart {}): {}", engine.name, engine.restart_count, err))
+                    } else if changed {
+                        ("warn", format!("⚠️ Engine '{}' reported a problem: {}", engine.name, err))
+                    } else {
+                        ("warn", format!("⚠️ Engine '{}' is still reporting a problem: {}", engine.name, err))
+                    };
+                    warn!("{}", msg);
+                    let _ = db.log_event("health_monitor", level, &msg, None);
+                    logged.insert(engine.name.clone(), Instant::now());
+                }
+            }
+            EngineState::Running if was_bad => {
+                let msg = format!("✅ Engine '{}' is working normally again", engine.name);
+                info!("{}", msg);
+                let _ = db.log_event("health_monitor", "info", &msg, None);
+                logged.remove(&engine.name);
+            }
+            _ => {}
+        }
+        seen.insert(engine.name.clone(), (engine.state, engine.last_error.clone()));
     }
 }

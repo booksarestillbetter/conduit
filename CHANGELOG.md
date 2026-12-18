@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.25.2] - 2026-12-18
+### Changed
+- **Connection errors say what went wrong and which app it is.** Instead of "error sending request for url (…)", Conduit now says, for example, `Lidarr "Lidarr" (global): Can't reach http://host:8686: connection refused. Nothing is listening at that address; check the app is running and the port is right.` It also tells timeouts, unknown host names and http/https mix-ups apart. This applies to Platform Health, the System Log, down alerts and "Test Connection".
+- **Engine problems are written to the System Log:** when an engine starts reporting an error, when the error changes, when it crashes and when it recovers. Before, they only showed in Platform Health.
+- **A service or engine that stays down is logged again every 6 hours,** so a long outage isn't a single entry buried under newer ones. The notification is still sent once.
+- Platform Health's Arr stats engine now reports failing zone instances too, not just the global ones.
+
+### Fixed
+- **Interactive release search showed unrelated releases.** When Conduit didn't send a specific movie, episode or season, Sonarr and Radarr answered with their recent RSS feed instead. Conduit now always names the item: it finds movies by TMDB ID and series by TVDB ID in the right instance (Arr's own IDs differ per instance, and older records may hold another instance's ID), searches the exact episode when there is one, and otherwise asks which season to search, because Sonarr searches a season at a time.
+- **"Unsupported item type 'tv'"** for shows requested through Ombi. Requests are now stored as series like everything else, and older "tv" records are read as series, so re-search and replacements handle them too.
+- Indexer searches may take up to 90 seconds instead of timing out after 20.
+- **New episodes were merged into old records, sometimes a movie's.** When a grab didn't match an existing record exactly, Conduit fell back to the newest record with the same series ID, TVDB/IMDB ID or a similar title, of any type. A new episode then updated an older episode's record (so it never appeared as new in the pipeline), and when the newest match was a movie record with the same title it became a "Radarr movie". Copy2queue then routed the file to the movie queue, where Sonarr never imports it. Loose matches now stay within the same app's records, and a new episode can only take over a show-level record with no episodes yet (such as an Ombi request); otherwise it gets its own record.
+
+### Documentation
+- README and the in-app Docs page describe the current purge rules (they still showed the target ratio / seeders / "match N of 3" rules replaced in 0.23.0), Add Instance and zones, the dashboard tabs, the release picker, the System Log and what common connection errors mean. The API table lists the grab, release search and System Log endpoints.
+- The API docs listed the System Log endpoint as `/api/sync/events`; it is `/api/events`.
+
 ## [0.25.1] - 2026-12-17
 ### Changed
 - **The dashboard has tabs:** Overview, Media Apps, Nodes and Swarm & Health. The summary cards and pending fetches stay at the top. The tracker list no longer pushes everything else far down the page. The last tab you opened is remembered.

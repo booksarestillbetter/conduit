@@ -1,7 +1,7 @@
 // src/api/arr_routes.rs
 use crate::auth::{AppState, RequireAdmin, RequireArrWrite, RequireRead};
 use crate::config::ArrApp;
-use crate::db::{ArrGrabRecord, ZoneScope};
+use crate::db::{ArrGrabRecord, GrabKind, ZoneScope};
 use crate::notify::NotificationManager;
 use axum::{
     extract::{Path, Query, State},
@@ -16,6 +16,42 @@ use std::sync::LazyLock;
 use tracing::debug;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
+
+/// Plain-words reason a request to an Arr app failed. reqwest's own message ("error sending
+/// request for url (...)") hides the cause, which is in its source chain: connection refused,
+/// timeout, DNS failure and so on.
+pub(crate) fn describe_request_error(e: &reqwest::Error) -> String {
+    let target = e
+        .url()
+        .map(|u| format!("{}://{}{}", u.scheme(), u.host_str().unwrap_or("?"), u.port().map(|p| format!(":{p}")).unwrap_or_default()))
+        .unwrap_or_else(|| "the app".to_string());
+    let mut chain = Vec::new();
+    let mut src: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(e);
+    while let Some(err) = src {
+        let msg = err.to_string();
+        if !msg.is_empty() && !chain.contains(&msg) {
+            chain.push(msg);
+        }
+        src = err.source();
+    }
+    let detail = chain.join(": ");
+    let lower = detail.to_lowercase();
+    if e.is_timeout() {
+        format!("Can't reach {target}: no answer before the timeout. The app may be overloaded, or a firewall is dropping the connection.")
+    } else if lower.contains("connection refused") {
+        format!("Can't reach {target}: connection refused. Nothing is listening at that address; check the app is running and the port is right.")
+    } else if lower.contains("dns error") || lower.contains("failed to lookup") || lower.contains("nodename nor servname") || lower.contains("name or service not known") {
+        format!("Can't reach {target}: the host name couldn't be looked up ({detail}).")
+    } else if lower.contains("certificate") || lower.contains("tls") || lower.contains("ssl") {
+        format!("Can't reach {target}: secure connection failed ({detail}). Check http vs https in the address.")
+    } else if e.is_connect() {
+        format!("Can't reach {target}: couldn't connect ({detail}).")
+    } else if detail.is_empty() {
+        format!("Request to {target} failed: {e}")
+    } else {
+        format!("Request to {target} failed: {detail}")
+    }
+}
 
 // Compiled once at first use rather than per-call — these patterns are static, so there's no
 // reason to pay regex-compilation cost on every webhook/enrichment request.
@@ -627,7 +663,7 @@ async fn handle_arr_media_added(
     let tvdb_id = media_obj.and_then(|m| m.get("tvdbId")).and_then(|v| v.as_i64());
     let imdb_id = media_obj.and_then(|m| m.get("imdbId")).and_then(|v| v.as_str()).map(|s| s.to_string());
 
-    let existing_grab = state.db.find_arr_grab_by_ids_or_title(ZoneScope::Only(zone_id), movie_id, series_id, imdb_id.as_deref(), tmdb_id, tvdb_id, Some(title)).ok().flatten();
+    let existing_grab = state.db.find_arr_grab_by_ids_or_title(ZoneScope::Only(zone_id), if is_movie { GrabKind::Movie } else { GrabKind::Series }, movie_id, series_id, imdb_id.as_deref(), tmdb_id, tvdb_id, Some(title)).ok().flatten();
     let existing_ombi = state.db.find_ombi_request_by_title_or_ids(title, imdb_id.as_deref(), tmdb_id, tvdb_id).ok().flatten();
     let existing_post_id = existing_grab.as_ref().and_then(|g| g.mattermost_post_id.clone())
         .or_else(|| existing_ombi.as_ref().and_then(|o| o.mattermost_post_id.clone()));
@@ -904,7 +940,7 @@ async fn handle_lidarr_artist_added(
 
     let artist_id = artist.and_then(|a| a.get("id")).and_then(|v| v.as_i64());
 
-    let existing_grab = state.db.find_arr_grab_by_ids_or_title(ZoneScope::Only(zone_id), None, None, None, None, None, Some(title)).ok().flatten();
+    let existing_grab = state.db.find_arr_grab_by_ids_or_title(ZoneScope::Only(zone_id), GrabKind::Music, None, None, None, None, None, Some(title)).ok().flatten();
     let existing_ombi = state.db.find_ombi_request_by_title_or_ids(title, None, None, None).ok().flatten();
     let existing_post_id = existing_grab.as_ref().and_then(|g| g.mattermost_post_id.clone())
         .or_else(|| existing_ombi.as_ref().and_then(|o| o.mattermost_post_id.clone()));
@@ -1413,7 +1449,7 @@ pub async fn process_sonarr_inbound_direct(
             let ep_num = episode_numbers.first().copied();
             state.db.find_arr_grab_by_series_episode(zone_id.as_deref(), series_id, season_number, ep_num, ep_id).ok().flatten()
         })
-        .or_else(|| state.db.find_arr_grab_by_ids_or_title(ZoneScope::Only(zone_id.as_deref()), None, series_id, imdb_id.as_deref(), None, tvdb_id, Some(series_title)).ok().flatten())
+        .or_else(|| state.db.find_arr_grab_by_ids_or_title(ZoneScope::Only(zone_id.as_deref()), GrabKind::SeriesLevel, None, series_id, imdb_id.as_deref(), None, tvdb_id, Some(series_title)).ok().flatten())
         .filter(|g| !is_concurrent_distinct_grab(g, download_id.as_deref()));
 
     let grab_id = existing_grab.as_ref().map(|g| g.id.clone())
@@ -1805,7 +1841,7 @@ pub async fn process_radarr_inbound_direct(
                 None
             }
         })
-        .or_else(|| state.db.find_arr_grab_by_ids_or_title(ZoneScope::Only(zone_id.as_deref()), movie_id, None, imdb_id.as_deref(), tmdb_id, None, Some(movie_title)).ok().flatten())
+        .or_else(|| state.db.find_arr_grab_by_ids_or_title(ZoneScope::Only(zone_id.as_deref()), GrabKind::Movie, movie_id, None, imdb_id.as_deref(), tmdb_id, None, Some(movie_title)).ok().flatten())
         .filter(|g| !is_concurrent_distinct_grab(g, download_id.as_deref()));
 
     let grab_id = existing_grab.as_ref().map(|g| g.id.clone())
@@ -2222,7 +2258,7 @@ pub async fn process_lidarr_inbound_direct(
                 None
             }
         })
-        .or_else(|| state.db.find_arr_grab_by_ids_or_title(ZoneScope::Only(zone_id.as_deref()), None, None, None, None, None, Some(&media_title)).ok().flatten())
+        .or_else(|| state.db.find_arr_grab_by_ids_or_title(ZoneScope::Only(zone_id.as_deref()), GrabKind::Music, None, None, None, None, None, Some(&media_title)).ok().flatten())
         .filter(|g| !is_concurrent_distinct_grab(g, download_id.as_deref()));
 
     let grab_id = existing_grab.as_ref().map(|g| g.id.clone())
@@ -2442,7 +2478,7 @@ pub async fn test_arr_connection(
     let status_url = format!("{}/system/status", crate::engines::arr_sync::api_base(app, &node));
     let res = match client.get(&status_url).header("X-Api-Key", &node.api_key).send().await {
         Ok(r) => r,
-        Err(e) => return failed(format!("Failed to reach host: {}", e.without_url())),
+        Err(e) => return failed(describe_request_error(&e)),
     };
     match res.status() {
         s if s.is_success() => {}
@@ -2540,9 +2576,12 @@ async fn fetch_sonarr_live_stats(primary: &crate::config::ArrNodeConfig) -> Resu
     // (no separate status ping needed there — see engines/arr_stats_poller.rs).
     let status_res = client.get(format!("{}/api/v3/system/status", base))
         .header("X-Api-Key", &primary.api_key)
-        .send().await.map_err(|e| e.to_string())?;
+        .send().await.map_err(|e| describe_request_error(&e))?;
     if !status_res.status().is_success() {
-        return Err(format!("HTTP {}", status_res.status()));
+        return Err(match status_res.status() {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => format!("{base} rejected the API key (HTTP {})", status_res.status()),
+            s => format!("{base} answered HTTP {s}"),
+        });
     }
     let status_json = status_res.json::<serde_json::Value>().await.ok();
     let version = status_json.and_then(|v| v.get("version").and_then(|s| s.as_str()).map(|s| s.to_string()));
@@ -2660,9 +2699,12 @@ async fn fetch_radarr_live_stats(primary: &crate::config::ArrNodeConfig) -> Resu
     // radarr_error on ArrStatsResponse, no separate status ping needed there.
     let status_res = client.get(format!("{}/api/v3/system/status", base))
         .header("X-Api-Key", &primary.api_key)
-        .send().await.map_err(|e| e.to_string())?;
+        .send().await.map_err(|e| describe_request_error(&e))?;
     if !status_res.status().is_success() {
-        return Err(format!("HTTP {}", status_res.status()));
+        return Err(match status_res.status() {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => format!("{base} rejected the API key (HTTP {})", status_res.status()),
+            s => format!("{base} answered HTTP {s}"),
+        });
     }
     let status_json = status_res.json::<serde_json::Value>().await.ok();
     let version = status_json.and_then(|v| v.get("version").and_then(|s| s.as_str()).map(|s| s.to_string()));
@@ -2778,9 +2820,12 @@ async fn fetch_lidarr_live_stats(primary: &crate::config::ArrNodeConfig) -> Resu
     // lidarr_error on ArrStatsResponse, no separate status ping needed there.
     let status_res = client.get(format!("{}/api/v{}/system/status", base, api_ver))
         .header("X-Api-Key", &primary.api_key)
-        .send().await.map_err(|e| e.to_string())?;
+        .send().await.map_err(|e| describe_request_error(&e))?;
     if !status_res.status().is_success() {
-        return Err(format!("HTTP {}", status_res.status()));
+        return Err(match status_res.status() {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => format!("{base} rejected the API key (HTTP {})", status_res.status()),
+            s => format!("{base} answered HTTP {s}"),
+        });
     }
     let status_json = status_res.json::<serde_json::Value>().await.ok();
     let version = status_json.and_then(|v| v.get("version").and_then(|s| s.as_str()).map(|s| s.to_string()));
@@ -3336,13 +3381,62 @@ pub async fn purge_pipeline(
     Ok(Json(json!({"status": "ok", "purged": purged})))
 }
 
+/// Finds the Radarr movie / Sonarr series a pipeline item refers to, returning its Arr ID and
+/// record. A stored Arr ID is only trusted when that record's external ID or title matches:
+/// IDs are numbered per instance, and older records can hold another instance's ID. Otherwise
+/// the external ID (TMDB for movies, TVDB for series) is looked up. External IDs from request
+/// apps are not always right either (Ombi has sent a TMDB ID as the TVDB ID), which is why the
+/// stored ID is tried first.
+async fn resolve_arr_item<F, Fut>(
+    get_json: &F,
+    base: &str,
+    api_key: &str,
+    (resource, external_key): (&str, &str),
+    stored_id: Option<i64>,
+    external_id: Option<i64>,
+    title: Option<&str>,
+) -> Result<Option<(i64, serde_json::Value)>, (StatusCode, Json<serde_json::Value>)>
+where
+    F: Fn(String, String) -> Fut,
+    Fut: std::future::Future<Output = Result<serde_json::Value, (StatusCode, Json<serde_json::Value>)>>,
+{
+    let norm = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    if let Some(id) = stored_id {
+        if let Ok(item) = get_json(format!("{base}/{resource}/{id}"), api_key.to_string()).await {
+            let ext_matches = external_id.is_some() && item.get(external_key).and_then(|v| v.as_i64()) == external_id;
+            let title_matches = title.is_some_and(|t| {
+                item.get("title").and_then(|v| v.as_str()).is_some_and(|it| norm(it) == norm(t))
+            });
+            if ext_matches || title_matches || (external_id.is_none() && title.is_none()) {
+                return Ok(Some((id, item)));
+            }
+        }
+    }
+    if let Some(ext) = external_id {
+        let found = get_json(format!("{base}/{resource}?{external_key}={ext}"), api_key.to_string()).await?;
+        if let Some(item) = found.as_array().and_then(|a| a.first()).cloned() {
+            if let Some(id) = item.get("id").and_then(|v| v.as_i64()) {
+                return Ok(Some((id, item)));
+            }
+        }
+    }
+    Ok(None)
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SearchReleasesQuery {
-    pub item_type: String, // "movie", "series", "music"
+    pub item_type: String, // "movie", "series" (or "tv"), "music"
     pub movie_id: Option<i64>,
     pub series_id: Option<i64>,
     pub episode_id: Option<i64>,
+    pub season_number: Option<i64>,
     pub album_id: Option<i64>,
+    /// Used to find the series in Sonarr when `series_id` isn't known (e.g. Ombi requests).
+    pub tvdb_id: Option<i64>,
+    /// Used to find the movie in Radarr when `movie_id` isn't known.
+    pub tmdb_id: Option<i64>,
+    /// The item's title, used to confirm a stored Arr ID still points at the same item.
+    pub title: Option<String>,
     pub zone_id: Option<String>,
 }
 
@@ -3357,12 +3451,17 @@ pub struct SearchReleasesQuery {
         ("movie_id" = Option<i64>, Query, description = "Radarr Movie ID"),
         ("series_id" = Option<i64>, Query, description = "Sonarr Series ID"),
         ("episode_id" = Option<i64>, Query, description = "Sonarr Episode ID"),
+        ("season_number" = Option<i64>, Query, description = "Season to search (Sonarr), when no episode is given"),
         ("album_id" = Option<i64>, Query, description = "Lidarr Album ID"),
+        ("tvdb_id" = Option<i64>, Query, description = "TVDB ID, to find the series in Sonarr when series_id is unknown"),
+        ("tmdb_id" = Option<i64>, Query, description = "TMDB ID, to find the movie in Radarr when movie_id is unknown"),
+        ("title" = Option<String>, Query, description = "Item title, to confirm a stored ID still points at the same item"),
         ("zone_id" = Option<String>, Query, description = "Zone ID")
     ),
     responses(
         (status = 200, description = "List of candidate releases"),
-        (status = 401, description = "Unauthorized")
+        (status = 401, description = "Unauthorized"),
+        (status = 422, description = "A season must be chosen: the body has `need_season: true` and the series' `seasons`")
     )
 )]
 pub async fn search_releases(
@@ -3372,54 +3471,106 @@ pub async fn search_releases(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let config = state.config.get().await;
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(90)) // indexer searches are slow
         .connect_timeout(std::time::Duration::from_secs(5))
         .build()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
 
-    let (base_url, api_key) = match params.item_type.as_str() {
-        "movie" => {
-            let node = config.arr_for_zone(ArrApp::Radarr, params.zone_id.as_deref());
-            let node = node.ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "Radarr is not configured"}))))?;
-            (format!("{}/api/v3/release", node.base_url.trim_end_matches('/')), node.api_key.clone())
+    type ApiErr = (StatusCode, Json<serde_json::Value>);
+    let fail = |code: StatusCode, msg: String| -> ApiErr { (code, Json(json!({ "error": msg }))) };
+    let zone = params.zone_id.as_deref();
+    let item_type = crate::db::canonical_item_type(&params.item_type);
+
+    // GET a JSON value from the Arr app, with readable errors.
+    let get_json = |url: String, key: String| {
+        let client = client.clone();
+        async move {
+            let resp = client.get(&url).header("X-Api-Key", &key).send().await
+                .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "error": describe_request_error(&e) }))))?;
+            if !resp.status().is_success() {
+                return Err((StatusCode::BAD_GATEWAY, Json(json!({ "error": format!("{url} answered HTTP {}", resp.status()) }))));
+            }
+            resp.json::<serde_json::Value>().await
+                .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "error": format!("Unreadable answer from {url}: {e}") }))))
         }
-        "series" => {
-            let node = config.arr_for_zone(ArrApp::Sonarr, params.zone_id.as_deref());
-            let node = node.ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "Sonarr is not configured"}))))?;
-            (format!("{}/api/v3/release", node.base_url.trim_end_matches('/')), node.api_key.clone())
-        }
-        "music" => {
-            let node = config.arr_for_zone(ArrApp::Lidarr, params.zone_id.as_deref());
-            let node = node.ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "Lidarr is not configured"}))))?;
-            let ver = if node.version == 3 { 1 } else { node.version };
-            (format!("{}/api/v{}/release", node.base_url.trim_end_matches('/'), ver), node.api_key.clone())
-        }
-        other => return Err((StatusCode::BAD_REQUEST, Json(json!({"error": format!("Unsupported item type '{}'", other)})))),
     };
 
-    let mut query_params: Vec<(&str, String)> = Vec::new();
-    if let Some(mid) = params.movie_id {
-        query_params.push(("movieId", mid.to_string()));
-    }
-    if let Some(sid) = params.series_id {
-        query_params.push(("seriesId", sid.to_string()));
-    }
-    if let Some(eid) = params.episode_id {
-        query_params.push(("episodeId", eid.to_string()));
-    }
-    if let Some(aid) = params.album_id {
-        query_params.push(("albumId", aid.to_string()));
-    }
+    // Each Arr app returns its cached RSS feed (unrelated recent releases) when the request
+    // doesn't name an item, so every branch below must send a specific movie, episode, season
+    // or album, or stop with an explanation.
+    let (base_url, api_key, query_params): (String, String, Vec<(&str, String)>) = match item_type.as_str() {
+        "movie" => {
+            let node = config.arr_for_zone(ArrApp::Radarr, zone)
+                .ok_or_else(|| fail(StatusCode::NOT_FOUND, "Radarr is not configured for this item's zone".into()))?;
+            let base = format!("{}/api/v3", node.base_url.trim_end_matches('/'));
+            let movie_id = resolve_arr_item(&get_json, &base, &node.api_key, ("movie", "tmdbId"), params.movie_id, params.tmdb_id, params.title.as_deref())
+                .await?
+                .map(|(id, _)| id)
+                .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("Couldn't find this movie in Radarr ({}). If it isn't there yet, add it first.", node.name)))?;
+            (format!("{base}/release"), node.api_key.clone(), vec![("movieId", movie_id.to_string())])
+        }
+        "series" => {
+            let node = config.arr_for_zone(ArrApp::Sonarr, zone)
+                .ok_or_else(|| fail(StatusCode::NOT_FOUND, "Sonarr is not configured for this item's zone".into()))?;
+            let base = format!("{}/api/v3", node.base_url.trim_end_matches('/'));
+            if let Some(eid) = params.episode_id {
+                (format!("{base}/release"), node.api_key.clone(), vec![("episodeId", eid.to_string())])
+            } else {
+                let (series_id, series) = resolve_arr_item(&get_json, &base, &node.api_key, ("series", "tvdbId"), params.series_id, params.tvdb_id, params.title.as_deref())
+                    .await?
+                    .map(|(id, item)| (id, Some(item)))
+                    .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("Couldn't find this series in Sonarr ({}). If it isn't there yet, add it first.", node.name)))?;
+                match params.season_number {
+                    Some(season) => (format!("{base}/release"), node.api_key.clone(), vec![("seriesId", series_id.to_string()), ("seasonNumber", season.to_string())]),
+                    None => {
+                        // Sonarr searches one episode or one season at a time: ask which season.
+                        let series = match series {
+                            Some(s) => s,
+                            None => get_json(format!("{base}/series/{series_id}"), node.api_key.clone()).await?,
+                        };
+                        let mut seasons: Vec<serde_json::Value> = series.get("seasons").and_then(|v| v.as_array()).cloned().unwrap_or_default()
+                            .into_iter()
+                            .filter_map(|s| {
+                                let n = s.get("seasonNumber")?.as_i64()?;
+                                let st = s.get("statistics");
+                                Some(json!({
+                                    "season_number": n,
+                                    "monitored": s.get("monitored").and_then(|v| v.as_bool()).unwrap_or(false),
+                                    "episode_count": st.and_then(|t| t.get("totalEpisodeCount")).and_then(|v| v.as_i64()),
+                                    "episode_file_count": st.and_then(|t| t.get("episodeFileCount")).and_then(|v| v.as_i64()),
+                                }))
+                            })
+                            .collect();
+                        seasons.sort_by_key(|s| s["season_number"].as_i64().unwrap_or(0));
+                        return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(json!({
+                            "error": "Sonarr searches one season at a time. Choose a season.",
+                            "need_season": true,
+                            "series_id": series_id,
+                            "seasons": seasons,
+                        }))));
+                    }
+                }
+            }
+        }
+        "music" => {
+            let node = config.arr_for_zone(ArrApp::Lidarr, zone)
+                .ok_or_else(|| fail(StatusCode::NOT_FOUND, "Lidarr is not configured for this item's zone".into()))?;
+            let ver = if node.version == 3 { 1 } else { node.version };
+            let aid = params.album_id.ok_or_else(|| fail(StatusCode::BAD_REQUEST, "This item has no Lidarr album ID to search with".into()))?;
+            (format!("{}/api/v{}/release", node.base_url.trim_end_matches('/'), ver), node.api_key.clone(), vec![("albumId", aid.to_string())])
+        }
+        other => return Err(fail(StatusCode::BAD_REQUEST, format!("Release search isn't available for '{other}' items"))),
+    };
 
     let resp = client.get(&base_url)
         .header("X-Api-Key", &api_key)
         .query(&query_params)
         .send()
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Release query failed: {}", e)}))))?;
+        .map_err(|e| fail(StatusCode::BAD_GATEWAY, describe_request_error(&e)))?;
 
     if !resp.status().is_success() {
-        return Err((StatusCode::BAD_GATEWAY, Json(json!({"error": format!("Arr instance returned HTTP {}", resp.status())}))));
+        return Err(fail(StatusCode::BAD_GATEWAY, format!("Arr instance returned HTTP {}", resp.status())));
     }
 
     let releases: serde_json::Value = resp.json().await
@@ -3461,7 +3612,7 @@ pub async fn grab_release(
         .build()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
 
-    let (base_url, api_key) = match payload.item_type.as_str() {
+    let (base_url, api_key) = match crate::db::canonical_item_type(&payload.item_type).as_str() {
         "movie" => {
             let node = config.arr_for_zone(ArrApp::Radarr, payload.zone_id.as_deref());
             let node = node.ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "Radarr is not configured"}))))?;
@@ -3679,3 +3830,23 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod request_error_tests {
+    use super::describe_request_error;
+
+    #[tokio::test]
+    async fn refused_connection_says_so_and_names_the_address() {
+        // Bind then drop a listener to get a local port with nothing listening on it.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let err = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{port}/api/v1/system/status"))
+            .send()
+            .await
+            .expect_err("nothing is listening");
+        let msg = describe_request_error(&err);
+        assert!(msg.contains("connection refused"), "{msg}");
+        assert!(msg.contains(&format!("http://127.0.0.1:{port}")), "{msg}");
+        assert!(!msg.contains("error sending request"), "{msg}");
+    }
+}

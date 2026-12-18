@@ -578,13 +578,13 @@ pub async fn ombi_inbound(
 
             // Also ensure an initial grab record exists or is updated with this post_id so Arr grabs inherit it seamlessly
             let grab_id = format!("ombi_{}", req_id_clone);
-            let existing_grab = db_clone.find_arr_grab_by_ids_or_title(crate::db::ZoneScope::Any, None, None, imdb_id_clone.as_deref(), tmdb_id, tvdb_id, Some(&title_clone)).ok().flatten();
+            let existing_grab = db_clone.find_arr_grab_by_ids_or_title(crate::db::ZoneScope::Any, if crate::db::canonical_item_type(&mtype_str) == "movie" { crate::db::GrabKind::Movie } else { crate::db::GrabKind::SeriesLevel }, None, None, imdb_id_clone.as_deref(), tmdb_id, tvdb_id, Some(&title_clone)).ok().flatten();
             let grab_rec = ArrGrabRecord {
                 id: existing_grab.as_ref().map(|g| g.id.clone()).unwrap_or(grab_id),
                 scene_name: title_clone.clone(),
                 release_title: title_clone.clone(),
                 event_type: "OmbiRequest".to_string(),
-                item_type: mtype_str.clone(),
+                item_type: crate::db::canonical_item_type(&mtype_str),
                 series_id: None,
                 movie_id: None,
                 artist_id: None,

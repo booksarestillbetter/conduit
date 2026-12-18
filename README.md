@@ -120,13 +120,15 @@ Link your Plex account once via the same PIN-based device-linking flow Ombi uses
 Beyond REST polling, Conduit pushes updates over a single WebSocket connection: torrent/cluster stats every second, and dedicated channels for pipeline changes, the audit log, Arr ecosystem stats, and background-engine health — published the instant something changes, not on a fixed timer.
 
 ### 📈 8. Cluster Stats, Breakdowns & Historical Trends
-A dedicated Stats page: live totals (torrents, size, seeders/leechers, aggregate throughput) plus breakdowns by fetcher node, tracker, and media type — all computed from data the poller already has, at zero extra network cost. 24h/7d/30d trend charts track those totals over time, and a periodically-sampled breakdown shows which remote peer clients (qBittorrent, Transmission, Deluge, and friends) are actually connecting to your swarms.
+The dashboard keeps the headline cards and pending fetches at the top and puts the rest in tabs: **Overview** (bandwidth, seeding ratios, activity), **Media Apps** (Sonarr, Radarr, file sync), **Nodes** and **Swarm & Health** (tracker and client health, Platform Health). A dedicated Stats page: live totals (torrents, size, seeders/leechers, aggregate throughput) plus breakdowns by fetcher node, tracker, and media type — all computed from data the poller already has, at zero extra network cost. 24h/7d/30d trend charts track those totals over time, and a periodically-sampled breakdown shows which remote peer clients (qBittorrent, Transmission, Deluge, and friends) are actually connecting to your swarms.
 
 ### 🩺 9. Platform Health — Background Engine Visibility
 Every background engine (the fetcher poller, space manager, circuit breaker, file sync, Arr sync, watch-history sync, Arr stats poller, and more) reports its live state, last heartbeat, and restart count. A panicking engine is automatically restarted with backoff — and you can see it happen, instead of it failing silently.
 
+Problems also land in the **System Log**: when an engine starts reporting an error, when its error changes, when it crashes and when it recovers, and when a fetcher or Sonarr/Radarr/Lidarr instance goes down or comes back. Anything still down is logged again every 6 hours (notifications are still sent once per outage). Errors name the app, the instance and its zone, and say what actually failed, e.g. `Lidarr "Music" (global): Can't reach http://host:8686: connection refused. Nothing is listening at that address; check the app is running and the port is right.` Use the System Log's "Errors & Warnings Only" filter to find them.
+
 ### 🗺️ 10. Space Management & Auto-Purge
-Per-node free-space thresholds (never aggregated across nodes) trigger automatic cleanup of well-seeded, sufficiently-aged torrents — configurable ratio/age/seeder-count criteria, largest-reclaim-first, stopping as soon as the deficit clears.
+Per-node free-space thresholds trigger automatic cleanup that keeps torrents seeding for as long as possible. When space runs low, Conduit removes the torrents with both the longest seed time and the highest ratio, and only as many as it takes to get back above the minimum. Torrents that have seeded for less than the minimum seed time (14 days by default) are never removed, and an optional minimum ratio protects the rest. Fetchers that report the same storage are recognised as sharing a drive and purged together, once. Auto-purge only ever removes torrents and their data from the fetcher, never files in your media library.
 
 ### 🔒 11. Enterprise Security
 2FA (TOTP/RFC 6238) with QR setup, Argon2id password hashing, JWT sessions, SQLCipher 256-bit AES-GCM full-database encryption with live passphrase rekeying, scoped API tokens, and encrypted AES-256-GCM configuration backups.
@@ -141,8 +143,8 @@ Per-node free-space thresholds (never aggregated across nodes) trigger automatic
 | **Transmission** | ✅ Fully supported — JSON-RPC 2.0 driver (`/transmission/rpc`) |
 | **qBittorrent** | ✅ Fully supported — Web API v2.x driver with cookie session pooling |
 | **Deluge** | ✅ Fully supported — Web JSON-RPC driver with cookie session pooling |
-| **Sonarr** | ✅ Full webhook ingestion, live telemetry, primary/replica sync, re-search triggering |
-| **Radarr** | ✅ Full webhook ingestion, live telemetry, primary/replica sync, re-search triggering |
+| **Sonarr** | ✅ Full webhook ingestion, live telemetry, library copy between instances, re-search triggering, interactive release search |
+| **Radarr** | ✅ Full webhook ingestion, live telemetry, library copy between instances, re-search triggering, interactive release search |
 | **Lidarr** | ✅ Full webhook ingestion, live telemetry, primary/replica sync |
 | **Plex** | ✅ OAuth account linking, multi-server support, scrobble ingestion, notify-takeover |
 | **Ombi** | ✅ Request/issue webhook ingestion with dog-themed lifecycle notifications |
@@ -154,6 +156,8 @@ Per-node free-space thresholds (never aggregated across nodes) trigger automatic
 Every fetcher backend above speaks the same internal `TorrentClientTrait` — add, remove, migrate, start/stop, classify, and report telemetry all work identically regardless of which daemon is actually running underneath. New backends plug in as a new driver crate, not a UI rewrite.
 
 **Multi-tenant "zones"** (0.8.0+): run fully independent stacks side by side — e.g. a general library and a separate 4K library, each with its own Sonarr/Radarr/Lidarr instance and a subset of your Plex servers and fetcher nodes — with both a combined view and a per-zone view (sidebar switcher, zone-scoped webhook URLs, per-zone grab history, per-zone live Sonarr/Radarr telemetry). Purely opt-in: with no zones configured, Conduit behaves exactly as a single-instance setup.
+
+Add instances from **Settings → Arr Stack → Add Instance**: pick the app (Sonarr, Radarr or Lidarr) and where it belongs (global, an existing zone, or a new one). There is one global instance of each app plus one per zone; each has its own connection test and webhook URL (zone instances end in `?zone=<id>`). Any instance can copy its library to any other ("Copy this library to"), with its own root folder and quality profile per target. Sonarr/Radarr IDs are numbered per instance, so Conduit always matches grabs, re-searches and release searches within the right zone. The sidebar's collapsible **Media Stack** section links to the global apps and to each zone's own apps.
 
 ---
 
@@ -272,6 +276,9 @@ Interactive Swagger documentation is available at **`http://localhost:4242/swagg
 | | `GET` | `/api/arr/stats` | Sonarr/Radarr/Lidarr live telemetry & counts |
 | | `GET` | `/api/arr/pipeline` | Conduit's Scent Trail pipeline browser |
 | | `POST` | `/api/arr/pipeline/{id}/re-search` | Trigger automatic re-search in Sonarr/Radarr |
+| | `GET` | `/api/arr/grabs` | Grab records (search, status and `zone` filters) |
+| | `GET` | `/api/arr/search/releases` | Interactive release search for one movie, episode, season or album (returns `422` with `need_season` and the series' seasons when a season must be chosen) |
+| | `POST` | `/api/arr/search/grab` | Grab a release picked from that search |
 | **Plex & Ombi** | `POST` | `/api/plex/inbound` | Plex scrobble webhook intake |
 | | `POST` | `/api/plex/oauth/pin` \| `/poll/{id}` \| `/add-server` | Plex account OAuth device-linking flow |
 | | `POST` | `/api/plex/refresh` | Trigger a full Plex library refresh |
@@ -289,6 +296,7 @@ Interactive Swagger documentation is available at **`http://localhost:4242/swagg
 | | `GET` | `/api/system/stats` | Hardware CPU/Memory/Disk stats |
 | | `GET` | `/api/system/health` | Fetcher node & tracker circuit-breaker health |
 | | `GET` | `/api/system/engines` | Background engine ("Platform Health") status |
+| | `GET` | `/api/events` | System Log entries (`level`, `event_type`, `q` and `limit` filters) |
 | | `GET` | `/api/ws` | Real-time WebSocket telemetry + channel stream |
 
 ---
