@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+### Added
+- A demo you can run on your own machine: `demo/run.sh` starts Conduit filled with made-up data (stand-in Transmission fetchers, Sonarr, Radarr and Plex servers, a 4K zone, and a few weeks of history), so you can try Conduit without connecting anything. Everything listens on 127.0.0.1 only. See `demo/README.md`.
+- Screenshots in the README, taken from the demo. `node demo/screenshots.mjs` retakes them.
+
+### Changed
+- The Plex rescan tests use neutral example paths.
+
+## [0.25.4] - 2026-12-18
+### Changed
+- The first-launch screen now only creates the admin account (it used to also add one Transmission daemon); daemons of every type are added in the setup guide that follows.
+- Adding a daemon in Settings → Retrievers uses a name box on the page instead of a browser pop-up.
+
+### Fixed
+- **Plex was never told about new imports when Sonarr/Radarr and Plex see the library at different paths** (normal with Docker: Sonarr's `/tv` might be Plex's `/data/TV`). Conduit only asked Plex to rescan when the paths matched exactly, and quietly skipped it otherwise, so new items waited for Plex's own scheduled scan. Conduit now does what Sonarr/Radarr's own Plex connection does: it rescans the show or movie folder in the library whose folder matches the instance's root folder, and when none matches it asks every TV or movie library to scan that folder (Plex skips the libraries where it doesn't exist).
+- Imports from the global Sonarr/Radarr no longer ask the Plex servers that belong to a zone to rescan.
+- The public build's lint check failed on a repeated attribute.
+
+### Added
+- **Setup guide.** After the first admin account is created, a step-by-step guide walks through the rest of the stack: the name, fetcher daemons (any type), Sonarr/Radarr/Lidarr, media routing with the done-hook script for each daemon, Plex & Trakt, notifications, and finally every webhook address to paste into Sonarr, Radarr, Lidarr, Plex, Ombi, Overseerr/Jellyseerr, Jellyfin and Bazarr, with where the setting is and the header to add when a webhook secret is set. Each step uses the same forms as Settings and can be skipped. **Setup guide** at the top of Settings reopens it, so existing installs can use it too. It warns when Conduit was opened at `localhost`, since those addresses don't work from other machines.
+- Plex is also asked to rescan after a rename, a file delete, or a show or movie delete, as Sonarr/Radarr do.
+- An optional **Plex path mapping** on each Sonarr/Radarr instance (root folder as the instance sees it, and as Plex sees it), to scan only the matching library.
+- A Plex server that can't be reached or refuses the scan request is noted in the System Log.
+- Scan requests for the same folder within a few seconds (a season's worth of episodes) are sent to Plex once.
+
+## [0.25.3] - 2026-12-18
+### Fixed
+- **Every event showed twice in an item's timeline,** a second apart. After posting or updating an event's Mattermost card, Conduit saved the record again to remember the card, and each save added a timeline entry. A save that repeats the item's latest entry from the last minute (same event, status, release and download) no longer adds another one. Entries recorded before this release stay as they are.
+
 ## [0.25.2] - 2026-12-18
 ### Changed
 - **Connection errors say what went wrong and which app it is.** Instead of "error sending request for url (…)", Conduit now says, for example, `Lidarr "Lidarr" (global): Can't reach http://host:8686: connection refused. Nothing is listening at that address; check the app is running and the port is right.` It also tells timeouts, unknown host names and http/https mix-ups apart. This applies to Platform Health, the System Log, down alerts and "Test Connection".

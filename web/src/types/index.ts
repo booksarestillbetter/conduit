@@ -388,6 +388,10 @@ export interface ArrNodeConfig {
   instance?: string;
   /** Replicas only: quality profile name for copied items. */
   quality_profile?: string;
+  /** Plex path mapping, like Sonarr/Radarr's "Map Paths From / To": the root folder as this
+   * instance sees it, and as Plex sees it. Optional. */
+  plex_map_from?: string;
+  plex_map_to?: string;
 }
 
 /** An independent stack (e.g. "General Library" / "4K Library") grouping one Sonarr/Radarr/

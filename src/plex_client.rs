@@ -183,13 +183,82 @@ async fn fetch_sections(base_url: &str, token: &str, client_identifier: &str) ->
     Ok(parsed.media_container.directory)
 }
 
-fn path_is_under(item_path: &str, section_location: &str) -> bool {
-    let item = item_path.trim_end_matches(['/', '\\']);
-    let loc = section_location.trim_end_matches(['/', '\\']);
-    if item == loc {
-        return true;
+/// What Plex should rescan after an Arr import, rename or delete: the Arr app's root folder
+/// (as the Arr app sees it), the item's folder below that root, and the instance's optional
+/// "map from / map to" for the root. Mirrors Sonarr/Radarr's own Plex connection
+/// (`external/Sonarr/src/NzbDrone.Core/Notifications/Plex/Server/PlexServerService.cs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlexScanTarget {
+    pub root_folder: String,
+    pub relative_path: String,
+    pub map_from: Option<String>,
+    pub map_to: Option<String>,
+}
+
+impl PlexScanTarget {
+    /// Split an item folder into the longest Arr root folder containing it and the rest. With no
+    /// known root folder that contains it, the parent folder is used as the root.
+    pub fn from_item_path(item_path: &str, root_folders: &[String], map_from: Option<String>, map_to: Option<String>) -> Option<Self> {
+        let item = trim_sep(item_path);
+        if item.is_empty() {
+            return None;
+        }
+        let root = root_folders
+            .iter()
+            .map(|r| trim_sep(r))
+            .filter(|r| !r.is_empty() && is_under(item, r) && item.len() > r.len())
+            .max_by_key(|r| r.len())
+            .map(str::to_string)
+            .or_else(|| item.rfind(['/', '\\']).map(|i| item[..i].to_string()).filter(|r| !r.is_empty()))?;
+        let relative = item[root.len()..].trim_start_matches(['/', '\\']).to_string();
+        if relative.is_empty() {
+            return None;
+        }
+        Some(Self { root_folder: root, relative_path: relative, map_from, map_to })
     }
-    item.starts_with(&format!("{}/", loc)) || item.starts_with(&format!("{}\\", loc))
+
+    /// The root folder as Plex should see it, after the optional mapping.
+    fn mapped_root(&self) -> String {
+        match (self.map_from.as_deref().map(trim_sep), self.map_to.as_deref().map(trim_sep)) {
+            (Some(from), Some(to)) if !from.is_empty() && !to.is_empty() && is_under(&self.root_folder, from) => {
+                format!("{}{}", to, &self.root_folder[from.len()..])
+            }
+            _ => self.root_folder.clone(),
+        }
+    }
+}
+
+fn trim_sep(p: &str) -> &str {
+    let t = p.trim().trim_end_matches(['/', '\\']);
+    if t.is_empty() && p.trim().starts_with('/') { "/" } else { t }
+}
+
+fn is_under(path: &str, dir: &str) -> bool {
+    let (p, d) = (trim_sep(path), trim_sep(dir));
+    p == d || p.starts_with(&format!("{}/", d)) || p.starts_with(&format!("{}\\", d)) || d == "/"
+}
+
+/// Plex library paths to rescan for `target`, given each library's locations. Same rules as
+/// Sonarr/Radarr: every location equal to the (mapped) root folder gets `<location>/<item>`;
+/// when none matches, every location of every library of that type does, and Plex ignores
+/// the ones where the folder doesn't exist.
+fn scan_paths(sections: &[PlexSection], section_type: &str, target: &PlexScanTarget) -> (Vec<(String, String)>, bool) {
+    let root = target.mapped_root();
+    let of_type: Vec<&PlexSection> = sections.iter().filter(|s| s.section_type == section_type).collect();
+    let join = |loc: &str| {
+        let sep = if loc.contains('\\') { '\\' } else { '/' };
+        let rel = target.relative_path.replace(['/', '\\'], &sep.to_string());
+        format!("{}{}{}", loc.trim_end_matches(sep), sep, rel)
+    };
+    let matched: Vec<(String, String)> = of_type
+        .iter()
+        .flat_map(|s| s.locations.iter().filter(|l| trim_sep(&l.path) == root).map(|l| (s.key.clone(), join(&l.path))))
+        .collect();
+    if !matched.is_empty() {
+        return (matched, true);
+    }
+    let all = of_type.iter().flat_map(|s| s.locations.iter().map(|l| (s.key.clone(), join(&l.path)))).collect();
+    (all, false)
 }
 
 async fn trigger_section_refresh(base_url: &str, token: &str, client_identifier: &str, section_id: &str, item_path: &str) -> anyhow::Result<()> {
@@ -203,56 +272,109 @@ async fn trigger_section_refresh(base_url: &str, token: &str, client_identifier:
     Ok(())
 }
 
-/// Called from the Sonarr/Radarr import webhook handlers (fire-and-forget, `tokio::spawn`ed —
-/// see `src/api/arr_routes.rs`) in place of Sonarr/Radarr's own built-in Plex notification.
-/// Mirrors `3rd/Sonarr/.../Plex/Server/PlexServerService.cs`: enumerate sections once, match the
-/// item's root folder against each section's configured locations, and trigger a *targeted*
-/// partial rescan (`?path=...`) rather than a full-library refresh. Notifies every enabled node
-/// independently; a node whose libraries don't include this path simply finds no match and is
-/// skipped — Conduit has no per-instance "zone" mapping yet (see docs/webhook_reference.md-adjacent
-/// architecture notes), so this is deliberately permissive rather than silently doing nothing.
-pub async fn notify_library_update(nodes: &[PlexNodeConfig], shared_token: &str, client_identifier: &str, item_root_path: &str, section_type: &str) {
-    if item_root_path.is_empty() {
-        return;
-    }
+/// Scans already waiting to be sent, so a season of imports a few seconds apart becomes one scan.
+static PENDING_SCANS: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+const SCAN_GROUPING_DELAY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Ask each Plex server to rescan just this show or movie folder (`section_type` is `"show"` or
+/// `"movie"`). Called from the Sonarr/Radarr webhook handlers in place of the apps' own Plex
+/// connection. Returns one readable message per server that couldn't be updated, for the System
+/// Log; a server with no library of that type is skipped quietly.
+pub async fn notify_library_update(nodes: &[PlexNodeConfig], shared_token: &str, client_identifier: &str, target: &PlexScanTarget, section_type: &str) -> Vec<String> {
+    let mut problems = Vec::new();
     for node in nodes {
-        let token = node
-            .token_override
-            .as_deref()
-            .filter(|t| !t.is_empty())
-            .unwrap_or(shared_token);
+        let token = node.token_override.as_deref().filter(|t| !t.is_empty()).unwrap_or(shared_token);
         if token.is_empty() {
+            problems.push(format!("Plex server \"{}\" has no token, so it wasn't asked to scan \"{}\".", node.name, target.relative_path));
             continue;
         }
+        let key = format!("{}|{}|{}|{}", node.name, section_type, target.mapped_root(), target.relative_path);
+        if !PENDING_SCANS.lock().insert(key.clone()) {
+            debug!("Plex scan of '{}' on '{}' already waiting to be sent", target.relative_path, node.name);
+            continue;
+        }
+        tokio::time::sleep(SCAN_GROUPING_DELAY).await;
+        PENDING_SCANS.lock().remove(&key);
 
         let sections = match fetch_sections(&node.url, token, client_identifier).await {
             Ok(s) => s,
             Err(e) => {
-                warn!("Failed to fetch Plex library sections from '{}': {}", node.name, e);
+                problems.push(format!("Couldn't ask Plex server \"{}\" to scan \"{}\": {}", node.name, target.relative_path, crate::api::arr_routes::describe_request_error_any(&e)));
                 continue;
             }
         };
-
-        let matched_section = sections
-            .iter()
-            .filter(|s| s.section_type == section_type)
-            .find(|s| s.locations.iter().any(|loc| path_is_under(item_root_path, &loc.path)));
-
-        match matched_section {
-            Some(section) => {
-                if let Err(e) = trigger_section_refresh(&node.url, token, client_identifier, &section.key, item_root_path).await {
-                    warn!("Failed to trigger targeted Plex refresh on '{}' (section {}): {}", node.name, section.key, e);
-                } else {
-                    debug!("Triggered targeted Plex refresh on '{}' section {} for '{}'", node.name, section.key, item_root_path);
-                }
-            }
-            None => {
-                debug!(
-                    "Plex node '{}' has no {} library section covering '{}' — skipping (no scan triggered on this node)",
-                    node.name, section_type, item_root_path
-                );
+        let (paths, matched) = scan_paths(&sections, section_type, target);
+        if paths.is_empty() {
+            debug!("Plex server '{}' has no {} library, skipping", node.name, section_type);
+            continue;
+        }
+        if !matched {
+            debug!(
+                "Plex server '{}': no {} library at '{}', asking every {} library to scan '{}'",
+                node.name, section_type, target.mapped_root(), section_type, target.relative_path
+            );
+        }
+        let mut failed = None;
+        for (section, path) in &paths {
+            match trigger_section_refresh(&node.url, token, client_identifier, section, path).await {
+                Ok(()) => debug!("Asked Plex server '{}' (library {}) to scan '{}'", node.name, section, path),
+                Err(e) => failed = Some(crate::api::arr_routes::describe_request_error_any(&e)),
             }
         }
+        if let Some(e) = failed {
+            warn!("Plex scan request to '{}' failed: {}", node.name, e);
+            problems.push(format!("Plex server \"{}\" didn't accept the request to scan \"{}\": {}", node.name, target.relative_path, e));
+        }
+    }
+    problems
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    fn section(key: &str, kind: &str, locs: &[&str]) -> PlexSection {
+        PlexSection { key: key.into(), section_type: kind.into(), locations: locs.iter().map(|p| PlexLocation { path: p.to_string() }).collect() }
+    }
+
+    #[test]
+    fn splits_item_folder_at_the_longest_root_folder() {
+        let roots = vec!["/tv".to_string(), "/tv/anime/".to_string()];
+        let t = PlexScanTarget::from_item_path("/tv/anime/Frieren/", &roots, None, None).unwrap();
+        assert_eq!((t.root_folder.as_str(), t.relative_path.as_str()), ("/tv/anime", "Frieren"));
+        let t = PlexScanTarget::from_item_path("/elsewhere/Show", &roots, None, None).unwrap();
+        assert_eq!((t.root_folder.as_str(), t.relative_path.as_str()), ("/elsewhere", "Show"));
+        assert!(PlexScanTarget::from_item_path("/tv", &roots, None, None).is_none());
+    }
+
+    #[test]
+    fn unmatched_root_scans_the_folder_in_every_library_of_that_type() {
+        let sections = vec![
+            section("1", "movie", &["/srv/media/Movies"]),
+            section("2", "show", &["/srv/media2/health"]),
+            section("3", "show", &["/srv/media/Television/"]),
+        ];
+        let t = PlexScanTarget::from_item_path("/tv/Dexter - Resurrection", &["/tv".into()], None, None).unwrap();
+        let (paths, matched) = scan_paths(&sections, "show", &t);
+        assert!(!matched);
+        assert_eq!(paths, vec![
+            ("2".to_string(), "/srv/media2/health/Dexter - Resurrection".to_string()),
+            ("3".to_string(), "/srv/media/Television/Dexter - Resurrection".to_string()),
+        ]);
+    }
+
+    #[test]
+    fn mapped_root_scans_only_the_matching_library() {
+        let sections = vec![section("2", "show", &["/srv/media2/health"]), section("3", "show", &["/srv/media/Television"])];
+        let t = PlexScanTarget::from_item_path("/tv/Dexter", &["/tv/".into()], Some("/tv".into()), Some("/srv/media/Television/".into())).unwrap();
+        let (paths, matched) = scan_paths(&sections, "show", &t);
+        assert!(matched);
+        assert_eq!(paths, vec![("3".to_string(), "/srv/media/Television/Dexter".to_string())]);
+        // Same path on both sides: matches without a mapping.
+        let t = PlexScanTarget::from_item_path("/data/TV/Show", &["/data/TV".into()], None, None).unwrap();
+        let (paths, matched) = scan_paths(&[section("9", "show", &["/data/TV"])], "show", &t);
+        assert!(matched && paths == vec![("9".to_string(), "/data/TV/Show".to_string())]);
     }
 }
 

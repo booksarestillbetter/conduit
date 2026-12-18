@@ -308,3 +308,23 @@ fn new_episode_grab_matches_only_series_level_records_of_that_show() {
     let found = db.find_arr_grab_by_ids_or_title(ZoneScope::Only(None), GrabKind::Movie, None, None, None, None, None, Some("Dexter: Resurrection")).unwrap();
     assert_eq!(found.map(|g| g.id).as_deref(), Some("del_radarr_1"));
 }
+
+/// Saving the same event twice in a row (handlers re-save to store the notification's post id)
+/// must not show up twice in the item's timeline; a different event still does.
+#[test]
+fn resaving_the_same_event_adds_one_timeline_entry() {
+    let dir = TempDir::new().unwrap();
+    let db = Database::init(dir.path().join("t.db"), Some("secret")).unwrap();
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut g = record("m1", "movie", "Some Movie", json!({"movie_id": 1, "event_type": "Download", "status": "imported", "scene_name": "Some.Movie.2160p", "release_title": "Some.Movie.2160p", "download_id": "abc", "created_at": now, "updated_at": now}));
+    db.save_arr_grab(&g).unwrap();
+    g.mattermost_post_id = Some("post1".into());
+    db.save_arr_grab(&g).unwrap();
+    assert_eq!(db.list_grab_history("m1").unwrap().len(), 1);
+    assert_eq!(db.find_arr_grab_by_hash_or_name("abc", "").unwrap().and_then(|r| r.mattermost_post_id).as_deref(), Some("post1"));
+
+    g.event_type = "MovieFileDelete".into();
+    g.status = "deleted".into();
+    db.save_arr_grab(&g).unwrap();
+    assert_eq!(db.list_grab_history("m1").unwrap().len(), 2);
+}

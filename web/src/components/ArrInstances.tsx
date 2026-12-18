@@ -387,6 +387,26 @@ const InstanceCard: React.FC<{
       </div>
       <ConnectionTest app={app} node={node} />
 
+      {app !== 'lidarr' && (
+        <details className="rounded-lg border border-slate-800 bg-slate-900/40 px-3 py-2">
+          <summary className="cursor-pointer text-xs font-semibold text-slate-300">Plex path mapping (optional)</summary>
+          <p className="mt-2 text-xs text-slate-400">
+            After an import, rename or delete, Conduit asks Plex to rescan just that {app === 'sonarr' ? 'show' : 'movie'}. When this instance and Plex see the library at
+            different paths, Conduit asks every Plex {app === 'sonarr' ? 'TV' : 'movie'} library to scan the folder, and Plex skips the ones without it. Fill these in to scan only the right library.
+          </p>
+          <div className="mt-2 grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div>
+              <label htmlFor={`${id}-mapfrom`} className={labelCls}>Root folder as {info.label} sees it</label>
+              <input id={`${id}-mapfrom`} value={node.plex_map_from || ''} placeholder={app === 'sonarr' ? '/tv' : '/movies'} onChange={(e) => update({ plex_map_from: e.target.value || undefined })} className={inputCls} />
+            </div>
+            <div>
+              <label htmlFor={`${id}-mapto`} className={labelCls}>Same folder as Plex sees it</label>
+              <input id={`${id}-mapto`} value={node.plex_map_to || ''} placeholder={app === 'sonarr' ? '/data/TV' : '/data/Movies'} onChange={(e) => update({ plex_map_to: e.target.value || undefined })} className={inputCls} />
+            </div>
+          </div>
+        </details>
+      )}
+
       <div>
         <label htmlFor={`${id}-hook`} className={labelCls}>Webhook URL for this instance</label>
         <div className="flex space-x-2">

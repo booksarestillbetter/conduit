@@ -4,6 +4,10 @@
 
 Conduit isn't a client for one particular torrent daemon — it's a generic manager that sits in front of however many daemons you run (Synapse, Transmission, qBittorrent, Deluge, mixed and matched across general, 4K, or remote seedbox nodes) and your entire media pipeline around them: every Sonarr/Radarr/Lidarr instance, Plex, and Ombi. One dashboard, one API, one set of automation rules across all of it. It replaces a pile of shell scripts, cron jobs, and single-daemon dashboards with one always-on Rust daemon that watches everything and reacts in real time.
 
+![The Conduit dashboard: live download and upload speed across two fetchers, pending fetches, and 24 hours of bandwidth](docs/screenshots/dashboard.png)
+
+<sub>Screenshots come from the [built-in demo](#-try-the-demo): every title, tracker and server in them is made up.</sub>
+
 ---
 
 ## Why Conduit?
@@ -23,6 +27,25 @@ Conduit isn't a client for one particular torrent daemon — it's a generic mana
 | Runs headless as a daemon | ✅ Single static binary + Docker image | Varies by daemon | ✅ |
 
 A daemon's own web UI only ever shows you that one daemon, in isolation, with none of the media-pipeline automation below. Conduit is the thing that runs 24/7 on your server, watches *all* of your fetcher nodes and Arr instances together — regardless of which torrent client backs each one — and automates the parts of the pipeline that would otherwise need a human (or a fragile cron job) watching them.
+
+---
+
+## 📸 A Tour
+
+| | |
+|---|---|
+| ![Every torrent on every fetcher in one table, with posters, quality, tracker and progress](docs/screenshots/fetchers.png) | ![One torrent's details: speed, ETA, peers, the media it belongs to and its timeline](docs/screenshots/torrent-details.png) |
+| **Fetchers.** Every torrent on every daemon, matched to the show or movie it belongs to. | **Torrent details.** Live speed and peers, plus where the download came from and what happened to it. |
+| ![The pipeline: each grab from Sonarr and Radarr and how far it has got](docs/screenshots/pipeline.png) | ![A movie's timeline from grab to import](docs/screenshots/media-timeline.png) |
+| **Pipeline.** Each Sonarr/Radarr grab, from grabbed to downloading to imported. | **Timeline.** Every grab, import, removal and re-search for one title, even across replacements. |
+| ![Choosing a release from the indexers without leaving Conduit](docs/screenshots/release-search.png) | ![Stats: totals, trends and breakdowns by fetcher, tracker and media type](docs/screenshots/stats.png) |
+| **Release search.** Search the indexers through Sonarr/Radarr and grab a specific release. | **Stats.** Totals and 24h/7d/30d trends, by fetcher, tracker and media type. |
+| ![Swarm and health: tracker health with circuit breakers](docs/screenshots/dashboard-swarm.png) | ![Media Apps: Sonarr and Radarr library size, missing items and queues](docs/screenshots/dashboard-media-apps.png) |
+| **Swarm & Health.** Tracker health, circuit breakers, fetcher daemons and background engines. | **Media Apps.** Library size, missing items and queues for each Sonarr/Radarr. |
+| ![The System Log: grabs, removed unregistered torrents, tracker outages and recoveries](docs/screenshots/system-log.png) | ![Zones: a separate 4K stack with its own Sonarr, Radarr, Plex server and fetcher](docs/screenshots/settings-zones.png) |
+| **System Log.** What Conduit did and why, including outages and recoveries. | **Zones.** Run a second stack (like 4K) with its own Arr apps, Plex servers and fetchers. |
+| ![The setup guide's list of webhook addresses for each app](docs/screenshots/setup-connect.png) | ![The Ghost Archive: every grab, kept after the torrent is gone](docs/screenshots/archive.png) |
+| **Setup guide.** Walks through the whole stack and lists the webhook address for each app. | **Archive.** Every grab is kept, even after its torrent has left the fetcher. |
 
 ---
 
@@ -114,7 +137,7 @@ A dedicated view of everything moving through the pipeline — poster art, clean
 Every event type each app can send is understood and routed to a purpose-built handler (not just "grab" and "import"): health checks, application updates, manual-interaction-required alerts, library add/delete, renames, batch season-pack imports, Ombi requests and issue tickets, and Plex scrobbles. See [`docs/webhook_reference.md`](docs/webhook_reference.md) for the full field-level reference, sourced directly from each project's own code.
 
 ### 🎬 6. Plex Notify-Takeover (OAuth-Linked)
-Link your Plex account once via the same PIN-based device-linking flow Ombi uses (no more copying `X-Plex-Token` out of a browser network tab) — Conduit discovers your owned servers automatically. From then on, Conduit itself tells Plex to rescan just the affected show or movie folder the moment Sonarr/Radarr reports an import, replacing the need for Sonarr/Radarr's own built-in Plex connections. Supports multiple Plex servers out of the box.
+Link your Plex account once via the same PIN-based device-linking flow Ombi uses (no more copying `X-Plex-Token` out of a browser network tab) — Conduit discovers your owned servers automatically. From then on, Conduit itself tells Plex to rescan just the affected show or movie folder when Sonarr/Radarr reports an import, rename, file delete or show/movie delete, the same way Sonarr/Radarr's own Plex connection does with "Update Library", so you don't need that connection. Conduit finds the Plex library whose folder matches the Arr instance's root folder; when the two see the library at different paths (common with Docker), it asks every TV or movie library to scan the folder and Plex skips the ones without it. Each Arr instance has an optional **Plex path mapping** (root folder as the instance sees it → as Plex sees it) to scan only the right library. A zone's instances update only that zone's Plex servers; the global instances update the servers no zone uses. A Plex server that can't be reached is noted in the System Log. Scans requested within a few seconds of each other (a season of episodes) are sent once. Supports multiple Plex servers out of the box.
 
 ### 📊 7. Live Telemetry & Real-Time WebSocket Channels
 Beyond REST polling, Conduit pushes updates over a single WebSocket connection: torrent/cluster stats every second, and dedicated channels for pipeline changes, the audit log, Arr ecosystem stats, and background-engine health — published the instant something changes, not on a fixed timer.
@@ -187,7 +210,17 @@ Run:
 ```bash
 docker compose up -d
 ```
-Access the web UI at `http://localhost:4242`, then add your first fetcher node (any supported daemon) from Settings.
+Open the web UI at `http://<host>:4242`. The first visit asks you to create the admin account, then a setup guide walks through the rest of the stack, one step at a time:
+
+1. **Name** — what this Conduit is called in the sidebar and browser tab.
+2. **Fetchers** — each Transmission, qBittorrent, Deluge or Synapse daemon.
+3. **Arr apps** — Sonarr, Radarr and Lidarr, with a connection test; a separate library (such as 4K) goes in its own zone.
+4. **Media routing** — queue folders and classification rules, plus the done-hook script generator with install steps for each daemon.
+5. **Plex & Trakt** — link Plex so Conduit can ask it to rescan new items, and optionally Trakt for watched status.
+6. **Notifications** — Mattermost, Discord, Pushover or a generic webhook.
+7. **Connect apps** — every webhook address to paste into Sonarr, Radarr, Lidarr, Plex, Ombi, Overseerr/Jellyseerr, Jellyfin and Bazarr, with where to find the setting and the header to add if you set a webhook secret.
+
+Every step can be skipped. Reopen the guide any time with **Setup guide** at the top of Settings. Open Conduit by its network name or IP address (not `localhost`) before the last step, so the addresses it lists work from your other machines.
 
 ---
 
@@ -210,6 +243,18 @@ cargo run -- --port 4242
 # 3. Run Automated Tests
 cargo test
 ```
+
+### 🐶 Try the demo
+
+`demo/run.sh` starts a Conduit filled with made-up data, so you can look around without connecting anything:
+
+```bash
+demo/run.sh        # then open http://127.0.0.1:4343 and sign in as demo / conduit-demo-password
+```
+
+It builds Conduit if needed and runs small stand-ins for two Transmission fetchers, Sonarr and Radarr (plus a second pair for a "4K Library" zone) and two Plex servers, all on 127.0.0.1. The library is a set of dog-parody movies and shows. Torrents download and seed, Sonarr/Radarr send real webhooks, and one torrent is "unregistered" so you can watch Conduit remove it and Radarr find a replacement. A few weeks of history fill the charts. Press Ctrl-C to stop it; everything lives in `demo/.run/` and is rebuilt on each start.
+
+`node demo/screenshots.mjs` retakes the screenshots in this README from a running demo (needs Chrome and Node 22+). See [`demo/README.md`](demo/README.md).
 
 ---
 
@@ -243,7 +288,7 @@ Interactive Swagger documentation is available at **`http://localhost:4242/swagg
 | Category | Method | Path | Description |
 |---|---|---|---|
 | **Auth** | `GET` | `/api/auth/setup-status` | Check if initial setup is needed |
-| | `POST` | `/api/auth/setup` | Complete first-run setup wizard |
+| | `POST` | `/api/auth/setup` | Create the first admin account (first launch only) |
 | | `POST` | `/api/auth/login` | User login (with optional 2FA code) |
 | | `POST` | `/api/auth/logout` | Invalidate session |
 | | `GET` | `/api/auth/me` | Current authenticated user profile |

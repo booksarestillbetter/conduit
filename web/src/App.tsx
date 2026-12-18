@@ -19,6 +19,7 @@ const EventsLog = React.lazy(() => import('./pages/EventsLog').then((m) => ({ de
 const Docs = React.lazy(() => import('./pages/Docs').then((m) => ({ default: m.Docs })));
 const PipelineBrowserLazy = React.lazy(() => import('./pages/PipelineBrowser').then((m) => ({ default: m.PipelineBrowser })));
 const StatsLazy = React.lazy(() => import('./pages/Stats').then((m) => ({ default: m.Stats })));
+const StackSetupLazy = React.lazy(() => import('./pages/StackSetup').then((m) => ({ default: m.StackSetup })));
 const DaemonSettingsLazy = React.lazy(() => import('./pages/DaemonSettings').then((m) => ({ default: m.DaemonSettings })));
 
 const PageLoadingFallback: React.FC = () => (
@@ -349,6 +350,7 @@ export const App: React.FC = () => {
         onComplete={(adminUser) => {
           setUser(adminUser);
           setSetupNeeded(false);
+          navigate('/setup');
         }}
       />
     );
@@ -367,6 +369,7 @@ export const App: React.FC = () => {
   const isSettingsView = currentRoute.startsWith('/settings');
   const isLogsView = currentRoute.startsWith('/logs');
   const isDocsView = currentRoute.startsWith('/docs');
+  const isSetupView = currentRoute.startsWith('/setup');
 
   return (
     <div className="dark flex flex-col h-screen overflow-hidden bg-slate-950 text-slate-100">
@@ -434,7 +437,7 @@ export const App: React.FC = () => {
 
           {isArchiveView && <ArchivedGrabsView zone={activeZone === 'all' ? undefined : activeZone} />}
 
-          {(isPipelineView || isFetcherSettingsView || isSettingsView || isLogsView || isDocsView || isStatsView) && (
+          {(isPipelineView || isFetcherSettingsView || isSettingsView || isLogsView || isDocsView || isStatsView || isSetupView) && (
             <React.Suspense fallback={<PageLoadingFallback />}>
               {isPipelineView && (
                 <PipelineBrowserLazy
@@ -447,6 +450,7 @@ export const App: React.FC = () => {
               {isSettingsView && <Settings />}
               {isLogsView && <EventsLog recentEvents={recentEvents} />}
               {isDocsView && <Docs />}
+              {isSetupView && <StackSetupLazy onDone={() => navigate('/dashboard')} />}
               {isStatsView && <StatsLazy />}
             </React.Suspense>
           )}

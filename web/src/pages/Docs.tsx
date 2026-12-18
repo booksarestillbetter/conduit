@@ -73,6 +73,16 @@ export const Docs: React.FC = () => {
               </p>
             </div>
 
+            <div className="rounded-2xl border border-brand-500/20 bg-brand-500/5 p-5 space-y-2">
+              <h3 className="text-base font-bold text-slate-200">Setting Up</h3>
+              <p className="text-sm text-slate-400 leading-relaxed">
+                On first launch Conduit asks for the admin account, then opens the <strong>setup guide</strong>: name, fetcher daemons, Sonarr/Radarr/Lidarr,
+                media routing and the done-hook script, Plex &amp; Trakt, notifications, and finally every webhook address to paste into your other apps
+                (with where the setting lives and the header to add if you use a webhook secret). Every step can be skipped. Reopen it any time with
+                <strong> Setup guide</strong> at the top of Settings — open Conduit by its network name or IP first so the listed addresses work from other machines.
+              </p>
+            </div>
+
             <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-4">
               <h3 className="text-base font-bold text-slate-200 flex items-center space-x-2">
                 <span>Core Subsystems</span>

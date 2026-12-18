@@ -20,6 +20,11 @@ use uuid::Uuid;
 /// Plain-words reason a request to an Arr app failed. reqwest's own message ("error sending
 /// request for url (...)") hides the cause, which is in its source chain: connection refused,
 /// timeout, DNS failure and so on.
+/// `describe_request_error` for an `anyhow::Error` that may wrap a `reqwest::Error`.
+pub(crate) fn describe_request_error_any(e: &anyhow::Error) -> String {
+    e.downcast_ref::<reqwest::Error>().map(describe_request_error).unwrap_or_else(|| e.to_string())
+}
+
 pub(crate) fn describe_request_error(e: &reqwest::Error) -> String {
     let target = e
         .url()
@@ -1220,17 +1225,65 @@ fn distinct_in_flight_download(existing_id: Option<&str>, existing_status: &str,
 /// Which Plex node(s) the notify-takeover should call for a given import: when the webhook
 /// carried a known `zone_id`, only that zone's `plex_node_names`; otherwise (no zones
 /// configured, or this webhook predates zones) every enabled Plex node, as before.
+/// Plex servers an Arr instance's changes belong to: the zone's own servers, or, for the global
+/// instances and zones without their own, the servers no zone has claimed (all of them if every
+/// server belongs to a zone).
 fn zone_scoped_plex_nodes(config: &crate::config::AppConfig, zone_id: Option<&str>, plex: &crate::config::PlexConfig) -> Vec<crate::config::PlexNodeConfig> {
-    let Some(zone_id) = zone_id else {
-        return plex.nodes.clone();
-    };
-    let Some(zone) = config.zones.iter().find(|z| z.id == zone_id) else {
-        return plex.nodes.clone();
-    };
-    if zone.plex_node_names.is_empty() {
-        return plex.nodes.clone();
+    if let Some(zone) = zone_id.and_then(|id| config.zones.iter().find(|z| z.id == id)) {
+        if !zone.plex_node_names.is_empty() {
+            return plex.nodes.iter().filter(|n| zone.plex_node_names.contains(&n.name)).cloned().collect();
+        }
     }
-    plex.nodes.iter().filter(|n| zone.plex_node_names.contains(&n.name)).cloned().collect()
+    let claimed: std::collections::HashSet<&String> = config.zones.iter().flat_map(|z| z.plex_node_names.iter()).collect();
+    let unclaimed: Vec<_> = plex.nodes.iter().filter(|n| !claimed.contains(&n.name)).cloned().collect();
+    if unclaimed.is_empty() { plex.nodes.clone() } else { unclaimed }
+}
+
+/// Ask Plex to rescan the show or movie a Sonarr/Radarr event changed, as the apps' own Plex
+/// connection does with "Update Library": on import, rename, file delete and show/movie delete.
+/// Runs in the background; servers that can't be updated are written to the System Log.
+async fn schedule_plex_update(state: &AppState, app: crate::config::ArrApp, event_type: &str, payload: &serde_json::Value, zone_id: Option<&str>) {
+    use crate::config::ArrApp;
+    let (events, item_key, path_key, section_type): (&[&str], &str, &str, &str) = match app {
+        ArrApp::Sonarr => (&["Download", "Rename", "EpisodeFileDelete", "SeriesDelete"], "series", "path", "show"),
+        ArrApp::Radarr => (&["Download", "Rename", "MovieFileDelete", "MovieDelete"], "movie", "folderPath", "movie"),
+        ArrApp::Lidarr => return,
+    };
+    if !events.iter().any(|e| e.eq_ignore_ascii_case(event_type)) {
+        return;
+    }
+    let Some(item_path) = payload.get(item_key).and_then(|m| m.get(path_key)).and_then(|v| v.as_str()).filter(|p| !p.is_empty()).map(str::to_string) else {
+        return;
+    };
+    let config = state.config.get().await;
+    let plex = config.plex.clone();
+    if !plex.enabled || !plex.notify_on_import {
+        return;
+    }
+    let nodes = zone_scoped_plex_nodes(&config, zone_id, &plex);
+    if nodes.is_empty() {
+        return;
+    }
+    let instance = config.arr_for_zone(app, zone_id).cloned();
+    let db = state.db.clone();
+    tokio::spawn(async move {
+        let (roots, map_from, map_to) = match &instance {
+            Some(node) => {
+                let roots = crate::engines::arr_sync::get_list(crate::api::shared_http_client(), app, node, "rootfolder")
+                    .await
+                    .map(|list| list.iter().filter_map(|r| r.get("path").and_then(|p| p.as_str()).map(str::to_string)).collect())
+                    .unwrap_or_default();
+                (roots, node.plex_map_from.clone(), node.plex_map_to.clone())
+            }
+            None => (Vec::new(), None, None),
+        };
+        let Some(target) = crate::plex_client::PlexScanTarget::from_item_path(&item_path, &roots, map_from, map_to) else {
+            return;
+        };
+        for problem in crate::plex_client::notify_library_update(&nodes, &plex.token, &plex.client_identifier, &target, section_type).await {
+            let _ = db.log_event("plex", "warn", &format!("⚠️ {problem}"), None);
+        }
+    });
 }
 
 #[utoipa::path(
@@ -1313,6 +1366,7 @@ pub async fn process_sonarr_inbound_direct(
         let _ = state.db.log_event("sonarr", "info", "Sonarr test webhook connection received & verified", None);
         return Ok(Json(json!({"status": "ok", "message": "Sonarr test connection verified"})));
     }
+    schedule_plex_update(&state, crate::config::ArrApp::Sonarr, event_type, &payload, zone_id.as_deref()).await;
     if event_type.eq_ignore_ascii_case("Health") || event_type.eq_ignore_ascii_case("HealthRestored") {
         return handle_arr_health_event(&state, "sonarr", &payload, zone_id.as_deref()).await;
     }
@@ -1417,24 +1471,6 @@ pub async fn process_sonarr_inbound_direct(
         "EpisodeFileDelete" => "deleted",
         _ => "tracked",
     };
-
-    // Notify-takeover: replaces Sonarr's own built-in "Plex Media Server" connection. On import,
-    // tell Plex to rescan just the affected show folder — same targeted-refresh behavior Sonarr
-    // does itself (see 3rd/Sonarr/.../Plex/Server/PlexServerService.cs), just triggered by Conduit
-    // instead so Sonarr's own Plex connection can be disabled.
-    if status == "imported" {
-        if let Some(series_path) = series.and_then(|s| s.get("path")).and_then(|v| v.as_str()).map(|s| s.to_string()) {
-            let full_config = state.config.get().await;
-            let plex = full_config.plex.clone();
-            // Scope to this zone's Plex node(s) when known, instead of every configured node.
-            let target_nodes = zone_scoped_plex_nodes(&full_config, zone_id.as_deref(), &plex);
-            if plex.enabled && plex.notify_on_import && !target_nodes.is_empty() {
-                tokio::spawn(async move {
-                    crate::plex_client::notify_library_update(&target_nodes, &plex.token, &plex.client_identifier, &series_path, "show").await;
-                });
-            }
-        }
-    }
 
     let existing_grab = state.db.find_arr_grab_by_hash_or_name(download_id.as_deref().unwrap_or(""), release_title).ok().flatten()
         .or_else(|| {
@@ -1735,6 +1771,7 @@ pub async fn process_radarr_inbound_direct(
         let _ = state.db.log_event("radarr", "info", "Radarr test webhook connection received & verified", None);
         return Ok(Json(json!({"status": "ok", "message": "Radarr test connection verified"})));
     }
+    schedule_plex_update(&state, crate::config::ArrApp::Radarr, event_type, &payload, zone_id.as_deref()).await;
     if event_type.eq_ignore_ascii_case("Health") || event_type.eq_ignore_ascii_case("HealthRestored") {
         return handle_arr_health_event(&state, "radarr", &payload, zone_id.as_deref()).await;
     }
@@ -1816,22 +1853,6 @@ pub async fn process_radarr_inbound_direct(
         "MovieFileDelete" => "deleted",
         _ => "tracked",
     };
-
-    // Notify-takeover: replaces Radarr's own built-in "Plex Media Server" connection. On import,
-    // tell Plex to rescan just the affected movie folder — same targeted-refresh behavior Radarr
-    // does itself, just triggered by Conduit instead so Radarr's own Plex connection can be disabled.
-    if status == "imported" {
-        if let Some(movie_path) = movie.and_then(|m| m.get("folderPath")).and_then(|v| v.as_str()).map(|s| s.to_string()) {
-            let full_config = state.config.get().await;
-            let plex = full_config.plex.clone();
-            let target_nodes = zone_scoped_plex_nodes(&full_config, zone_id.as_deref(), &plex);
-            if plex.enabled && plex.notify_on_import && !target_nodes.is_empty() {
-                tokio::spawn(async move {
-                    crate::plex_client::notify_library_update(&target_nodes, &plex.token, &plex.client_identifier, &movie_path, "movie").await;
-                });
-            }
-        }
-    }
 
     let existing_grab = state.db.find_arr_grab_by_hash_or_name(download_id.as_deref().unwrap_or(""), release_title).ok().flatten()
         .or_else(|| {

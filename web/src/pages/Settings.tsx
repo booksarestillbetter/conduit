@@ -92,9 +92,19 @@ const DEFAULT_TRACKER_CB_CONFIG: TrackerCircuitBreakerConfig = {
   recovery_success_threshold: 5,
 };
 
-export const Settings: React.FC = () => {
-  const [tab, setTab] = useState<'nodes' | 'arr' | 'zones' | 'sync' | 'plex_trakt' | 'notify' | 'rules' | 'system' | 'tokens' | 'users_sso' | 'backup'>('nodes');
+export type SettingsTab = 'nodes' | 'arr' | 'zones' | 'sync' | 'plex_trakt' | 'notify' | 'rules' | 'system' | 'tokens' | 'users_sso' | 'backup';
+
+/** Shows one tab with Back / Skip / Save & continue instead of the full page (the setup guide). */
+export interface SettingsGuide {
+  tab: SettingsTab;
+  onBack?: () => void;
+  onNext: () => void;
+}
+
+export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
+  const [tab, setTab] = useState<SettingsTab>(guide?.tab ?? 'nodes');
   const [copiedZoneWebhook, setCopiedZoneWebhook] = useState<string | null>(null);
+  const [newNodeName, setNewNodeName] = useState('');
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [tokens, setTokens] = useState<ApiTokenRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -685,7 +695,8 @@ export const Settings: React.FC = () => {
   }
 
   return (
-    <div className="flex-1 overflow-auto p-8 space-y-6">
+    <div className={guide ? 'space-y-6' : 'flex-1 overflow-auto p-8 space-y-6'}>
+      {!guide && (
       <div className="flex items-center justify-between">
         <div>
           <div className="flex items-center space-x-2.5">
@@ -696,6 +707,17 @@ export const Settings: React.FC = () => {
           </div>
           <p className="text-sm text-slate-400 mt-1">Manage ecosystem nodes, media sync paths, automation pipelines, and vault.</p>
         </div>
+        <div className="flex items-center space-x-2">
+        <button
+          onClick={() => {
+            window.history.pushState(null, '', '/setup');
+            window.dispatchEvent(new PopStateEvent('popstate'));
+          }}
+          className="rounded-xl border border-slate-700 px-4 py-2 text-sm font-semibold text-slate-300 hover:bg-slate-800 transition-colors"
+          title="Walk through fetchers, Arr apps, routing, Plex, notifications and webhook addresses step by step"
+        >
+          Setup guide
+        </button>
         <button
           onClick={handleSave}
           disabled={saving}
@@ -704,7 +726,9 @@ export const Settings: React.FC = () => {
           <Save className="h-4 w-4" />
           <span>{saving ? 'Saving...' : 'Save Changes'}</span>
         </button>
+        </div>
       </div>
+      )}
 
       {statusMsg && (
         <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/20 p-3 text-sm text-emerald-400">
@@ -713,6 +737,7 @@ export const Settings: React.FC = () => {
       )}
 
       {/* Tabs */}
+      {!guide && (
       <div className="flex space-x-2 border-b border-slate-800 pb-2 overflow-x-auto">
         {[
           { id: 'nodes', label: 'Retrievers', icon: Server },
@@ -743,39 +768,55 @@ export const Settings: React.FC = () => {
           );
         })}
       </div>
+      )}
 
       {/* Tab 1: Retrievers */}
       {tab === 'nodes' && (
         <div className="space-y-6">
           <div className="flex items-center justify-between">
             <h2 className="text-lg font-bold text-slate-200">Retriever Instances</h2>
-            <button
-              onClick={() => {
-                const name = prompt('Enter new node name (e.g. seedbox):');
-                if (name && !config.nodes[name]) {
-                  setConfig({
-                    ...config,
-                    nodes: {
-                      ...config.nodes,
-                      [name]: {
-                        name,
-                        host: 'localhost',
-                        port: 9091,
-                        rpc_path: '/transmission/rpc',
-                        use_ssl: false,
-                        enabled: true,
-                        fetcher_only: false,
-                        auto_purge_enabled: true,
-                      },
+            <form
+              className="flex items-center space-x-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const name = newNodeName.trim();
+                if (!name || config.nodes[name]) return;
+                setConfig({
+                  ...config,
+                  nodes: {
+                    ...config.nodes,
+                    [name]: {
+                      name,
+                      host: 'localhost',
+                      port: 9091,
+                      rpc_path: '/transmission/rpc',
+                      use_ssl: false,
+                      enabled: true,
+                      fetcher_only: false,
+                      auto_purge_enabled: true,
                     },
-                  });
-                }
+                  },
+                });
+                setNewNodeName('');
               }}
-              className="flex items-center space-x-1.5 rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-semibold text-brand-400 hover:bg-slate-700"
             >
-              <Plus className="h-4 w-4" />
-              <span>Add Node</span>
-            </button>
+              <input
+                value={newNodeName}
+                onChange={(e) => setNewNodeName(e.target.value)}
+                placeholder="New daemon name, e.g. seedbox"
+                aria-label="New daemon name"
+                className="w-56 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 placeholder-slate-500 focus:border-brand-500 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={!newNodeName.trim() || !!config.nodes[newNodeName.trim()]}
+                title={config.nodes[newNodeName.trim()] ? 'A daemon with that name already exists' : undefined}
+                className="flex items-center space-x-1.5 rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-semibold text-brand-400 hover:bg-slate-700 disabled:opacity-50"
+              >
+                <Plus className="h-4 w-4" />
+                <span>Add Node</span>
+              </button>
+            </form>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -2471,7 +2512,7 @@ export const Settings: React.FC = () => {
             </div>
 
             <div className="rounded-xl border border-amber-500/20 bg-amber-500/5 p-4 text-xs text-amber-200 leading-relaxed">
-              <strong>Taking over from Sonarr/Radarr:</strong> with "Conduit Notifies Plex on Import" enabled, Conduit itself tells Plex to rescan just the affected show/movie folder the moment Sonarr or Radarr reports an import — the same targeted refresh Sonarr/Radarr's own built-in Plex connection performs. If you had that connection configured under Sonarr/Radarr's own <em>Settings &rarr; Connect</em>, disable or remove it there now to avoid Plex being told to scan the same folder twice.
+              <strong>Taking over from Sonarr/Radarr:</strong> with "Conduit Notifies Plex on Import" enabled, Conduit itself tells Plex to rescan just the affected show/movie folder when Sonarr or Radarr reports an import, rename or delete — the same targeted refresh Sonarr/Radarr's own built-in Plex connection performs with "Update Library". If an instance and Plex see the library at different paths, set the optional Plex path mapping on the instance under Arr Stack; without it, every TV or movie library is asked to scan that folder. Turn on the webhook's On Rename and On File Delete events in Sonarr/Radarr to cover those too. If you had that connection configured under Sonarr/Radarr's own <em>Settings &rarr; Connect</em>, disable or remove it there now to avoid Plex being told to scan the same folder twice.
             </div>
 
             {/* Connect Plex Account (OAuth) */}
@@ -4783,6 +4824,35 @@ export const Settings: React.FC = () => {
                 </div>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {guide && (
+        <div className="sticky bottom-0 flex items-center justify-between rounded-xl border border-slate-800 bg-slate-900/95 p-3 backdrop-blur">
+          <button
+            type="button"
+            onClick={guide.onBack}
+            disabled={!guide.onBack}
+            className="rounded-lg px-4 py-2 text-sm font-semibold text-slate-400 hover:bg-slate-800 hover:text-slate-200 disabled:invisible"
+          >
+            Back
+          </button>
+          <div className="flex items-center space-x-2">
+            <button type="button" onClick={guide.onNext} className="rounded-lg px-4 py-2 text-sm font-semibold text-slate-400 hover:bg-slate-800 hover:text-slate-200">
+              Skip
+            </button>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={async () => {
+                if (await handleSave()) guide.onNext();
+              }}
+              className="flex items-center space-x-2 rounded-lg bg-brand-600 px-4 py-2 text-sm font-semibold text-white hover:bg-brand-500 disabled:opacity-50"
+            >
+              <Save className="h-4 w-4" />
+              <span>{saving ? 'Saving...' : 'Save & continue'}</span>
+            </button>
           </div>
         </div>
       )}

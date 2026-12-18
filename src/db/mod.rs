@@ -1187,20 +1187,45 @@ impl Database {
         )?;
         // Append to the permanent per-item timeline — see arr_grab_history's schema comment for
         // why this exists alongside the collapsing upsert above rather than instead of it.
-        Self::insert_grab_history_row(
-            &conn,
-            &target_id,
-            &record.event_type,
-            &record.status,
-            Some(&record.release_title),
-            Some(&record.scene_name),
-            record.quality.as_deref(),
-            record.size_bytes,
-            record.indexer.as_deref(),
-            record.download_client.as_deref(),
-            record.download_id.as_deref(),
-            Some(record.payload_json.as_str()),
-        )?;
+        // Skip it when it would repeat the item's latest entry from the last minute: handlers save
+        // the record again after posting its notification just to store the card's post id, and
+        // that second save is the same event, not a new one.
+        let repeats_last = conn.query_row(
+            "SELECT event_type, status, release_title, download_id, created_at FROM arr_grab_history
+             WHERE grab_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 1",
+            params![target_id],
+            |row| {
+                let event: String = row.get(0)?;
+                let status: String = row.get(1)?;
+                let release: Option<String> = row.get(2)?;
+                let did: Option<String> = row.get(3)?;
+                let at: String = row.get(4)?;
+                let recent = DateTime::parse_from_rfc3339(&at)
+                    .map(|t| (Utc::now() - t.with_timezone(&Utc)).num_seconds() < 60)
+                    .unwrap_or(false);
+                Ok(recent
+                    && event == record.event_type
+                    && status == record.status
+                    && release.as_deref() == Some(record.release_title.as_str())
+                    && did.as_deref() == record.download_id.as_deref())
+            },
+        ).optional()?.unwrap_or(false);
+        if !repeats_last {
+            Self::insert_grab_history_row(
+                &conn,
+                &target_id,
+                &record.event_type,
+                &record.status,
+                Some(&record.release_title),
+                Some(&record.scene_name),
+                record.quality.as_deref(),
+                record.size_bytes,
+                record.indexer.as_deref(),
+                record.download_client.as_deref(),
+                record.download_id.as_deref(),
+                Some(record.payload_json.as_str()),
+            )?;
+        }
 
         drop(conn);
         *self.arr_grabs_cache.write() = None;
@@ -1757,7 +1782,6 @@ impl Database {
     /// The newest grab row for a media item within `scope`. `ZoneScope::Only` also accepts a
     /// request stub that no instance has claimed yet, so a zone's grab can pick up the request
     /// that started it.
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     pub fn find_arr_grab_by_ids_or_title(
         &self,

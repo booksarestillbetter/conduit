@@ -288,6 +288,13 @@ pub struct ArrNodeConfig {
     /// the same name as on the source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality_profile: Option<String>,
+    /// Plex path mapping, like Sonarr/Radarr's "Map Paths From / To": this instance's root
+    /// folder as the instance sees it, and the same folder as Plex sees it. Optional: without it
+    /// Conduit asks every Plex library of the right type to scan the item's folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plex_map_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plex_map_to: Option<String>,
 }
 
 fn default_arr_version() -> u32 { 3 }
