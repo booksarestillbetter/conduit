@@ -598,6 +598,8 @@ async fn test_circuit_breaker_persistence_and_restore_across_restart() {
         recovery_started_at: Some(Utc::now().timestamp()),
         consecutive_successes: 3,
         backoff_secs: 60,
+first_tripped_at: 0,
+ramp_total: 0,
     };
 
     // 1. Save circuit breaker to database
@@ -1055,4 +1057,23 @@ fn test_fetcher_registry_creates_clients() {
     .unwrap();
     let client = reg.create_client(cfg).expect("Transmission driver should be registered");
     assert_eq!(client.node_name(), "test-tr");
+}
+
+#[tokio::test]
+async fn ui_bootstrap_needs_a_session_and_has_no_secrets() {
+    let ctx = setup_test_context().await;
+
+    let anon = send_request(&ctx.router, Method::GET, "/api/ui/bootstrap", None, None).await;
+    assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
+
+    let resp = send_request(&ctx.router, Method::GET, "/api/ui/bootstrap", Some(&ctx.admin_token), None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = response_json(resp).await;
+    for key in ["zones", "sonarr", "radarr", "lidarr", "system", "file_sync"] {
+        assert!(body.get(key).is_some(), "missing {key}: {body}");
+    }
+    let text = body.to_string();
+    for secret in ["api_key", "jwt_secret", "password", "token"] {
+        assert!(!text.contains(secret), "{secret} must not be in the bootstrap: {text}");
+    }
 }

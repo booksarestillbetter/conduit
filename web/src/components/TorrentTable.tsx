@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { TorrentStatus, UnifiedTorrent } from '../types';
 import { parseMediaRelease, getEffectivePoster, getPosterPlaceholder } from '../utils/mediaParser';
+import { formatBytes, arrAppLabel } from '../utils/format';
 
 interface TorrentTableProps {
   torrents: UnifiedTorrent[];
@@ -36,12 +37,6 @@ interface TorrentTableProps {
   onViewDetails?: (compoundId: string) => void;
 }
 
-function formatBytes(bytes: number): string {
-  if (bytes <= 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(1024));
-  return `${(bytes / Math.pow(1024, i)).toFixed(2)} ${units[i]}`;
-}
 
 function formatSpeed(bytesPerSec: number): string {
   if (bytesPerSec <= 0) return '';
@@ -151,7 +146,7 @@ const TorrentRow: React.FC<TorrentRowProps> = React.memo(function TorrentRow({
       </td>
       <td className="py-3 px-4 max-w-md">
         <div className="flex items-start space-x-3">
-          <div className="w-9 h-13 rounded-lg overflow-hidden bg-slate-950 border border-slate-800 flex-shrink-0 shadow-sm hidden sm:block">
+          <div className="w-9 h-[52px] rounded-lg overflow-hidden bg-slate-950 border border-slate-800 flex-shrink-0 shadow-sm hidden sm:block">
             <img
               src={posterSrc}
               alt={mediaInfo.cleanTitle || t.name}
@@ -186,7 +181,7 @@ const TorrentRow: React.FC<TorrentRowProps> = React.memo(function TorrentRow({
                     : 'bg-indigo-500/10 text-indigo-300 border-indigo-500/30'
                 }`}>
                   {mediaInfo.itemType === 'series' ? <Tv className="h-2.5 w-2.5" /> : <Film className="h-2.5 w-2.5" />}
-                  <span>{mediaInfo.itemType === 'series' ? 'Sonarr' : 'Radarr'}</span>
+                  <span>{arrAppLabel(mediaInfo.itemType)}</span>
                 </span>
               )}
 

@@ -97,7 +97,23 @@ async fn ensure_server_uuids(config_mgr: &ConfigManager, config: &AppConfig) {
     }
 
     if changed {
-        if let Err(e) = config_mgr.update(updated).await {
+        // Only the detected IDs are written, onto the current config.
+        let found: Vec<(String, String)> = updated
+            .plex
+            .nodes
+            .iter()
+            .filter_map(|n| n.server_uuid.clone().map(|u| (n.name.clone(), u)))
+            .collect();
+        let res = config_mgr
+            .modify(|cfg| {
+                for node in cfg.plex.nodes.iter_mut().filter(|n| n.server_uuid.is_none()) {
+                    if let Some((_, uuid)) = found.iter().find(|(name, _)| *name == node.name) {
+                        node.server_uuid = Some(uuid.clone());
+                    }
+                }
+            })
+            .await;
+        if let Err(e) = res {
             warn!("Failed to persist detected Plex server UUID(s): {}", e);
         }
     }

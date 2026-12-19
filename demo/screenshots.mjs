@@ -91,7 +91,7 @@ async function main() {
     await cdp.eval(`(async () => {
       const r = await fetch('/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username: 'demo', password: 'conduit-demo-password' }) }).then((r) => r.json());
-      if (!r.token) throw new Error('demo login failed'); localStorage.setItem('token', r.token); })()`);
+      if (!r.token) throw new Error('demo login failed'); })()`);
     for (const s of shots) {
       if (want.length && !want.includes(s.name)) continue;
       await cdp.go(base + s.path);

@@ -46,7 +46,9 @@ fi
 
 # Search well-known directory locations if not explicitly found
 if [ -z "$CERT_FILE" ] || [ -z "$KEY_FILE" ]; then
-    CANDIDATE_DIRS=("/data/ssl" "/data/certs" "/data" "/etc/ssl/certs")
+    # Only Conduit's own cert folders: /data holds other files, and /etc/ssl/certs is the
+    # system CA bundle (never a server certificate).
+    CANDIDATE_DIRS=("/data/ssl" "/data/certs")
     CERT_NAMES=(
         "conduit.crt" "conduit.pem" "conduit-fullchain.pem"
         "fullchain.pem" "cert.pem" "tls.crt"
@@ -79,6 +81,7 @@ fi
 
 # Fallback: Dynamic wildcard scanning for any valid cert and key in candidate directories
 if [ -z "$CERT_FILE" ] || [ -z "$KEY_FILE" ]; then
+    CANDIDATE_DIRS=("/data/ssl" "/data/certs")
     for dir in "${CANDIDATE_DIRS[@]}"; do
         if [ -d "$dir" ]; then
             if [ -z "$CERT_FILE" ]; then
@@ -115,10 +118,12 @@ case "${CONDUIT_SSL_ENABLED,,}" in
             mkdir -p /data/ssl
             CERT_FILE="/data/ssl/conduit.crt"
             KEY_FILE="/data/ssl/conduit.key"
-            openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
+            (umask 077; openssl req -x509 -nodes -days 825 -newkey rsa:2048 \
                 -keyout "$KEY_FILE" -out "$CERT_FILE" \
-                -subj "/C=US/ST=State/L=City/O=Conduit/CN=${CONDUIT_HOSTNAME}" 2>/dev/null
+                -subj "/O=Conduit/CN=${CONDUIT_HOSTNAME}" \
+                -addext "subjectAltName=DNS:${CONDUIT_HOSTNAME},DNS:localhost,IP:127.0.0.1" 2>/dev/null)
             chmod 600 "$KEY_FILE"
+            chmod 644 "$CERT_FILE"
             USE_SSL=true
             echo "[CONDUIT-SSL] Self-signed certificate generated successfully at $CERT_FILE."
         else
@@ -129,8 +134,8 @@ case "${CONDUIT_SSL_ENABLED,,}" in
             echo "   - Private Key: /data/ssl/conduit.key (or privkey.pem)"
             echo "   Or set CONDUIT_SSL_AUTO_GENERATE=true to create a self-signed cert."
             echo "--------------------------------------------------------"
-            echo "[CONDUIT-SSL] Falling back to HTTP mode for safety."
-            USE_SSL=false
+            echo "[CONDUIT-SSL] Not starting: HTTPS was required, and serving plain HTTP instead would send passwords unencrypted."
+            exit 1
         fi
         ;;
     false|0|no|off)
@@ -148,6 +153,14 @@ case "${CONDUIT_SSL_ENABLED,,}" in
         fi
         ;;
 esac
+
+# Where HTTP→HTTPS redirects point. With CONDUIT_HOSTNAME set, always there; otherwise the
+# requested host (nginx's \$host only allows host-name characters).
+if [ "$CONDUIT_HOSTNAME" != "conduit.local" ] && [[ "$CONDUIT_HOSTNAME" =~ ^[A-Za-z0-9.-]+$ ]]; then
+    REDIRECT_HOST="$CONDUIT_HOSTNAME"
+else
+    REDIRECT_HOST='$host'
+fi
 
 # 5. Generate Dynamic Nginx Configuration
 mkdir -p /etc/nginx/conf.d /etc/nginx/sites-enabled /var/log/nginx /var/cache/nginx
@@ -214,7 +227,7 @@ server {
     server_name _;
 
     location / {
-        return 301 https://\$host:${CONDUIT_HTTPS_PORT}\$request_uri;
+        return 301 https://${REDIRECT_HOST}:${CONDUIT_HTTPS_PORT}\$request_uri;
     }
 }
 EOF
@@ -258,14 +271,15 @@ server {
 
     # Modern TLS Security
     ssl_protocols TLSv1.2 TLSv1.3;
-    ssl_ciphers 'ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384';
+    ssl_ciphers 'ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305';
     ssl_prefer_server_ciphers off;
     ssl_session_cache shared:CONDUIT_SSL:10m;
     ssl_session_timeout 1d;
     ssl_session_tickets off;
 
+    # Conduit adds HSTS itself for HTTPS requests (it sees X-Forwarded-Proto).
     # Auto-redirect plain HTTP requests hitting the HTTPS port to HTTPS
-    error_page 497 =301 https://\$host:\$server_port\$request_uri;
+    error_page 497 =301 https://${REDIRECT_HOST}:\$server_port\$request_uri;
 
     # Full Reverse Proxy Routing for Conduit (SPA, API, WebSockets, Metrics)
     location / {
@@ -326,7 +340,21 @@ export CONDUIT_PORT="${CONDUIT_INTERNAL_PORT}"
 # Nginx handles SSL termination externally, so the internal daemon runs in HTTP mode
 unset CONDUIT_SSL_ENABLED CONDUIT_SSL_CERT CONDUIT_SSL_KEY
 
-/app/conduit --bind 127.0.0.1 --port "${CONDUIT_INTERNAL_PORT}" --ssl-enabled false &
+# Optional: run the daemon as another user (PUID/PGID), e.g. to match the owner of the
+# media folders. Unset keeps the old behavior (root), so existing setups keep working.
+RUN_AS=()
+if [ -n "${PUID:-}" ]; then
+    PGID="${PGID:-$PUID}"
+    if ! [[ "$PUID" =~ ^[0-9]+$ && "$PGID" =~ ^[0-9]+$ ]]; then
+        echo "[CONDUIT-START] PUID/PGID must be numbers." >&2
+        exit 1
+    fi
+    chown -R "$PUID:$PGID" /data 2>/dev/null || echo "[CONDUIT-START] Warning: could not change the owner of /data."
+    RUN_AS=(setpriv --reuid="$PUID" --regid="$PGID" --clear-groups --)
+    echo "[CONDUIT-START] Running the daemon as ${PUID}:${PGID}."
+fi
+
+"${RUN_AS[@]}" /app/conduit --bind 127.0.0.1 --port "${CONDUIT_INTERNAL_PORT}" --ssl-enabled false &
 CONDUIT_PID=$!
 
 # Trap signals for graceful shutdown
@@ -345,6 +373,18 @@ echo "[CONDUIT-START] Nginx reverse proxy online. Ready for connections."
 nginx -g 'daemon off;' &
 NGINX_PID=$!
 
-# Wait for either process to terminate
-wait -n "$CONDUIT_PID" "$NGINX_PID" || true
-cleanup
+# Wait for either process to terminate. If one stops on its own (a crash), stop the other and
+# exit with its code, so `docker ps` / restart policies see a failure instead of a clean exit.
+STATUS=0
+wait -n "$CONDUIT_PID" "$NGINX_PID" || STATUS=$?
+if ! kill -0 "$CONDUIT_PID" 2>/dev/null; then
+    echo "[CONDUIT-SHUTDOWN] Conduit stopped unexpectedly (exit ${STATUS})." >&2
+else
+    echo "[CONDUIT-SHUTDOWN] nginx stopped unexpectedly (exit ${STATUS})." >&2
+fi
+trap - SIGINT SIGTERM SIGHUP
+kill -TERM "$CONDUIT_PID" 2>/dev/null || true
+nginx -s quit 2>/dev/null || true
+wait "$CONDUIT_PID" 2>/dev/null || true
+[ "$STATUS" -eq 0 ] && STATUS=1
+exit "$STATUS"

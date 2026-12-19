@@ -1,5 +1,5 @@
 // web/src/context/ToastContext.tsx
-import React, { createContext, useContext, useState, useCallback } from 'react';
+import React, { createContext, useContext, useState, useCallback, useMemo, useEffect } from 'react';
 import { CheckCircle2, AlertTriangle, XCircle, Info, X } from 'lucide-react';
 
 export type ToastType = 'success' | 'error' | 'info' | 'warning';
@@ -24,6 +24,28 @@ interface ToastContextType {
 }
 
 const ToastContext = createContext<ToastContextType | undefined>(undefined);
+
+type ToastApi = ToastContextType['toast'];
+let activeToast: ToastApi | null = null;
+
+/**
+ * Shows a message as a toast from anywhere (no hook needed); replaces blocking alert() popups.
+ * Failures show as errors, "Success…"/"✅…" as success, anything else as info.
+ */
+export function notify(message: string): void {
+  const text = message.replace(/^(?:✅|❌|⚠️|🐕|\s)+/u, '');
+  if (!activeToast) {
+    console.warn(text);
+    return;
+  }
+  if (/fail|error|could not|couldn't|unable|invalid|please /i.test(message) || message.startsWith('❌')) {
+    activeToast.error(text);
+  } else if (/^(✅|success)/i.test(message) || /complete|updated|saved|sent|purged|removed/i.test(message)) {
+    activeToast.success(text);
+  } else {
+    activeToast.info(text);
+  }
+}
 
 export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -76,9 +98,17 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     [show]
   );
 
-  const contextValue = {
-    toast: { success, error, info, warning, show, dismiss },
-  };
+  // Stable across renders, so components using the toast don't re-render with every toast.
+  const contextValue = useMemo(
+    () => ({ toast: { success, error, info, warning, show, dismiss } }),
+    [success, error, info, warning, show, dismiss]
+  );
+  useEffect(() => {
+    activeToast = contextValue.toast;
+    return () => {
+      if (activeToast === contextValue.toast) activeToast = null;
+    };
+  }, [contextValue]);
 
   return (
     <ToastContext.Provider value={contextValue}>

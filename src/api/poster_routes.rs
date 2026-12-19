@@ -1,5 +1,5 @@
 // src/api/poster_routes.rs
-use crate::api::{shared_http_client, validate_integration_url};
+use crate::api::validate_integration_url;
 use crate::auth::{AppState, RequireRead};
 use axum::{
     body::Body,
@@ -14,7 +14,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+
 
 const MAX_POSTER_BYTES: usize = 5 * 1024 * 1024;
 const MEM_CACHE_MAX_ITEMS: usize = 256;
@@ -101,22 +101,16 @@ pub fn optimize_poster_url(raw: &str) -> String {
     raw.trim().to_string()
 }
 
-fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-        }
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unicast_link_local()
-                || v6.is_unique_local()
-                || v6.is_unspecified()
-        }
-    }
+/// Configured Arr and Plex server URLs: the only local addresses posters may come from.
+async fn configured_media_urls(state: &AppState) -> Vec<reqwest::Url> {
+    let cfg = state.config.get().await;
+    crate::config::ArrApp::ALL
+        .into_iter()
+        .flat_map(|app| cfg.all_arr_nodes(app))
+        .map(|n| n.base_url.clone())
+        .chain(cfg.plex.nodes.iter().map(|n| n.url.clone()))
+        .filter_map(|raw| reqwest::Url::parse(raw.trim()).ok())
+        .collect()
 }
 
 async fn is_allowed_poster_url(state: &AppState, url: &reqwest::Url) -> bool {
@@ -124,33 +118,28 @@ async fn is_allowed_poster_url(state: &AppState, url: &reqwest::Url) -> bool {
         Some(h) => h.to_ascii_lowercase(),
         None => return false,
     };
+    let configured = configured_media_urls(state).await;
+    // Let the poster client resolve the configured host names to local addresses.
+    crate::net::set_local_hosts(configured.iter().filter_map(|u| u.host_str().map(str::to_ascii_lowercase)).collect());
+
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     let is_local_name = bare == "localhost"
         || bare.ends_with(".local")
         || bare.ends_with(".internal")
-        || bare
-            .parse::<IpAddr>()
-            .map(is_private_or_loopback_ip)
-            .unwrap_or(false);
+        || bare.ends_with(".lan")
+        || bare.ends_with(".home.arpa")
+        || bare.parse::<IpAddr>().map(crate::net::is_private).unwrap_or(false);
 
     if !is_local_name {
+        // Public names are checked again after DNS by the poster client.
         return true;
     }
 
-    // Allow local/LAN URLs only when they match a configured media integration host
-    let cfg = state.config.get().await;
-    let configured_urls = crate::config::ArrApp::ALL
-        .into_iter()
-        .flat_map(|app| cfg.all_arr_nodes(app))
-        .map(|n| n.base_url.as_str())
-        .chain(cfg.plex.nodes.iter().map(|n| n.url.as_str()));
-
-    configured_urls.into_iter().any(|raw| {
-        !raw.is_empty()
-            && reqwest::Url::parse(raw)
-                .ok()
-                .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case(&host)))
-                .unwrap_or(false)
+    // Local addresses only when scheme, host and port all match a configured server.
+    configured.iter().any(|u| {
+        u.scheme() == url.scheme()
+            && u.host_str().is_some_and(|h| h.eq_ignore_ascii_case(&host))
+            && u.port_or_known_default() == url.port_or_known_default()
     })
 }
 
@@ -214,7 +203,7 @@ fn build_poster_response(
                 .header(header::ETAG, poster.etag.as_str())
                 .header(
                     header::CACHE_CONTROL,
-                    HeaderValue::from_static("public, max-age=604800, immutable"),
+                    HeaderValue::from_static("private, max-age=604800, immutable"),
                 )
                 .header("X-Poster-Cache", cache_status)
                 .body(Body::empty())
@@ -227,13 +216,41 @@ fn build_poster_response(
         .header(header::CONTENT_TYPE, HeaderValue::from_static(poster.content_type))
         .header(
             header::CACHE_CONTROL,
-            HeaderValue::from_static("public, max-age=604800, immutable"),
+            HeaderValue::from_static("private, max-age=604800, immutable"),
         )
         .header(header::ETAG, poster.etag.as_str())
         .header("X-Poster-Cache", cache_status)
         .header("X-Content-Type-Options", "nosniff")
         .body(Body::from(poster.bytes.as_ref().clone()))
         .unwrap()
+}
+
+/// Upper bound on the poster disk cache.
+const MAX_DISK_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Deletes the least recently modified cached posters until the folder fits in `max_bytes`.
+fn trim_disk_cache(dir: &std::path::Path, max_bytes: u64) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            m.is_file().then(|| (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len(), e.path()))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|f| f.0);
+    for (_, len, path) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
 }
 
 pub async fn get_poster(
@@ -275,10 +292,9 @@ pub async fn get_poster(
         }
     }
 
-    // 3. Upstream fetch
-    let resp = match shared_http_client()
+    // 3. Upstream fetch, streamed so an endless or oversized body stops at the cap.
+    let mut resp = match crate::net::poster_client()
         .get(parsed.as_str())
-        .timeout(Duration::from_secs(8))
         .send()
         .await
     {
@@ -298,23 +314,37 @@ pub async fn get_poster(
         }
     }
 
-    let bytes = match resp.bytes().await {
-        Ok(b) if b.len() <= MAX_POSTER_BYTES => b.to_vec(),
-        _ => return StatusCode::BAD_GATEWAY.into_response(),
-    };
+    let mut bytes: Vec<u8> = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len() + chunk.len() > MAX_POSTER_BYTES {
+                    return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+        }
+    }
 
     let ct = match detect_image_mime(&bytes, header_ct.as_deref()) {
         Some(ct) => ct,
         None => return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response(),
     };
 
-    // Best-effort persist to disk cache
+    // Best-effort persist to disk cache: written to a temp file and renamed, so a half-written
+    // file is never served, then the cache is trimmed to its size limit.
     let bytes_arc = Arc::new(bytes);
     let write_bytes = bytes_arc.clone();
     let write_path = file_path.clone();
     tokio::spawn(async move {
         if tokio::fs::create_dir_all(&dir).await.is_ok() {
-            let _ = tokio::fs::write(&write_path, write_bytes.as_slice()).await;
+            let tmp = write_path.with_extension("part");
+            if tokio::fs::write(&tmp, write_bytes.as_slice()).await.is_ok() && tokio::fs::rename(&tmp, &write_path).await.is_err() {
+                let _ = tokio::fs::remove_file(&tmp).await;
+            }
+            let _ = tokio::task::spawn_blocking(move || trim_disk_cache(&dir, MAX_DISK_CACHE_BYTES)).await;
         }
     });
 

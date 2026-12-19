@@ -24,6 +24,7 @@ import { ArrGrabRecord } from '../types';
 import { fetchPipelineItems, deletePipelineItem, purgePipelineArchive, reSearchPipelineItem } from '../services/api';
 import { getEffectivePoster, getPosterPlaceholder } from '../utils/mediaParser';
 import { MediaDetailModal } from '../components/MediaDetailModal';
+import { notify } from '../context/ToastContext';
 
 export interface PipelineBrowserProps {
   onViewTorrent?: (compoundId: string) => void;
@@ -121,22 +122,33 @@ export const PipelineBrowser: React.FC<PipelineBrowserProps> = ({ onViewTorrent,
       setItems((prev) => prev.filter((i) => i.id !== item.id));
       if (activeItemDetails?.id === item.id) setActiveItemDetails(null);
     } catch (err: any) {
-      alert(err.message || 'Failed to delete item');
+      notify(err.message || 'Failed to delete item');
     } finally {
       setActionLoadingId(null);
     }
   };
 
   const handlePurgeArchive = async () => {
-    const scopeStr = appFilter !== 'all' ? `${appFilter.toUpperCase()} records` : 'ALL pipeline records';
-    if (!window.confirm(`Are you sure you want to purge ${scopeStr} from Conduit pipeline history? This cannot be undone.`)) return;
+    // The purge removes exactly what the current filters show, so say what that is.
+    const parts: string[] = [];
+    if (appFilter !== 'all') parts.push(appFilter.charAt(0).toUpperCase() + appFilter.slice(1));
+    if (statusFilter !== 'all') parts.push(`status "${statusFilter}"`);
+    if (zone && zone !== 'all') parts.push(`zone "${zone}"`);
+    if (searchQuery.trim()) parts.push(`matching "${searchQuery.trim()}"`);
+    const scopeStr = parts.length ? `pipeline records for ${parts.join(', ')}` : 'ALL pipeline records in every zone';
+    if (!window.confirm(`Delete ${scopeStr} from Conduit's history? Files and the Arr apps are not touched. This cannot be undone.`)) return;
     try {
       setLoading(true);
-      const res = await purgePipelineArchive(appFilter !== 'all' ? appFilter : undefined);
-      alert(`Successfully purged ${res.purged} records.`);
+      const res = await purgePipelineArchive({
+        app: appFilter,
+        status: statusFilter,
+        q: searchQuery,
+        zone,
+      });
+      notify(`Successfully purged ${res.purged} records.`);
       loadData();
     } catch (err: any) {
-      alert(err.message || 'Failed to purge pipeline archive');
+      notify(err.message || 'Failed to purge pipeline archive');
     } finally {
       setLoading(false);
     }

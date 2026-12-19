@@ -15,19 +15,19 @@ import {
 
 const API_BASE = '';
 
-export function getStoredToken(): string | null {
-  return localStorage.getItem('conduit_jwt');
+// The session lives in an HttpOnly cookie the server sets at sign-in, so page scripts never
+// hold the token. Only a "signed in" marker is kept, to tell an expired session from a failed
+// sign-in. (Older versions kept the token itself in localStorage; it is removed on load.)
+const SIGNED_IN_KEY = 'conduit_signed_in';
+localStorage.removeItem('conduit_jwt');
+
+function markSignedIn(on: boolean) {
+  if (on) localStorage.setItem(SIGNED_IN_KEY, '1');
+  else localStorage.removeItem(SIGNED_IN_KEY);
 }
 
 function getAuthHeaders(): HeadersInit {
-  const token = getStoredToken();
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`;
-  }
-  return headers;
+  return { 'Content-Type': 'application/json' };
 }
 
 /**
@@ -38,10 +38,10 @@ function getAuthHeaders(): HeadersInit {
  * response the caller already handles, not an expired session.
  */
 async function apiFetch(input: string, init?: RequestInit): Promise<Response> {
-  const hadToken = !!getStoredToken();
-  const res = await fetch(input, init);
+  const hadToken = localStorage.getItem(SIGNED_IN_KEY) === '1';
+  const res = await fetch(input, { credentials: 'same-origin', ...init });
   if (res.status === 401 && hadToken) {
-    localStorage.removeItem('conduit_jwt');
+    markSignedIn(false);
     window.dispatchEvent(new CustomEvent('conduit:session-expired'));
   }
   return res;
@@ -64,7 +64,7 @@ export async function completeSetup(data: any): Promise<{ token: string; user: U
     throw new Error(err.error || 'Setup failed');
   }
   const result = await res.json();
-  localStorage.setItem('conduit_jwt', result.token);
+  markSignedIn(true);
   return result;
 }
 
@@ -84,19 +84,20 @@ export async function login(
   }
   const result = await res.json();
   if (result.token) {
-    localStorage.setItem('conduit_jwt', result.token);
+    markSignedIn(true);
   }
   return result;
 }
 
 export async function logout(): Promise<void> {
   await apiFetch(`${API_BASE}/api/auth/logout`, { method: 'POST', headers: getAuthHeaders() }).catch(() => {});
-  localStorage.removeItem('conduit_jwt');
+  markSignedIn(false);
 }
 
 export async function fetchMe(): Promise<UserRecord> {
   const res = await apiFetch(`${API_BASE}/api/auth/me`, { headers: getAuthHeaders() });
   if (!res.ok) throw new Error('Not authenticated');
+  markSignedIn(true);
   return res.json();
 }
 
@@ -362,6 +363,16 @@ export async function fetchSettings(): Promise<AppConfig> {
   return res.json();
 }
 
+/**
+ * The settings the dashboard, sidebar and zone switcher show (names, links, zones), for any
+ * signed-in user. Same shape as AppConfig but partial, with no keys; /api/settings is admin-only.
+ */
+export async function fetchUiConfig(): Promise<AppConfig> {
+  const res = await apiFetch(`${API_BASE}/api/ui/bootstrap`, { headers: getAuthHeaders() });
+  if (!res.ok) throw new Error('Failed to load settings');
+  return res.json();
+}
+
 export async function saveSettings(config: AppConfig): Promise<void> {
   const res = await apiFetch(`${API_BASE}/api/settings`, {
     method: 'PUT',
@@ -549,14 +560,23 @@ export async function deletePipelineItem(id: string): Promise<void> {
   if (!res.ok) throw new Error('Failed to delete pipeline item');
 }
 
-export async function purgePipelineArchive(app?: string): Promise<{ status: string; purged: number }> {
+export async function purgePipelineArchive(filters: {
+  app?: string;
+  status?: string;
+  q?: string;
+  zone?: string;
+} = {}): Promise<{ status: string; purged: number }> {
   const query = new URLSearchParams();
-  if (app && app !== 'all') query.set('app', app);
+  if (filters.app && filters.app !== 'all') query.set('app', filters.app);
+  if (filters.status && filters.status !== 'all') query.set('status', filters.status);
+  if (filters.q && filters.q.trim()) query.set('q', filters.q.trim());
+  if (filters.zone && filters.zone !== 'all') query.set('zone', filters.zone);
 
   const res = await apiFetch(`${API_BASE}/api/arr/pipeline?${query.toString()}`, {
     method: 'DELETE',
     headers: getAuthHeaders(),
   });
+  if (res.status === 403) throw new Error('Only admins can purge the pipeline archive');
   if (!res.ok) throw new Error('Failed to purge pipeline archive');
   return res.json();
 }
@@ -577,15 +597,22 @@ export async function fetchGrabHistory(id: string): Promise<import('../types').A
 }
 
 export async function fetchHookScript(format = 'sh', url?: string, apiKey?: string, node?: string, insecure?: boolean): Promise<string> {
-  const query = new URLSearchParams();
-  if (format) query.set('format', format);
-  if (url) query.set('url', url);
-  if (apiKey) query.set('api_key', apiKey);
-  if (node) query.set('node', node);
-  if (insecure) query.set('insecure', 'true');
+  // POST so an embedded key never appears in a URL (proxy logs, history).
+  const body: Record<string, unknown> = { format };
+  if (url) body.url = url;
+  if (apiKey) body.api_key = apiKey;
+  if (node) body.node = node;
+  if (insecure) body.insecure = true;
 
-  const res = await apiFetch(`${API_BASE}/api/sync/hook-script?${query.toString()}`, { headers: getAuthHeaders() });
-  if (!res.ok) throw new Error('Failed to fetch hook script');
+  const res = await apiFetch(`${API_BASE}/api/sync/hook-script`, {
+    method: 'POST',
+    headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => null);
+    throw new Error(err?.error || 'Failed to fetch hook script');
+  }
   return res.text();
 }
 

@@ -83,13 +83,74 @@ pub struct RequireArrWrite(#[allow(dead_code)] pub AuthContext);
 #[derive(Clone, Debug)]
 pub struct ClientIp(pub String);
 
-fn is_trusted_proxy_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
-        std::net::IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local()
+/// True once the daemon itself is serving HTTPS (not behind a proxy).
+static NATIVE_TLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_native_tls(on: bool) {
+    NATIVE_TLS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn native_tls() -> bool {
+    NATIVE_TLS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Configured trusted proxies (`system.trusted_proxies`), as (network, prefix length).
+static TRUSTED_PROXIES: std::sync::OnceLock<parking_lot::RwLock<Vec<(std::net::IpAddr, u8)>>> = std::sync::OnceLock::new();
+
+fn trusted_proxies() -> &'static parking_lot::RwLock<Vec<(std::net::IpAddr, u8)>> {
+    TRUSTED_PROXIES.get_or_init(|| parking_lot::RwLock::new(Vec::new()))
+}
+
+/// Parses `a.b.c.d`, `a.b.c.d/nn`, `::1` or `fd00::/8`.
+pub fn parse_cidr(raw: &str) -> Option<(std::net::IpAddr, u8)> {
+    let raw = raw.trim();
+    let (ip_s, len_s) = raw.split_once('/').map(|(a, b)| (a, Some(b))).unwrap_or((raw, None));
+    let ip: std::net::IpAddr = ip_s.trim().parse().ok()?;
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    let len = match len_s {
+        Some(l) => l.trim().parse::<u8>().ok().filter(|l| *l <= max)?,
+        None => max,
+    };
+    Some((ip, len))
+}
+
+fn cidr_contains((net, len): (std::net::IpAddr, u8), ip: std::net::IpAddr) -> bool {
+    match (net, ip) {
+        (std::net::IpAddr::V4(n), std::net::IpAddr::V4(i)) => {
+            let mask = if len == 0 { 0 } else { u32::MAX << (32 - u32::from(len)) };
+            (u32::from(n) & mask) == (u32::from(i) & mask)
         }
+        (std::net::IpAddr::V6(n), std::net::IpAddr::V6(i)) => {
+            let mask = if len == 0 { 0 } else { u128::MAX << (128 - u32::from(len)) };
+            (u128::from(n) & mask) == (u128::from(i) & mask)
+        }
+        _ => false,
     }
+}
+
+/// Replaces the trusted proxy list (called when the config is loaded or saved). Bad entries
+/// are skipped with a warning.
+pub fn set_trusted_proxies(entries: &[String]) {
+    let parsed = entries
+        .iter()
+        .filter(|e| !e.trim().is_empty())
+        .filter_map(|e| {
+            let p = parse_cidr(e);
+            if p.is_none() {
+                tracing::warn!("Ignoring trusted proxy entry '{}': not an IP address or CIDR range", e);
+            }
+            p
+        })
+        .collect();
+    *trusted_proxies().write() = parsed;
+}
+
+fn is_trusted_proxy_ip(ip: std::net::IpAddr) -> bool {
+    let ip = match ip {
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(ip),
+        other => other,
+    };
+    ip.is_loopback() || trusted_proxies().read().iter().any(|c| cidr_contains(*c, ip))
 }
 
 pub fn extract_client_ip(parts: &Parts) -> String {
@@ -218,7 +279,7 @@ where
                         if claims.token_version == user_rec.token_version {
                             return Ok(RequireAuth(AuthContext {
                                 user_id: claims.sub,
-                                username: claims.username,
+                                username: user_rec.username.clone(),
                                 is_admin: user_rec.is_admin,
                                 scopes: scopes_for_role(&user_rec.role),
                                 role: user_rec.role,
@@ -249,22 +310,34 @@ where
                             let client_ip = extract_client_ip(parts);
                             let limiter = &app_state.rate_limiter;
                             if limiter.check_login(&client_ip, user).is_ok() {
-                                if let Ok(Some(user_rec)) = db.get_user_by_username_async(user).await {
+                                // Always do exactly one password check, so the response time
+                                // doesn't reveal whether the user exists or has 2FA.
+                                let user_rec = db.get_user_by_username_async(user).await.ok().flatten();
+                                let (pass, totp_code) = match &user_rec {
+                                    Some(u) if u.totp_enabled => match pass_and_totp.rsplit_once(':') {
+                                        Some((p, c)) => (p, Some(c)),
+                                        None => (pass_and_totp, None),
+                                    },
+                                    _ => (pass_and_totp, None),
+                                };
+                                let hash = user_rec
+                                    .as_ref()
+                                    .map(|u| u.password_hash.clone())
+                                    .unwrap_or_else(|| super::DUMMY_ARGON2_HASH.to_string());
+                                let password_ok = super::verify_password_async(pass.to_string(), hash).await;
+                                if let Some(user_rec) = user_rec {
                                     let mut authenticated = false;
-                                    if user_rec.totp_enabled {
-                                        // When 2FA is active, require password:totp_code
-                                        if let Some((pass, totp_code)) = pass_and_totp.rsplit_once(':') {
+                                    if password_ok {
+                                        if user_rec.totp_enabled {
                                             let secret = user_rec.totp_secret.as_deref().unwrap_or("");
-                                            if super::verify_password_async(pass.to_string(), user_rec.password_hash.clone()).await {
-                                                if let Some(step) = super::totp::verify_totp_code_at(secret, totp_code, user_rec.totp_last_step) {
-                                                    if db.consume_totp_step_async(&user_rec.id, step as i64).await.unwrap_or(false) {
-                                                        authenticated = true;
-                                                    }
+                                            if let Some(step) = totp_code.and_then(|c| super::totp::verify_totp_code_at(secret, c, user_rec.totp_last_step)) {
+                                                if db.consume_totp_step_async(&user_rec.id, step as i64).await.unwrap_or(false) {
+                                                    authenticated = true;
                                                 }
                                             }
+                                        } else {
+                                            authenticated = true;
                                         }
-                                    } else if super::verify_password_async(pass_and_totp.to_string(), user_rec.password_hash.clone()).await {
-                                        authenticated = true;
                                     }
 
                                     if authenticated {
@@ -307,7 +380,15 @@ where
             }
         }
 
-        // 3. Check Cookie
+        // 3. Check Cookie. Browsers send cookies on their own, so a request that changes
+        // something must come from Conduit's own pages (SameSite=Strict covers most of this;
+        // the Origin check covers older browsers and the Lax cookie set after OIDC sign-in).
+        if !parts.method.is_safe() && !same_origin_request(parts) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "Forbidden", "message": "Cross-site request refused"})),
+            ).into_response());
+        }
         if let Some(cookie_header) = parts.headers.get(header::COOKIE).and_then(|h| h.to_str().ok()) {
             for cookie in cookie_header.split(';') {
                 let cookie = cookie.trim();
@@ -317,7 +398,7 @@ where
                             if claims.token_version == user_rec.token_version {
                                 return Ok(RequireAuth(AuthContext {
                                     user_id: claims.sub,
-                                    username: claims.username,
+                                    username: user_rec.username.clone(),
                                     is_admin: user_rec.is_admin,
                                     scopes: scopes_for_role(&user_rec.role),
                                     role: user_rec.role,
@@ -338,6 +419,20 @@ where
             })),
         ).into_response())
     }
+}
+
+/// True when the browser says the request came from a page on this same host (or says
+/// nothing, as non-browser clients don't send Origin/Sec-Fetch-Site).
+fn same_origin_request(parts: &Parts) -> bool {
+    if let Some(site) = parts.headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        return matches!(site, "same-origin" | "none");
+    }
+    let Some(origin) = parts.headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let host = parts.headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let origin_host = origin.split("://").nth(1).unwrap_or("");
+    !host.is_empty() && origin_host.eq_ignore_ascii_case(host)
 }
 
 impl<S> FromRequestParts<S> for RequireAdmin
@@ -488,18 +583,30 @@ mod tests {
         req.into_parts().0
     }
 
+    /// Tests that change the global trusted-proxy list take this lock.
+    pub(super) static PROXY_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
     #[test]
     fn client_ip_ignores_a_spoofed_prefix_and_uses_the_hop_the_trusted_proxy_appended() {
-        // A single trusted nginx/Traefik hop appends the real client IP to the end of the
-        // header; anything before that is attacker-supplied and must not be trusted.
+        let _g = PROXY_LOCK.lock();
+        // The container's nginx (loopback) appends the address it saw; anything before that
+        // came from the client. A LAN machine is not a proxy unless it's listed.
+        set_trusted_proxies(&[]);
+        let parts = parts_from_trusted_peer("127.0.0.1:1234", Some("203.0.113.9, 10.0.0.5"));
+        assert_eq!(extract_client_ip(&parts), "10.0.0.5");
+        // With 10.0.0.0/8 listed as a proxy, the hop before it is the client.
+        set_trusted_proxies(&["10.0.0.0/8".to_string()]);
         let parts = parts_from_trusted_peer("127.0.0.1:1234", Some("203.0.113.9, 10.0.0.5"));
         assert_eq!(extract_client_ip(&parts), "203.0.113.9");
+        set_trusted_proxies(&[]);
     }
 
     #[test]
-    fn client_ip_falls_back_to_the_peer_when_forwarded_for_is_entirely_private() {
+    fn client_ip_is_the_last_untrusted_hop() {
+        let _g = PROXY_LOCK.lock();
+        set_trusted_proxies(&[]);
         let parts = parts_from_trusted_peer("127.0.0.1:1234", Some("10.0.0.1, 10.0.0.2"));
-        assert_eq!(extract_client_ip(&parts), "127.0.0.1");
+        assert_eq!(extract_client_ip(&parts), "10.0.0.2");
     }
 
     #[test]
@@ -507,5 +614,23 @@ mod tests {
         // No reverse proxy in front — the header is whatever the direct, untrusted caller sent.
         let parts = parts_from_trusted_peer("203.0.113.1:1234", Some("1.2.3.4"));
         assert_eq!(extract_client_ip(&parts), "203.0.113.1");
+    }
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+
+    #[test]
+    fn only_loopback_and_listed_proxies_are_trusted() {
+        let _g = super::tests::PROXY_LOCK.lock();
+        set_trusted_proxies(&["10.0.0.0/8".into(), "192.168.1.5".into(), "nonsense".into()]);
+        assert!(is_trusted_proxy_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_trusted_proxy_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(is_trusted_proxy_ip("10.9.8.7".parse().unwrap()));
+        assert!(is_trusted_proxy_ip("192.168.1.5".parse().unwrap()));
+        assert!(!is_trusted_proxy_ip("192.168.1.6".parse().unwrap()));
+        set_trusted_proxies(&[]);
+        assert!(!is_trusted_proxy_ip("10.9.8.7".parse().unwrap()));
     }
 }

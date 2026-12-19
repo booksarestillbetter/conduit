@@ -26,15 +26,15 @@ pub struct OffsiteBackupResult {
 
 pub async fn run_offsite_backup_once(config: &AppConfig) -> anyhow::Result<OffsiteBackupResult> {
     let bcfg = &config.offsite_backup;
-    if bcfg.passphrase.trim().is_empty() {
-        anyhow::bail!("Off-site backup passphrase must be configured to encrypt backups");
+    if bcfg.passphrase.trim().len() < 12 {
+        anyhow::bail!("Set an off-site backup passphrase of at least 12 characters: the backup holds every key and password Conduit has");
     }
     let dest = bcfg.destination.trim();
     if dest.is_empty() {
         anyhow::bail!("Off-site backup destination path or URL is empty");
     }
 
-    let bundle = create_backup_bundle(config, Some(&bcfg.passphrase))
+    let bundle = create_backup_bundle(config, Some(bcfg.passphrase.trim()))
         .map_err(|e| anyhow::anyhow!("Failed to encrypt backup bundle: {}", e))?;
     let payload = serde_json::to_vec_pretty(&bundle)?;
     let byte_len = payload.len();
@@ -45,9 +45,17 @@ pub async fn run_offsite_backup_once(config: &AppConfig) -> anyhow::Result<Offsi
     match target_type.as_str() {
         "local" | "" => {
             let dir = PathBuf::from(dest);
+            if !dir.is_absolute() {
+                anyhow::bail!("The local backup folder must be an absolute path");
+            }
             tokio::fs::create_dir_all(&dir).await?;
-            let out_path = dir.join(&filename);
-            tokio::fs::write(&out_path, &payload).await?;
+            let canon = tokio::fs::canonicalize(&dir).await?;
+            if canon.components().count() < 3 {
+                anyhow::bail!("Pick a backup folder below the top level (not {})", canon.display());
+            }
+            let out_path = canon.join(&filename);
+            crate::config::write_private_file_atomic(&out_path, &payload).await?;
+            let dir = canon;
 
             let mut pruned = 0usize;
             let retain = bcfg.retain_count.max(1);
@@ -76,8 +84,14 @@ pub async fn run_offsite_backup_once(config: &AppConfig) -> anyhow::Result<Offsi
             })
         }
         "webdav" | "s3_http" => {
-            if !dest.starts_with("http://") && !dest.starts_with("https://") {
-                anyhow::bail!("HTTP/WebDAV backup destination must start with http:// or https://");
+            let parsed = crate::api::validate_integration_url(dest).map_err(|e| anyhow::anyhow!("Backup destination: {e}"))?;
+            let has_creds = !bcfg.auth_username.trim().is_empty() || !bcfg.auth_secret.trim().is_empty();
+            let local = parsed
+                .host_str()
+                .map(|h| h.trim_matches(['[', ']']))
+                .is_some_and(|h| h == "localhost" || h.parse::<std::net::IpAddr>().is_ok_and(crate::net::is_private));
+            if parsed.scheme() == "http" && has_creds && !local {
+                anyhow::bail!("Use https:// for a backup destination outside your network: plain http would send the password unencrypted");
             }
             let upload_url = if dest.contains('?') {
                 dest.to_string()
@@ -96,7 +110,7 @@ pub async fn run_offsite_backup_once(config: &AppConfig) -> anyhow::Result<Offsi
                 req = req.bearer_auth(bcfg.auth_secret.trim());
             }
 
-            let resp = req.send().await?;
+            let resp = req.send().await.map_err(|e| anyhow::anyhow!(crate::net::error_text(&e)))?;
             if !resp.status().is_success() {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
@@ -105,7 +119,8 @@ pub async fn run_offsite_backup_once(config: &AppConfig) -> anyhow::Result<Offsi
 
             Ok(OffsiteBackupResult {
                 target_type,
-                location: upload_url,
+                // Presigned URLs carry their signature in the query; keep it out of logs.
+                location: crate::net::redact_url(&upload_url),
                 bytes: byte_len,
                 pruned_files: 0,
                 timestamp: now,
@@ -124,6 +139,27 @@ pub async fn run_backup_loop(
 ) {
     ensure_registered(&registry, "offsite_backup");
     let handle = TaskHandle::new(registry, "offsite_backup");
+
+    // Wait until a backup is due instead of making one on every restart.
+    {
+        let cfg = config_mgr.get().await;
+        let interval = chrono::Duration::hours(cfg.offsite_backup.interval_hours.max(1) as i64);
+        if let Ok(Some(last)) = db.last_event_at("offsite_backup", "info") {
+            let due = last + interval;
+            let wait = (due - Utc::now()).to_std().unwrap_or_default();
+            if !wait.is_zero() {
+                handle.tick();
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     loop {
         let cfg = config_mgr.get().await;

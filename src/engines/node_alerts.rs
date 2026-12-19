@@ -22,8 +22,9 @@ use crate::fetcher::FetcherPool;
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(10);
 
 struct Forwarder {
-    /// Identity of the client the task was started for; a rebuilt client gets a fresh task.
-    client_id: usize,
+    /// The client the task was started for. Holding it (not just its address) means a
+    /// rebuilt client can't reuse the address and be mistaken for the old one.
+    client: Arc<dyn fetcher_core::TorrentClientTrait>,
     task: JoinHandle<()>,
 }
 
@@ -54,11 +55,12 @@ pub async fn run_node_alerts_loop(pool: Arc<FetcherPool>, bus: EventBus, handle:
         let mut present = Vec::new();
         for client in pool.get_all_clients() {
             let name = client.node_name().to_string();
-            let client_id = Arc::as_ptr(&client) as *const () as usize;
             present.push(name.clone());
+            // Same client and still running: keep it. A finished task (the feed closed) is
+            // started again.
             if forwarders
                 .get(&name)
-                .is_some_and(|f| f.client_id == client_id)
+                .is_some_and(|f| Arc::ptr_eq(&f.client, &client) && !f.task.is_finished())
             {
                 continue;
             }
@@ -67,7 +69,7 @@ pub async fn run_node_alerts_loop(pool: Arc<FetcherPool>, bus: EventBus, handle:
             };
             let bus = bus.clone();
             let task = tokio::spawn(async move { forward(&mut rx, &bus).await });
-            forwarders.insert(name, Forwarder { client_id, task });
+            forwarders.insert(name, Forwarder { client, task });
         }
         forwarders.retain(|name, _| present.contains(name));
         heartbeat_sleep(&handle, RECONCILE_INTERVAL).await;

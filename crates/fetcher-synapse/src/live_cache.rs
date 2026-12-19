@@ -68,7 +68,8 @@ impl SynapseLiveCache {
 
     /// Looks up a specific torrent by its info-hash.
     pub fn get_torrent(&self, hash: &str) -> Option<TorrentSummary> {
-        self.torrents.read().get(hash).cloned()
+        // Keys are stored lowercase; callers may pass an uppercase hash.
+        self.torrents.read().get(&hash.to_ascii_lowercase()).cloned()
     }
 
     /// Returns the total number of cached torrents.
@@ -92,7 +93,9 @@ async fn run_delta_sync_loop(
             Ok(mut stream) => {
                 info!("Connected to Synapse live delta stream");
                 connected.store(true, Ordering::Release);
-                backoff = Duration::from_secs(1);
+                // The backoff resets only once the stream has actually delivered something, so
+                // a daemon that accepts and immediately drops the stream isn't hammered.
+                let mut received_any = false;
 
                 let mut snapshot_buffer: Vec<TorrentSummary> = Vec::new();
                 let resync_deadline = tokio::time::sleep(PERIODIC_RESYNC_INTERVAL);
@@ -107,6 +110,10 @@ async fn run_delta_sync_loop(
                         }
                         msg = stream.message() => msg,
                     };
+                    if matches!(next, Ok(Some(_))) && !received_any {
+                        received_any = true;
+                        backoff = Duration::from_secs(1);
+                    }
                     match next {
                         Ok(Some(event)) => match event.event {
                             Some(Event::Snapshot(chunk)) => {
@@ -114,14 +121,14 @@ async fn run_delta_sync_loop(
                                 if chunk.is_last_chunk {
                                     let mut map = HashMap::with_capacity(snapshot_buffer.len());
                                     for t in snapshot_buffer.drain(..) {
-                                        map.insert(t.hash.clone(), t);
+                                        map.insert(t.hash.to_ascii_lowercase(), t);
                                     }
                                     *torrents.write() = map;
                                     debug!("Applied full torrent snapshot ({} swarms)", torrents.read().len());
                                 }
                             }
                             Some(Event::Added(t)) => {
-                                torrents.write().insert(t.hash.clone(), t);
+                                torrents.write().insert(t.hash.to_ascii_lowercase(), t);
                             }
                             Some(Event::Updated(delta)) => {
                                 apply_delta(&mut torrents.write(), delta);
@@ -130,7 +137,7 @@ async fn run_delta_sync_loop(
                                 apply_batch(&mut torrents.write(), batch.deltas);
                             }
                             Some(Event::RemovedHash(hash)) => {
-                                torrents.write().remove(&hash);
+                                torrents.write().remove(&hash.to_ascii_lowercase());
                             }
                             None => {}
                         },
@@ -139,11 +146,12 @@ async fn run_delta_sync_loop(
                 }
 
                 if periodic_resync_due {
+                    // Planned: the cache stays valid until the new snapshot replaces it.
                     debug!("Periodic Synapse live-cache resync due; reconnecting for a fresh snapshot");
                 } else {
                     warn!("Synapse delta stream ended, will reconnect");
+                    connected.store(false, Ordering::Release);
                 }
-                connected.store(false, Ordering::Release);
             }
             Err(e) => {
                 connected.store(false, Ordering::Release);
@@ -162,7 +170,10 @@ async fn run_delta_sync_loop(
 }
 
 fn apply_delta(torrents: &mut HashMap<String, TorrentSummary>, delta: TorrentDelta) {
-    if let Some(t) = torrents.get_mut(&delta.hash) {
+    if let Some(t) = torrents.get_mut(&delta.hash.to_ascii_lowercase()) {
+        if let Some(pos) = delta.queue_position {
+            t.queue_position = pos;
+        }
         if let Some(progress) = delta.progress {
             t.progress = progress;
         }

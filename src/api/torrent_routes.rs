@@ -72,7 +72,7 @@ fn default_true() -> bool { true }
     )
 )]
 pub async fn list_torrents(
-    _auth: RequireRead,
+    auth: RequireRead,
     State(pool): State<Arc<FetcherPool>>,
     State(db): State<Database>,
     Query(params): Query<TorrentQueryParams>,
@@ -84,9 +84,13 @@ pub async fn list_torrents(
     );
 
     let grab_map = db.get_arr_grabs_lookup_map();
+    let can_write = auth.0.has_any_scope(&["torrents:write"]);
     for t in &mut torrents {
         if let Some(grab) = Database::match_grab_in_map(&grab_map, &t.hash_string, &t.name) {
             t.arr_grab = Some(grab.clone());
+        }
+        if !can_write {
+            t.redact_trackers();
         }
     }
 
@@ -156,7 +160,7 @@ pub async fn get_bandwidth_history(
     )
 )]
 pub async fn get_torrent(
-    _auth: RequireRead,
+    auth: RequireRead,
     State(pool): State<Arc<FetcherPool>>,
     State(db): State<Database>,
     State(ip_asn_cache): State<crate::ip_asn::IpAsnCache>,
@@ -642,7 +646,7 @@ pub async fn get_torrent(
         }
     }
 
-    Ok(Json(DetailedTorrent {
+    let mut detailed = DetailedTorrent {
         unified,
         comment: raw_torrent.comment.unwrap_or_default(),
         creator: raw_torrent.creator.unwrap_or_default(),
@@ -670,7 +674,13 @@ pub async fn get_torrent(
         }).collect(),
         timeline,
         arr_grab,
-    }))
+    };
+    // Read-only callers see trackers without passkeys and no magnet link (it carries them too).
+    if !auth.0.has_any_scope(&["torrents:write"]) {
+        detailed.unified.redact_trackers();
+        detailed.magnet_link = String::new();
+    }
+    Ok(Json(detailed))
 }
 
 #[utoipa::path(
@@ -911,6 +921,11 @@ pub async fn migrate_torrent(
     State(db): State<Database>,
     Json(payload): Json<MigrateTorrentPayload>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    // Moving a torrent onto the node it's already on would add it again and then (optionally)
+    // remove it together with its data.
+    if payload.source_node == payload.target_node {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "Pick a different node to move the torrent to"}))));
+    }
     let source_client = pool.get_client(&payload.source_node)
         .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": format!("Source node '{}' not found", payload.source_node)}))))?;
     let target_client = pool.get_client(&payload.target_node)
@@ -978,48 +993,49 @@ pub fn infer_tracker_name_from_string(text: &str, qr: &crate::config::QueueRouti
         }
     }
 
-    if lower.contains("broadcasthe") || lower.contains("btn") {
-        "BroadcasTheNet".to_string()
-    } else if lower.contains("passthepopcorn") || lower.contains("ptp") {
-        "PassThePopcorn".to_string()
-    } else if lower.contains("redacted") || lower.contains("red.ch") {
-        "Redacted".to_string()
-    } else if lower.contains("orpheus") || lower.contains("ops") {
-        "Orpheus".to_string()
-    } else if lower.contains("animebytes") || lower.contains("ab") {
-        "AnimeBytes".to_string()
-    } else if lower.contains("gazellegames") || lower.contains("ggn") {
-        "GazelleGames".to_string()
-    } else if lower.contains("bibliotik") {
-        "Bibliotik".to_string()
-    } else if lower.contains("morethantv") || lower.contains("mtv") {
-        "MoreThanTV".to_string()
-    } else if lower.contains("hdbits") {
-        "HDBits".to_string()
-    } else if lower.contains("torrentleech") || lower.contains("tl") {
-        "TorrentLeech".to_string()
-    } else if lower.contains("alpharatio") {
-        "AlphaRatio".to_string()
-    } else if lower.contains("iptorrents") || lower.contains("ipt") {
-        "IPTorrents".to_string()
-    } else if lower.contains("digitalcore") {
-        "DigitalCore".to_string()
-    } else if lower.contains("filelist") {
-        "FileList".to_string()
-    } else if lower.contains("avistaz") {
-        "Avistaz".to_string()
-    } else if lower.contains("cinemaz") {
-        "CinemaZ".to_string()
-    } else if lower.contains("animez") {
-        "AnimeZ".to_string()
-    } else if lower.contains("myspleen") {
-        "MySpleen".to_string()
-    } else if lower.contains("privatehd") {
-        "PrivateHD".to_string()
-    } else if lower.contains("secret-cinema") {
-        "SecretCinema".to_string()
-    } else {
-        "Direct Intake".to_string()
+    // Full names may appear anywhere; short forms ("ab", "tl", "ops") only as whole words,
+    // or "about", "title" and "tops" would name a tracker.
+    let words: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    const TRACKERS: &[(&str, &[&str], &[&str])] = &[
+        ("BroadcasTheNet", &["broadcasthe"], &["btn"]),
+        ("PassThePopcorn", &["passthepopcorn"], &["ptp"]),
+        ("Redacted", &["redacted", "red.ch"], &[]),
+        ("Orpheus", &["orpheus"], &["ops"]),
+        ("AnimeBytes", &["animebytes"], &["ab"]),
+        ("GazelleGames", &["gazellegames"], &["ggn"]),
+        ("Bibliotik", &["bibliotik"], &[]),
+        ("MoreThanTV", &["morethantv"], &["mtv"]),
+        ("HDBits", &["hdbits"], &[]),
+        ("TorrentLeech", &["torrentleech"], &["tl"]),
+        ("AlphaRatio", &["alpharatio"], &[]),
+        ("IPTorrents", &["iptorrents"], &["ipt"]),
+        ("DigitalCore", &["digitalcore"], &[]),
+        ("FileList", &["filelist"], &[]),
+        ("Avistaz", &["avistaz"], &[]),
+        ("CinemaZ", &["cinemaz"], &[]),
+        ("AnimeZ", &["animez"], &[]),
+        ("MySpleen", &["myspleen"], &[]),
+        ("PrivateHD", &["privatehd"], &[]),
+        ("SecretCinema", &["secret-cinema"], &[]),
+    ];
+    for (label, names, short) in TRACKERS {
+        if names.iter().any(|n| lower.contains(n)) || short.iter().any(|a| words.contains(a)) {
+            return label.to_string();
+        }
+    }
+    "Direct Intake".to_string()
+}
+
+#[cfg(test)]
+mod tracker_name_tests {
+    #[test]
+    fn short_forms_need_whole_words() {
+        let qr = crate::config::QueueRoutingConfig::default();
+        let f = |t: &str| super::infer_tracker_name_from_string(t, &qr);
+        assert_eq!(f("All.About.Eve.1950.1080p"), "Direct Intake");
+        assert_eq!(f("Title.S01E01.720p"), "Direct Intake");
+        assert_eq!(f("https://tracker.torrentleech.org/a/announce"), "TorrentLeech");
+        assert_eq!(f("[TL] Some.Release"), "TorrentLeech");
     }
 }
 
@@ -1054,7 +1070,7 @@ async fn find_sonarr_grab(cfg: &crate::config::AppConfig, fetcher: &str, hash: &
 }
 
 async fn find_sonarr_queue_or_history(cfg: &crate::config::AppConfig, primary: &ArrNodeConfig, hash: &str, name: &str) -> Option<SonarrGrabMatch> {
-    let client = reqwest::Client::builder()
+    let client = crate::net::client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .connect_timeout(std::time::Duration::from_secs(5))
         .build()
@@ -1246,7 +1262,7 @@ async fn find_radarr_grab(cfg: &crate::config::AppConfig, fetcher: &str, hash: &
 }
 
 async fn find_radarr_queue_or_history(cfg: &crate::config::AppConfig, primary: &ArrNodeConfig, hash: &str, name: &str) -> Option<RadarrGrabMatch> {
-    let client = reqwest::Client::builder()
+    let client = crate::net::client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .connect_timeout(std::time::Duration::from_secs(5))
         .build()
@@ -1262,66 +1278,101 @@ async fn find_radarr_queue_or_history(cfg: &crate::config::AppConfig, primary: &
     {
         if let Ok(queue_val) = resp.json::<serde_json::Value>().await {
             let records = queue_val.get("records").and_then(|r| r.as_array()).or_else(|| queue_val.as_array());
-            if let Some(recs) = records {
-                for rec in recs {
-                    let dl_id = rec.get("downloadId").and_then(|v| v.as_str()).unwrap_or("");
-                    let title = rec.get("title").and_then(|v| v.as_str()).unwrap_or("");
-                    let matches_hash = !dl_id.is_empty() && dl_id.eq_ignore_ascii_case(hash);
-                    let matches_title = title_matches_release(name, title);
-
-                    if matches_hash || matches_title {
-                        let movie = rec.get("movie");
-                        let movie_title = movie.and_then(|m| m.get("title")).and_then(|v| v.as_str()).unwrap_or(title).to_string();
-                        let year = movie.and_then(|m| m.get("year")).and_then(|v| v.as_i64());
-                        let overview = movie.and_then(|m| m.get("overview")).and_then(|v| v.as_str()).map(|s| s.to_string());
-                        let tmdb_id = movie.and_then(|m| m.get("tmdbId")).and_then(|v| v.as_i64());
-                        let imdb_id = movie.and_then(|m| m.get("imdbId")).and_then(|v| v.as_str()).map(|s| s.to_string());
-                        let movie_id = movie.and_then(|m| m.get("id")).and_then(|v| v.as_i64());
-
-                        let poster = movie.and_then(|m| m.get("images")).and_then(|i| i.as_array()).and_then(|imgs| {
-                            imgs.iter().find(|img| img.get("coverType").and_then(|c| c.as_str()) == Some("poster"))
-                                .and_then(|p| p.get("remoteUrl").or_else(|| p.get("url")))
-                                .and_then(|u| u.as_str())
-                                .map(|s| s.to_string())
-                        });
-
-                        let genres = movie.and_then(|m| m.get("genres")).and_then(|g| g.as_array()).map(|arr| {
-                            arr.iter().filter_map(|g| g.as_str()).collect::<Vec<_>>().join(", ")
-                        });
-
-                        let raw_indexer = rec.get("indexer").and_then(|v| v.as_str()).unwrap_or("");
-                        let indexer = if !raw_indexer.is_empty() && !raw_indexer.eq_ignore_ascii_case("unknown") {
-                            raw_indexer.to_string()
-                        } else {
-                            infer_tracker_name_from_string(title, &cfg.queue_routing)
-                        };
-
-                        let download_client = rec.get("downloadClient").and_then(|v| v.as_str()).map(|s| s.to_string());
-                        let size_bytes = rec.get("size").and_then(|v| v.as_i64());
-                        let quality = rec.get("quality").and_then(|q| q.get("quality")).and_then(|q| q.get("name")).and_then(|n| n.as_str()).map(|s| s.to_string());
-
-                        return Some(RadarrGrabMatch {
-                            movie_title,
-                            year,
-                            overview,
-                            poster_url: poster,
-                            genres,
-                            movie_id,
-                            tmdb_id,
-                            imdb_id,
-                            indexer,
-                            download_client,
-                            release_title: if !title.is_empty() { title.to_string() } else { name.to_string() },
-                            quality,
-                            size_bytes,
-                            raw_json: rec.to_string(),
-                        });
-                    }
+            for rec in records.into_iter().flatten() {
+                if let Some(m) = radarr_match_from_record(cfg, rec, hash, name) {
+                    return Some(m);
                 }
             }
         }
     }
 
+    // Not queued any more (already imported, or removed): the grab is still in Radarr's
+    // history under the torrent's hash.
+    if hash.is_empty() {
+        return None;
+    }
+    let history_url = format!("{}/api/v3/history", base);
+    let resp = client.get(&history_url)
+        .header("X-Api-Key", &primary.api_key)
+        .query(&[("downloadId", hash.to_uppercase().as_str()), ("includeMovie", "true"), ("eventType", "1"), ("pageSize", "10")])
+        .send().await.ok()?;
+    let hist = resp.json::<serde_json::Value>().await.ok()?;
+    let records = hist.get("records").and_then(|r| r.as_array()).or_else(|| hist.as_array())?;
+    for h in records {
+        // Shape a history record like a queue record.
+        let data = h.get("data");
+        let rec = serde_json::json!({
+            "downloadId": h.get("downloadId").cloned().unwrap_or_default(),
+            "title": h.get("sourceTitle").cloned().unwrap_or_default(),
+            "movie": h.get("movie").cloned().unwrap_or_default(),
+            "quality": h.get("quality").cloned().unwrap_or_default(),
+            "indexer": data.and_then(|d| d.get("indexer")).cloned().unwrap_or_default(),
+            "downloadClient": data.and_then(|d| d.get("downloadClient")).cloned().unwrap_or_default(),
+            "size": data.and_then(|d| d.get("size")).and_then(|v| v.as_str()).and_then(|v| v.parse::<i64>().ok()),
+        });
+        if let Some(m) = radarr_match_from_record(cfg, &rec, hash, name) {
+            return Some(m);
+        }
+    }
+    None
+}
+
+/// A Radarr queue record (or a history record shaped like one) turned into grab details, if it
+/// is this torrent.
+fn radarr_match_from_record(cfg: &crate::config::AppConfig, rec: &serde_json::Value, hash: &str, name: &str) -> Option<RadarrGrabMatch> {
+    let dl_id = rec.get("downloadId").and_then(|v| v.as_str()).unwrap_or("");
+    let title = rec.get("title").and_then(|v| v.as_str()).unwrap_or("");
+    let matches_hash = !dl_id.is_empty() && dl_id.eq_ignore_ascii_case(hash);
+    let matches_title = title_matches_release(name, title);
+
+    if matches_hash || matches_title {
+        let movie = rec.get("movie");
+        let movie_title = movie.and_then(|m| m.get("title")).and_then(|v| v.as_str()).unwrap_or(title).to_string();
+        let year = movie.and_then(|m| m.get("year")).and_then(|v| v.as_i64());
+        let overview = movie.and_then(|m| m.get("overview")).and_then(|v| v.as_str()).map(|s| s.to_string());
+        let tmdb_id = movie.and_then(|m| m.get("tmdbId")).and_then(|v| v.as_i64());
+        let imdb_id = movie.and_then(|m| m.get("imdbId")).and_then(|v| v.as_str()).map(|s| s.to_string());
+        let movie_id = movie.and_then(|m| m.get("id")).and_then(|v| v.as_i64());
+
+        let poster = movie.and_then(|m| m.get("images")).and_then(|i| i.as_array()).and_then(|imgs| {
+            imgs.iter().find(|img| img.get("coverType").and_then(|c| c.as_str()) == Some("poster"))
+                .and_then(|p| p.get("remoteUrl").or_else(|| p.get("url")))
+                .and_then(|u| u.as_str())
+                .map(|s| s.to_string())
+        });
+
+        let genres = movie.and_then(|m| m.get("genres")).and_then(|g| g.as_array()).map(|arr| {
+            arr.iter().filter_map(|g| g.as_str()).collect::<Vec<_>>().join(", ")
+        });
+
+        let raw_indexer = rec.get("indexer").and_then(|v| v.as_str()).unwrap_or("");
+        let indexer = if !raw_indexer.is_empty() && !raw_indexer.eq_ignore_ascii_case("unknown") {
+            raw_indexer.to_string()
+        } else {
+            infer_tracker_name_from_string(title, &cfg.queue_routing)
+        };
+
+        let download_client = rec.get("downloadClient").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let size_bytes = rec.get("size").and_then(|v| v.as_i64());
+        let quality = rec.get("quality").and_then(|q| q.get("quality")).and_then(|q| q.get("name")).and_then(|n| n.as_str()).map(|s| s.to_string());
+
+        return Some(RadarrGrabMatch {
+            movie_title,
+            year,
+            overview,
+            poster_url: poster,
+            genres,
+            movie_id,
+            tmdb_id,
+            imdb_id,
+            indexer,
+            download_client,
+            release_title: if !title.is_empty() { title.to_string() } else { name.to_string() },
+            quality,
+            size_bytes,
+            raw_json: rec.to_string(),
+        });
+    }
     None
 }
 
@@ -2408,7 +2459,7 @@ pub async fn update_torrent_metadata(
     )
 )]
 pub async fn export_torrent(
-    _auth: RequireRead,
+    _auth: RequireTorrentsWrite,
     State(pool): State<Arc<FetcherPool>>,
     Path(compound_id): Path<String>,
 ) -> Result<Response, ApiError> {
@@ -2507,8 +2558,13 @@ pub async fn batch_replace_trackers(
     let all_torrents = pool.get_torrents(payload.node.as_deref(), None, None);
     let target_cids = payload.compound_ids.as_ref();
 
-    let old_lower = payload.old_url.trim().to_lowercase();
+    let old_trim = payload.old_url.trim();
+    let old_lower = old_trim.to_lowercase();
     let new_val = payload.new_url.trim();
+    // Empty text matches every tracker and would splice the new text between every character.
+    if old_lower.len() < 3 {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "Enter at least 3 characters of the tracker address to replace"}))));
+    }
 
     let mut replaced_torrents = 0usize;
     let mut unsupported_nodes: Vec<String> = Vec::new();
@@ -2543,7 +2599,7 @@ pub async fn batch_replace_trackers(
             let announce = &ts.announce;
             if announce.to_lowercase().contains(&old_lower) {
                 matched = true;
-                let replaced = announce.replace(&payload.old_url, new_val);
+                let replaced = replace_ignore_ascii_case(announce, old_trim, new_val);
                 new_tracker_lines.push(replaced);
             } else {
                 new_tracker_lines.push(announce.clone());
@@ -2581,4 +2637,34 @@ pub async fn batch_replace_trackers(
         "old_url": payload.old_url,
         "new_url": payload.new_url
     })))
+}
+
+/// Replaces every match of `needle` in `haystack`, ignoring ASCII case (tracker hosts are
+/// case-insensitive; the match test above already ignores case, so the replace has to too).
+fn replace_ignore_ascii_case(haystack: &str, needle: &str, with: &str) -> String {
+    if needle.is_empty() {
+        return haystack.to_string();
+    }
+    let lower_hay = haystack.to_ascii_lowercase();
+    let lower_needle = needle.to_ascii_lowercase();
+    let mut out = String::with_capacity(haystack.len());
+    let mut last = 0;
+    for (i, _) in lower_hay.match_indices(&lower_needle) {
+        out.push_str(&haystack[last..i]);
+        out.push_str(with);
+        last = i + needle.len();
+    }
+    out.push_str(&haystack[last..]);
+    out
+}
+
+#[cfg(test)]
+mod replace_tests {
+    #[test]
+    fn replaces_regardless_of_case() {
+        assert_eq!(
+            super::replace_ignore_ascii_case("https://Tracker.Example.org/a?pk=1", "tracker.example.org", "new.example.net"),
+            "https://new.example.net/a?pk=1"
+        );
+    }
 }

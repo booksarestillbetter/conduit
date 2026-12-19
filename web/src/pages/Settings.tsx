@@ -77,6 +77,7 @@ import { ArrInstances, ARR_APPS, arrSettingsKey, removeArrInstance, type AddArrR
 import { useNodeCapabilities } from '../hooks/useNodeCapabilities';
 import { useServerVersion } from '../hooks/useServerVersion';
 import { AppConfig, ApiTokenRecord, ZoneConfig, ClassifyFileResponse, TransmissionNodeConfig, RemoteSyncFolderMapping, PlexScrobbleRecord, OmbiRequestRecord, NotificationChannel, NotificationTarget, NOTIFICATION_CATEGORIES, TrackerCircuitBreakerConfig, UserRecord } from '../types';
+import { notify } from '../context/ToastContext';
 
 const DEFAULT_TRACKER_CB_CONFIG: TrackerCircuitBreakerConfig = {
   enabled: true,
@@ -276,7 +277,7 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
   const handleTestPlex = async (idx: number, url: string, tokenOverride?: string) => {
     const token = tokenOverride || config?.plex.token || '';
     if (!url || !token) {
-      alert('Plex URL and Token are required.');
+      notify('Plex URL and Token are required.');
       return;
     }
     setTestingPlexIdx(idx);
@@ -298,9 +299,9 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
     setRefreshingPlexIdx(idx);
     try {
       await refreshPlexSections(url, token);
-      alert('Library sections refresh command sent to Plex!');
+      notify('Library sections refresh command sent to Plex!');
     } catch (e: any) {
-      alert(`Refresh failed: ${e.message}`);
+      notify(`Refresh failed: ${e.message}`);
     } finally {
       setRefreshingPlexIdx(null);
     }
@@ -355,7 +356,7 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
     const defaultConnection = server.connections.find((c) => c.local) || server.connections[0];
     const uri = selectedConnectionUri[idx] || defaultConnection?.uri;
     if (!uri) {
-      alert(`No reachable connection found for '${server.name}'.`);
+      notify(`No reachable connection found for '${server.name}'.`);
       return;
     }
     setAddingPlexServerIdx(idx);
@@ -366,7 +367,7 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
       setSavedArr(arrSettingsKey(updated));
       setPlexDiscoveredServers((prev) => prev.filter((_, i) => i !== idx));
     } catch (e: any) {
-      alert(`Failed to add '${server.name}': ${e.message}`);
+      notify(`Failed to add '${server.name}': ${e.message}`);
     } finally {
       setAddingPlexServerIdx(null);
     }
@@ -374,7 +375,7 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
 
   const handleTestTrakt = async () => {
     if (!config?.trakt.client_id) {
-      alert('Trakt Client ID is required.');
+      notify('Trakt Client ID is required.');
       return;
     }
     setTestingTrakt(true);
@@ -391,7 +392,7 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
 
   const handleConnectTrakt = async () => {
     if (!config?.trakt.client_id?.trim()) {
-      alert('Enter your Trakt App Client ID first.');
+      notify('Enter your Trakt App Client ID first.');
       return;
     }
     setTraktStatus(null);
@@ -462,9 +463,9 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
     try {
       await sendPlexWebhookTest();
       await loadScrobbles();
-      alert('Plex test scrobble webhook dispatched and recorded successfully!');
+      notify('Plex test scrobble webhook dispatched and recorded successfully!');
     } catch (e: any) {
-      alert(`Plex webhook test failed: ${e.message}`);
+      notify(`Plex webhook test failed: ${e.message}`);
     } finally {
       setTestingPlexWebhook(false);
     }
@@ -475,9 +476,9 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
     try {
       await sendOmbiWebhookTest();
       await loadOmbiRequests();
-      alert('Ombi test request webhook dispatched and recorded successfully!');
+      notify('Ombi test request webhook dispatched and recorded successfully!');
     } catch (e: any) {
-      alert(`Ombi webhook test failed: ${e.message}`);
+      notify(`Ombi webhook test failed: ${e.message}`);
     } finally {
       setTestingOmbiWebhook(false);
     }
@@ -556,7 +557,7 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
       });
       setClassifyResult(res);
     } catch (e: any) {
-      alert(`Classification simulation failed: ${e.message}`);
+      notify(`Classification simulation failed: ${e.message}`);
     } finally {
       setTestingClassify(false);
     }
@@ -596,10 +597,10 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
         'dht-enabled': daemonSession['dht-enabled'],
         'pex-enabled': daemonSession['pex-enabled'],
       });
-      alert('Fetcher Daemon options applied successfully!');
+      notify('Fetcher Daemon options applied successfully!');
       setEditingDaemonNode(null);
     } catch (e: any) {
-      alert(`Failed to update daemon: ${e.message}`);
+      notify(`Failed to update daemon: ${e.message}`);
     } finally {
       setSavingSession(false);
     }
@@ -629,7 +630,7 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
       a.download = `conduit-backup-${new Date().toISOString().slice(0, 10)}.json`;
       a.click();
     } catch (err: any) {
-      alert(`Backup failed: ${err.message}`);
+      notify(`Backup failed: ${err.message}`);
     }
   };
 
@@ -637,10 +638,10 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
     try {
       const parsed = JSON.parse(restoreBundle);
       await restoreBackup(parsed, restorePass.trim() || undefined);
-      alert('Backup restored successfully!');
+      notify('Backup restored successfully!');
       loadData();
     } catch (err: any) {
-      alert(`Restore failed: ${err.message}`);
+      notify(`Restore failed: ${err.message}`);
     }
   };
 
@@ -662,7 +663,7 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
       const updated = await fetchTokens();
       setTokens(updated);
     } catch (err: any) {
-      alert(`Token creation failed: ${err.message}`);
+      notify(`Token creation failed: ${err.message}`);
     }
   };
 
@@ -970,6 +971,38 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
                   </div>
                 </div>
 
+                {node.client_type !== 'synapse' && (
+                  <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-slate-300">
+                    <label className="flex items-center space-x-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={!!node.use_ssl}
+                        onChange={(e) =>
+                          setConfig({ ...config, nodes: { ...config.nodes, [name]: { ...node, use_ssl: e.target.checked } } })
+                        }
+                        className="rounded border-slate-600 bg-slate-800"
+                      />
+                      <span>Use HTTPS</span>
+                    </label>
+                    {node.use_ssl && (
+                      <label
+                        className="flex items-center space-x-2 cursor-pointer"
+                        title="Turn off only for a self-signed certificate on your own network"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={node.verify_tls !== false}
+                          onChange={(e) =>
+                            setConfig({ ...config, nodes: { ...config.nodes, [name]: { ...node, verify_tls: e.target.checked } } })
+                          }
+                          className="rounded border-slate-600 bg-slate-800"
+                        />
+                        <span>Check the certificate</span>
+                      </label>
+                    )}
+                  </div>
+                )}
+
                 <div className="rounded-xl border border-slate-800/80 bg-slate-800/30 px-3.5 py-2.5 flex items-center justify-between text-xs text-slate-400">
                   <div className="flex items-center space-x-2">
                     <span className="text-brand-400 font-semibold">📁 Queue Routing:</span>
@@ -1235,7 +1268,7 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
                 if (!id) return;
                 const zones = config.zones || [];
                 if (zones.some((z) => z.id === id)) {
-                  alert(`A zone with id '${id}' already exists.`);
+                  notify(`A zone with id '${id}' already exists.`);
                   return;
                 }
                 const name = prompt('Enter a display name (e.g. "4K Library"):', id) || id;
@@ -1544,7 +1577,7 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
                     const cleanId = typeId.trim().toLowerCase();
                     const currentTypes = config.queue_routing?.media_types || [];
                     if (currentTypes.some((t) => t.id === cleanId)) {
-                      alert('Media type ID already exists.');
+                      notify('Media type ID already exists.');
                       return;
                     }
                     const name = prompt('Enter display label (e.g. Japanese Anime):', cleanId) || cleanId;
@@ -2233,7 +2266,7 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
                       type="button"
                       onClick={() => {
                         if (!newMappingWatch.trim() || !newMappingPost.trim()) {
-                          alert('Watch Directory and Post Directory are required');
+                          notify('Watch Directory and Post Directory are required');
                           return;
                         }
                         const newM: RemoteSyncFolderMapping = {
@@ -2369,12 +2402,13 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
                 const host = window.location.origin;
                 const ext = scriptFormat === 'py' ? 'py' : scriptFormat === 'pl' ? 'pl' : 'sh';
                 const authHeader = embedApiKey ? `Bearer ${embedApiKey}` : 'Bearer $CONDUIT_API_KEY';
-                const query = new URLSearchParams({ format: scriptFormat, url: host });
-                if (embedApiKey) query.set('api_key', embedApiKey);
-                if (embedNode) query.set('node', embedNode);
-                if (embedInsecure) query.set('insecure', 'true');
+                // POST with a JSON body, so an embedded key is never part of a URL.
+                const body: Record<string, unknown> = { format: scriptFormat, url: host };
+                if (embedApiKey) body.api_key = embedApiKey;
+                if (embedNode) body.node = embedNode;
+                if (embedInsecure) body.insecure = true;
                 const curlInsecureFlag = embedInsecure ? '-k ' : '';
-                const curlCmd = `curl -sSL ${curlInsecureFlag}-H "Authorization: ${authHeader}" "${host}/api/sync/hook-script?${query.toString()}" -o /opt/transmission/conduit-fetch-hook.${ext} && chmod +x /opt/transmission/conduit-fetch-hook.${ext}`;
+                const curlCmd = `curl -sS ${curlInsecureFlag}-X POST -H "Authorization: ${authHeader}" -H "Content-Type: application/json" -d '${JSON.stringify(body).replace(/'/g, "'\\''")}' "${host}/api/sync/hook-script" -o /opt/transmission/conduit-fetch-hook.${ext} && chmod +x /opt/transmission/conduit-fetch-hook.${ext}`;
 
                 return (
                   <div className="flex items-center space-x-2 rounded-xl border border-slate-800 bg-slate-950 p-2.5 font-mono text-xs text-sky-300">
@@ -4034,7 +4068,7 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
                     const summary = await purgeHistoryNow();
                     setLastPurge(summary);
                   } catch (err: any) {
-                    alert(`Purge failed: ${err.message}`);
+                    notify(`Purge failed: ${err.message}`);
                   } finally {
                     setPurging(false);
                   }
@@ -4226,7 +4260,7 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
                     const updated = await listUsers();
                     setUsersList(updated);
                   } catch (err: any) {
-                    alert(err.message);
+                    notify(err.message);
                   }
                 }}
                 className="rounded-xl bg-brand-600 hover:bg-brand-500 px-4 py-2 text-sm font-semibold text-white"
@@ -4255,7 +4289,7 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
                           const updated = await listUsers();
                           setUsersList(updated);
                         } catch (err: any) {
-                          alert(err.message);
+                          notify(err.message);
                         }
                       }}
                       className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs text-slate-200"
@@ -4274,7 +4308,7 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
                           const updated = await listUsers();
                           setUsersList(updated);
                         } catch (err: any) {
-                          alert(err.message);
+                          notify(err.message);
                         }
                       }}
                       className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-500/15 hover:text-rose-400"
@@ -4595,9 +4629,9 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
                 setOffsiteBackupRunning(true);
                 try {
                   const res = await runOffsiteBackupNow();
-                  alert(`Off-site backup saved to ${res.location} (${res.bytes} bytes)`);
+                  notify(`Off-site backup saved to ${res.location} (${res.bytes} bytes)`);
                 } catch (err: any) {
-                  alert(`Off-site backup failed: ${err.message}`);
+                  notify(`Off-site backup failed: ${err.message}`);
                 } finally {
                   setOffsiteBackupRunning(false);
                 }
@@ -4779,9 +4813,9 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
                         if (!editingDaemonNode) return;
                         try {
                           const res = await updateNodeBlocklist(editingDaemonNode);
-                          alert(`🛡️ ${res.message}`);
+                          notify(`🛡️ ${res.message}`);
                         } catch (err: any) {
-                          alert(`Blocklist update failed: ${err.message}`);
+                          notify(`Blocklist update failed: ${err.message}`);
                         }
                       }}
                       disabled={!can(editingDaemonNode, 'blocklist_update')}

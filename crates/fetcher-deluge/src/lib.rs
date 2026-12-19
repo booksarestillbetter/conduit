@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use fetcher_core::{
     FetcherDriverFactory, FetcherNodeConfig, RetrieverClientType, Torrent, TorrentClientTrait,
-    TorrentFile, TrackerStat,
+    TorrentFile, TorrentPeer, TrackerStat,
 };
 use parking_lot::RwLock;
 use serde_json::{json, Value};
@@ -23,7 +23,7 @@ pub struct DelugeClient {
 impl DelugeClient {
     pub fn new(config: FetcherNodeConfig) -> Self {
         let scheme = if config.use_ssl { "https" } else { "http" };
-        let rpc_url = format!("{}://{}:{}/json", scheme, config.host, config.port);
+        let rpc_url = format!("{}://{}:{}/json", scheme, fetcher_core::url_host(&config.host), config.port);
 
         let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
         if !config.verify_tls {
@@ -58,24 +58,23 @@ impl DelugeClient {
             return Err(anyhow::anyhow!("Deluge auth request failed (HTTP {})", resp.status()));
         }
 
-        for cookie in resp.headers().get_all(reqwest::header::SET_COOKIE) {
-            if let Ok(cookie_str) = cookie.to_str() {
-                if let Some(cookie_val) = cookie_str.split(';').next() {
-                    *self.cookie_session.write() = Some(cookie_val.to_string());
-                    debug!("Authenticated with Deluge node {}", self.config.name);
-                    return Ok(());
-                }
-            }
-        }
-
-        // If no Set-Cookie returned, verify JSON body result
+        // A cookie alone doesn't mean success: Deluge answers {"result": false} for a wrong
+        // password, and a proxy in front may set cookies of its own.
+        let cookie = resp
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|c| c.to_str().ok())
+            .filter_map(|c| c.split(';').next())
+            .find(|c| c.trim_start().starts_with("_session_id="))
+            .map(str::to_string);
         let body: Value = resp.json().await.unwrap_or_default();
-        if body.get("result").and_then(|r| r.as_bool()).unwrap_or(false) {
-            *self.cookie_session.write() = Some("auth_ok".to_string());
-            return Ok(());
+        if !body.get("result").and_then(|r| r.as_bool()).unwrap_or(false) {
+            return Err(anyhow::anyhow!("Deluge authentication rejected: invalid password"));
         }
-
-        Err(anyhow::anyhow!("Deluge authentication rejected: invalid password"))
+        *self.cookie_session.write() = Some(cookie.unwrap_or_else(|| "auth_ok".to_string()));
+        debug!("Authenticated with Deluge node {}", self.config.name);
+        Ok(())
     }
 
     async fn send_rpc(&self, method: &str, params: Value) -> anyhow::Result<Value> {
@@ -120,7 +119,8 @@ impl DelugeClient {
         Err(anyhow::anyhow!("Failed Deluge RPC call after re-authentication"))
     }
 
-    fn map_deluge_to_torrent(&self, hash: &str, obj: &Value, numeric_id: i64) -> Torrent {
+    fn map_deluge_to_torrent(&self, hash: &str, obj: &Value) -> Torrent {
+        let numeric_id = fetcher_core::id_from_hash(hash);
         let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let state = obj.get("state").and_then(|v| v.as_str()).unwrap_or("");
         let progress = obj.get("progress").and_then(|v| v.as_f64()).unwrap_or(0.0) / 100.0;
@@ -166,22 +166,27 @@ impl DelugeClient {
             "Paused" => (0, None),
             "Checking" => (2, None),
             "Queued" => (3, None),
-            "Error" => (16, Some("Deluge reported error state".to_string())),
+            // Deluge's "Error" state is a local problem (disk, files).
+            "Error" => (0, Some("Deluge reported error state".to_string())),
             _ => (0, None),
         };
 
+        // "Announce OK", "Warning: …" or "Error: …" for the tracker in use.
+        let tracker_status = obj.get("tracker_status").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let announce_ok = tracker_status == "Announce OK";
+        let tracker_error = tracker_status.strip_prefix("Error: ").map(str::to_string);
         let mut tracker_stats = Vec::new();
         if let Some(trackers_arr) = obj.get("trackers").and_then(|t| t.as_array()) {
             for tr in trackers_arr {
                 if let Some(url) = tr.get("url").and_then(|u| u.as_str()) {
                     tracker_stats.push(TrackerStat {
                         announce: url.to_string(),
-                        host: url.replace("http://", "").replace("https://", "").split('/').next().unwrap_or(url).to_string(),
+                        host: fetcher_core::tracker_host(url),
                         seeder_count: num_seeds,
                         leecher_count: num_peers,
                         download_count: 0,
-                        last_announce_succeeded: true,
-                        last_announce_result: "Success".to_string(),
+                        last_announce_succeeded: announce_ok,
+                        last_announce_result: tracker_status.clone(),
                         is_backup: false,
                         last_announce_time: None,
                         next_announce_time: None,
@@ -206,11 +211,14 @@ impl DelugeClient {
             percent_done: progress,
             eta,
             eta_idle: None,
-            error: if error_str.is_some() { 1 } else { 0 },
-            error_string: error_str.unwrap_or_default(),
+            // 3 = local error, 2 = tracker error (as Transmission numbers them).
+            error: if error_str.is_some() { 3 } else if tracker_error.is_some() { 2 } else { 0 },
+            error_string: error_str.or(tracker_error).unwrap_or_default(),
             peers_connected: num_seeds + num_peers,
-            peers_sending_to_us: num_peers,
-            peers_getting_from_us: num_seeds,
+            // num_seeds are connected seeds (they send to us); num_peers are connected
+            // non-seeds (we send to them).
+            peers_sending_to_us: num_seeds,
+            peers_getting_from_us: num_peers,
             added_date: time_added,
             done_date: 0,
             download_dir: save_path,
@@ -265,22 +273,23 @@ impl TorrentClientTrait for DelugeClient {
         ];
 
         let result = self.send_rpc("core.get_torrents_status", json!([{}, fields])).await?;
-        let map: HashMap<String, Value> = serde_json::from_value(result).unwrap_or_default();
+        // An answer we can't read is an error, not an empty list: an empty list makes every
+        // torrent look gone.
+        let map: HashMap<String, Value> = serde_json::from_value(result)
+            .map_err(|e| anyhow::anyhow!("Unreadable torrent list from Deluge node {}: {}", self.config.name, e))?;
 
-        let mut torrents = Vec::with_capacity(map.len());
-        for (idx, (hash, obj)) in map.into_iter().enumerate() {
-            torrents.push(self.map_deluge_to_torrent(&hash, &obj, (idx + 1) as i64));
-        }
-
-        Ok(torrents)
+        Ok(map.iter().map(|(hash, obj)| self.map_deluge_to_torrent(hash, obj)).collect())
     }
 
     async fn get_torrent_details(&self, id: i64) -> anyhow::Result<Torrent> {
         let torrents = self.get_torrents(None).await?;
-        torrents
+        let hash = torrents
             .into_iter()
             .find(|t| t.id == id)
-            .ok_or_else(|| anyhow::anyhow!("Torrent id {} not found on node {}", id, self.config.name))
+            .map(|t| t.hash_string)
+            .ok_or_else(|| anyhow::anyhow!("Torrent id {} not found on node {}", id, self.config.name))?;
+        // The list has only summary fields; this adds files and peers.
+        self.get_torrent_details_by_hash(&hash).await
     }
 
     async fn get_torrent_details_by_hash(&self, hash: &str) -> anyhow::Result<Torrent> {
@@ -291,7 +300,11 @@ impl TorrentClientTrait for DelugeClient {
         ];
 
         let result = self.send_rpc("core.get_torrent_status", json!([hash, fields])).await?;
-        Ok(self.map_deluge_to_torrent(hash, &result, 1))
+        let mut torrent = self.map_deluge_to_torrent(hash, &result);
+        if let Some(peers) = result.get("peers").and_then(|p| p.as_array()) {
+            torrent.peers = Some(peers.iter().map(map_deluge_peer).collect());
+        }
+        Ok(torrent)
     }
 
     async fn add_torrent(
@@ -299,15 +312,21 @@ impl TorrentClientTrait for DelugeClient {
         magnet_or_url: Option<&str>,
         metainfo_b64: Option<&str>,
         download_dir: Option<&str>,
-        _paused: bool,
+        paused: bool,
     ) -> anyhow::Result<Value> {
-        let mut opts = json!({});
+        let mut opts = json!({ "add_paused": paused });
         if let Some(dir) = download_dir {
             opts["download_location"] = json!(dir);
         }
 
         if let Some(url) = magnet_or_url {
-            let res = self.send_rpc("core.add_torrent_magnet", json!([url, opts])).await?;
+            // A link to a .torrent file is not a magnet link.
+            let method = if url.trim_start().to_ascii_lowercase().starts_with("magnet:") {
+                "core.add_torrent_magnet"
+            } else {
+                "core.add_torrent_url"
+            };
+            let res = self.send_rpc(method, json!([url, opts])).await?;
             return Ok(json!({ "result": "success", "hash": res }));
         }
 
@@ -536,3 +555,35 @@ impl FetcherDriverFactory for DelugeDriverFactory {
     }
 }
 
+
+/// One entry of Deluge's `peers` status field (`client`, `country`, `ip` "addr:port",
+/// `down_speed`, `up_speed`, `progress` 0–1, `seed`).
+fn map_deluge_peer(p: &Value) -> TorrentPeer {
+    let ip_port = p.get("ip").and_then(|v| v.as_str()).unwrap_or("");
+    let (address, port) = match ip_port.rsplit_once(':') {
+        Some((a, port)) => (a.trim_matches(|c| c == '[' || c == ']').to_string(), port.parse().unwrap_or(0)),
+        None => (ip_port.to_string(), 0),
+    };
+    let down = p.get("down_speed").and_then(|v| v.as_i64()).unwrap_or(0);
+    let up = p.get("up_speed").and_then(|v| v.as_i64()).unwrap_or(0);
+    TorrentPeer {
+        address,
+        client_name: p.get("client").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        client_is_choked: false,
+        client_is_interested: false,
+        flagstr: String::new(),
+        is_downloading_from: down > 0,
+        is_encrypted: false,
+        is_incoming: false,
+        is_uploading_to: up > 0,
+        is_utp: false,
+        peer_is_choked: false,
+        peer_is_interested: false,
+        port,
+        progress: p.get("progress").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        rate_to_client: down,
+        rate_to_peer: up,
+        country_code: p.get("country").and_then(|v| v.as_str()).filter(|c| !c.trim().is_empty()).map(|c| c.trim().to_string()),
+        as_name: None,
+    }
+}

@@ -64,12 +64,41 @@ pub async fn ws_handler(
         .and_then(|t| state.ws_tickets.redeem(t));
 
     match valid_user {
-        Some(_user_id) => ws.on_upgrade(move |socket| handle_socket(socket, state)).into_response(),
+        Some(grant) => ws.on_upgrade(move |socket| handle_socket(socket, state, grant)).into_response(),
         None => (StatusCode::UNAUTHORIZED, "Missing or invalid WebSocket ticket").into_response(),
     }
 }
 
-async fn handle_socket(socket: WebSocket, state: AppState) {
+/// Topics a client may subscribe to. `events` carries the audit and sign-in log, so it's for
+/// admins only.
+const OPEN_TOPICS: &[&str] = &["pipeline", "arr_stats", "platform_health"];
+const ADMIN_TOPICS: &[&str] = &["events"];
+
+fn topic_allowed(topic: &str, grant: &crate::auth::WsGrant) -> bool {
+    OPEN_TOPICS.contains(&topic) || (grant.is_admin && ADMIN_TOPICS.contains(&topic))
+}
+
+/// Whether the session behind a connection is still valid (not signed out, password not
+/// changed, token not revoked).
+async fn session_still_valid(state: &AppState, grant: &crate::auth::WsGrant) -> bool {
+    let db = state.db.clone();
+    let grant = grant.clone();
+    tokio::task::spawn_blocking(move || {
+        if grant.is_api_token {
+            db.api_token_active(&grant.user_id).unwrap_or(true)
+        } else {
+            match db.get_user_by_id(&grant.user_id) {
+                Ok(Some(u)) => u.token_version == grant.token_version,
+                Ok(None) => false,
+                Err(_) => true,
+            }
+        }
+    })
+    .await
+    .unwrap_or(true)
+}
+
+async fn handle_socket(socket: WebSocket, state: AppState, grant: crate::auth::WsGrant) {
     debug!("New WebSocket client connected");
 
     let (mut sender, mut receiver) = socket.split();
@@ -87,8 +116,19 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         }
     }
 
+    let mut recheck = tokio::time::interval(std::time::Duration::from_secs(30));
+    recheck.tick().await;
+
     loop {
         tokio::select! {
+            // 0. End the stream once the session behind it is gone.
+            _ = recheck.tick() => {
+                if !session_still_valid(&state, &grant).await {
+                    let _ = sender.send(Message::Close(None)).await;
+                    break;
+                }
+            }
+
             // 1. Push-on-write/push-on-poll-tick channel events. `telemetry` is forwarded to
             // every connection unconditionally — it's the always-on default stream every client
             // gets whether or not it ever sends a `subscribe` message, unchanged in shape/cadence
@@ -138,7 +178,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                         if let Ok(cmd) = serde_json::from_str::<ClientMessage>(&text) {
                             match cmd {
                                 ClientMessage::Subscribe { topics } => {
-                                    subscribed_topics.extend(topics);
+                                    subscribed_topics.extend(topics.into_iter().filter(|t| topic_allowed(t, &grant)));
                                 }
                                 ClientMessage::Unsubscribe { topics } => {
                                     for t in &topics {

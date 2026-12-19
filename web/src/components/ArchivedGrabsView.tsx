@@ -18,6 +18,7 @@ import {
 import { fetchArrGrabs } from '../services/api';
 import { ArrGrabRecord } from '../types';
 import { GrabHistoryTimeline } from './GrabHistoryTimeline';
+import { arrAppLabel } from '../utils/format';
 
 export interface ArchivedGrabsViewProps {
   // Multi-tenant zone filter (undefined = "All Zones", the unfiltered default).
@@ -227,7 +228,7 @@ export const ArchivedGrabsView: React.FC<ArchivedGrabsViewProps> = ({ zone }) =>
                           isSeries ? 'bg-cyan-500/10 text-cyan-400 border-cyan-500/20' : 'bg-amber-500/10 text-amber-400 border-amber-500/20'
                         }`}>
                           {isSeries ? <Tv className="h-3 w-3" /> : <Film className="h-3 w-3" />}
-                          <span>{isSeries ? 'Sonarr' : 'Radarr'}</span>
+                          <span>{arrAppLabel(g.item_type)}</span>
                         </span>
                       </td>
                       <td className="py-3 px-4">

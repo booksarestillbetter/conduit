@@ -63,8 +63,8 @@ pub async fn send_discord_notification(
         username: config.username.clone(),
         avatar_url: config.avatar_url.clone(),
         embeds: vec![DiscordEmbed {
-            title: title.to_string(),
-            description: message.to_string(),
+            title: clip(title, 256),
+            description: clip(message, 4096),
             color: Some(color_num),
             thumbnail: None,
             image: None,
@@ -75,12 +75,12 @@ pub async fn send_discord_notification(
         }],
     };
 
-    let client = reqwest::Client::builder()
+    let client = crate::net::client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .connect_timeout(std::time::Duration::from_secs(5))
         .build()
         .unwrap_or_default();
-    let resp = client.post(&config.webhook_url).json(&payload).send().await?;
+    let resp = client.post(&config.webhook_url).json(&payload).send().await.map_err(|e| anyhow::anyhow!(crate::net::error_text(&e)))?;
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -112,9 +112,12 @@ pub async fn send_discord_rich_notification(
 
     let dc_fields: Vec<DiscordField> = fields
         .into_iter()
+        // Discord rejects the whole message past these limits.
+        .filter(|(n, v, _)| !n.trim().is_empty() && !v.trim().is_empty())
+        .take(25)
         .map(|(n, v, i)| DiscordField {
-            name: n.to_string(),
-            value: v.to_string(),
+            name: clip(n, 256),
+            value: clip(v, 1024),
             inline: i,
         })
         .collect();
@@ -123,8 +126,8 @@ pub async fn send_discord_rich_notification(
         username: config.username.clone(),
         avatar_url: config.avatar_url.clone(),
         embeds: vec![DiscordEmbed {
-            title: title.to_string(),
-            description: overview.to_string(),
+            title: clip(title, 256),
+            description: clip(overview, 4096),
             color: Some(color_num),
             thumbnail: poster_url.map(|u| DiscordImage { url: u.to_string() }),
             image: None,
@@ -135,12 +138,12 @@ pub async fn send_discord_rich_notification(
         }],
     };
 
-    let client = reqwest::Client::builder()
+    let client = crate::net::client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .connect_timeout(std::time::Duration::from_secs(5))
         .build()
         .unwrap_or_default();
-    let resp = client.post(&config.webhook_url).json(&payload).send().await?;
+    let resp = client.post(&config.webhook_url).json(&payload).send().await.map_err(|e| anyhow::anyhow!(crate::net::error_text(&e)))?;
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -153,3 +156,14 @@ pub async fn send_discord_rich_notification(
     Ok(())
 }
 
+
+/// Shortens `text` to at most `max` characters (Discord counts characters, not bytes),
+/// ending with "…" when cut.
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}

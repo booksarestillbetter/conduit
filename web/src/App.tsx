@@ -14,6 +14,9 @@ import { Login } from './pages/Login';
 // alone is ~3900 lines (the single biggest file in the app) and was previously shipped in the
 // same chunk as the Dashboard landing view every visitor loads first. None of these are needed
 // for first paint.
+// The two largest dialogs load the first time they open.
+const TorrentDetailsModal = React.lazy(() => import('./components/TorrentDetailsModal').then((m) => ({ default: m.TorrentDetailsModal })));
+const ProfileModal = React.lazy(() => import('./components/ProfileModal').then((m) => ({ default: m.ProfileModal })));
 const Settings = React.lazy(() => import('./pages/Settings').then((m) => ({ default: m.Settings })));
 const EventsLog = React.lazy(() => import('./pages/EventsLog').then((m) => ({ default: m.EventsLog })));
 const Docs = React.lazy(() => import('./pages/Docs').then((m) => ({ default: m.Docs })));
@@ -33,7 +36,7 @@ import {
   fetchSetupStatus,
   fetchHealth,
   fetchMe,
-  fetchSettings,
+  fetchUiConfig,
   logout,
   addTorrent,
   executeBulkAction,
@@ -42,9 +45,7 @@ import {
   stopTorrent,
   deleteTorrent,
 } from './services/api';
-import { TorrentDetailsModal } from './components/TorrentDetailsModal';
 import { UniversalSearch } from './components/UniversalSearch';
-import { ProfileModal } from './components/ProfileModal';
 import { ArchivedGrabsView } from './components/ArchivedGrabsView';
 import { useToast } from './context/ToastContext';
 import { UserRecord, ZoneConfig } from './types';
@@ -65,7 +66,7 @@ export const App: React.FC = () => {
   });
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
-  const [trackerFilter, setTrackerFilter] = useState('all');
+  const [trackerFilter, setTrackerFilter] = useState(() => new URLSearchParams(window.location.search).get('tracker') || 'all');
 
   // Multi-tenant "zones" — an opt-in grouping of one Sonarr/Radarr/Lidarr + a subset of
   // Plex/fetcher nodes (e.g. "General Library" vs "4K Library"). Empty when the user
@@ -91,6 +92,10 @@ export const App: React.FC = () => {
       if (params.has('node')) {
         setActiveNode(params.get('node') || 'all');
       }
+      // Links like /fetchers?tracker=host (from the tracker health cards) filter by tracker.
+      if (params.has('tracker')) {
+        setTrackerFilter(params.get('tracker') || 'all');
+      }
     }
   }, []);
 
@@ -101,6 +106,7 @@ export const App: React.FC = () => {
       const params = new URLSearchParams(window.location.search);
       setCurrentRoute(path);
       setActiveNode(params.get('node') || 'all');
+      setTrackerFilter(params.get('tracker') || 'all');
     };
 
     window.addEventListener('popstate', handlePopState);
@@ -116,12 +122,17 @@ export const App: React.FC = () => {
   }, [activeZone, zones]);
 
   // Telemetry & WebSocket Hook
-  const { stats, torrents, statusCounts, pendingFetches, trackerCounts, isConnected, pipelineItems, recentEvents, arrStats, engines } = useTelemetry(activeNode, search, statusFilter, trackerFilter, activeZoneNodeNames);
+  const { stats, torrents, statusCounts, pendingFetches, trackerCounts, isConnected, pipelineItems, recentEvents, arrStats, engines } = useTelemetry(activeNode, search, statusFilter, trackerFilter, activeZoneNodeNames, !!user);
 
   useEffect(() => {
     checkInitialState();
-    fetchSettings().then((cfg) => setZones(cfg.zones || [])).catch((e) => console.error('Failed to load zones:', e));
   }, []);
+
+  // Zones load once someone is signed in (before that the request can only fail).
+  useEffect(() => {
+    if (!user) return;
+    fetchUiConfig().then((cfg) => setZones(cfg.zones || [])).catch((e) => console.error('Failed to load zones:', e));
+  }, [user]);
 
   // Custom dashboard title — read from the unauthenticated /api/health endpoint so it's
   // available on the login/setup screens too, not just once a session exists. Re-fetched on
@@ -200,6 +211,17 @@ export const App: React.FC = () => {
       return next;
     });
   }, []);
+
+  // Bulk actions act only on what's on screen: when the filter or search changes, drop
+  // selected torrents that are no longer listed (or that went away).
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const visible = new Set(torrents.map((t) => t.compound_id));
+      const next = new Set(Array.from(prev).filter((id) => visible.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [torrents]);
 
   const handleSelectAll = (select: boolean) => {
     if (select) {
@@ -381,13 +403,14 @@ export const App: React.FC = () => {
         onOpenUniversalSearch={() => setIsUniversalSearchOpen(true)}
         onOpenProfile={() => setIsProfileModalOpen(true)}
         onNavigateHome={() => navigate('/dashboard')}
-        onNavigateToLogs={() => navigate('/logs')}
+        onNavigateToLogs={user && (user.is_admin || user.role === 'admin') ? () => navigate('/logs') : undefined}
         dashboardTitle={dashboardTitle}
         isConnected={isConnected}
       />
 
       <div className="flex flex-1 overflow-hidden">
         <Sidebar
+          isAdmin={!!user && (user.is_admin || user.role === 'admin')}
           currentRoute={currentRoute}
           onNavigate={navigate}
           activeNode={activeNode}
@@ -468,17 +491,23 @@ export const App: React.FC = () => {
       </div>
 
       {isProfileModalOpen && user && (
-        <ProfileModal
-          user={user}
-          onClose={() => setIsProfileModalOpen(false)}
-          onUserUpdated={(updated) => setUser(updated)}
-        />
+        <React.Suspense fallback={null}>
+          <ProfileModal
+            user={user}
+            onClose={() => setIsProfileModalOpen(false)}
+            onUserUpdated={(updated) => setUser(updated)}
+          />
+        </React.Suspense>
       )}
 
-      <TorrentDetailsModal
-        compoundId={inspectCompoundId}
-        onClose={() => setInspectCompoundId(null)}
-      />
+      {inspectCompoundId && (
+        <React.Suspense fallback={null}>
+          <TorrentDetailsModal
+            compoundId={inspectCompoundId}
+            onClose={() => setInspectCompoundId(null)}
+          />
+        </React.Suspense>
+      )}
 
       <UniversalSearch
         isOpen={isUniversalSearchOpen}

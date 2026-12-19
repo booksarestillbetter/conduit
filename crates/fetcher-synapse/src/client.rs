@@ -10,6 +10,13 @@ use crate::proto::v2::add_torrent_request::Source;
 use crate::proto::v2::synapse_control_client::SynapseControlClient;
 use crate::proto::v2::*;
 
+/// No channel-wide request timeout: it also ended the long-lived subscription streams every
+/// 30 s. Single calls get [`CALL_TIMEOUT`] each, and HTTP/2 keepalives notice a dead daemon.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// High-level client for the Synapse 2.0 BitTorrent Daemon control plane.
 #[derive(Clone)]
 pub struct SynapseClient {
@@ -24,7 +31,10 @@ impl SynapseClient {
         let endpoint_str = endpoint.into();
         let channel = Endpoint::from_shared(endpoint_str.clone())
             .map_err(|e| SynapseClientError::InvalidEndpoint(e.to_string()))?
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(CONNECT_TIMEOUT)
+            .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
+            .keep_alive_timeout(KEEPALIVE_TIMEOUT)
+            .keep_alive_while_idle(true)
             .connect()
             .await?;
 
@@ -41,7 +51,10 @@ impl SynapseClient {
         let endpoint_str = endpoint.into();
         let channel = Endpoint::from_shared(endpoint_str.clone())
             .map_err(|e| SynapseClientError::InvalidEndpoint(e.to_string()))?
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(CONNECT_TIMEOUT)
+            .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
+            .keep_alive_timeout(KEEPALIVE_TIMEOUT)
+            .keep_alive_while_idle(true)
             .connect_lazy();
 
         let inner = SynapseControlClient::new(channel);
@@ -79,8 +92,15 @@ impl SynapseClient {
         self.auth_token.as_deref()
     }
 
-    /// Attaches bearer authentication metadata if an auth token is configured.
+    /// A single call: auth metadata plus a deadline.
     fn request<T>(&self, message: T) -> Request<T> {
+        let mut req = self.stream_request(message);
+        req.set_timeout(CALL_TIMEOUT);
+        req
+    }
+
+    /// A subscription: auth metadata only, as the stream is meant to stay open.
+    fn stream_request<T>(&self, message: T) -> Request<T> {
         let mut req = Request::new(message);
         if let Some(ref token) = self.auth_token {
             let header_val = format!("Bearer {token}");
@@ -236,7 +256,7 @@ impl SynapseClient {
 
     /// Queries global session statistics (rates, bytes, swarm counts).
     pub async fn get_session_stats(&self) -> Result<SessionStatsUpdate> {
-        let req = self.request(SessionStatsRequest {});
+        let req = self.stream_request(SessionStatsRequest {});
         let resp = self.inner.clone().get_session_stats(req).await?;
         Ok(resp.into_inner())
     }
@@ -313,7 +333,7 @@ impl SynapseClient {
         chunk_size: u32,
         flush_window_ms: u32,
     ) -> Result<tonic::Streaming<TorrentListEvent>> {
-        let req = self.request(SubscribeTorrentsRequest {
+        let req = self.stream_request(SubscribeTorrentsRequest {
             chunk_size,
             flush_window_ms,
         });
@@ -327,7 +347,7 @@ impl SynapseClient {
         hash: &str,
         refresh_interval_ms: u32,
     ) -> Result<tonic::Streaming<TorrentDetailEvent>> {
-        let req = self.request(TorrentDetailRequest {
+        let req = self.stream_request(TorrentDetailRequest {
             hash: hash.to_string(),
             refresh_interval_ms,
         });
@@ -341,7 +361,7 @@ impl SynapseClient {
         &self,
         info_hash: Option<&str>,
     ) -> Result<tonic::Streaming<AlertEvent>> {
-        let req = self.request(SubscribeAlertsRequest {
+        let req = self.stream_request(SubscribeAlertsRequest {
             info_hash: info_hash.map(str::to_string),
         });
         let resp = self.inner.clone().subscribe_alerts(req).await?;
@@ -350,7 +370,7 @@ impl SynapseClient {
 
     /// Subscribes to periodic global session stats telemetry.
     pub async fn subscribe_session_stats(&self) -> Result<tonic::Streaming<SessionStatsUpdate>> {
-        let req = self.request(SessionStatsRequest {});
+        let req = self.stream_request(SessionStatsRequest {});
         let resp = self.inner.clone().subscribe_session_stats(req).await?;
         Ok(resp.into_inner())
     }

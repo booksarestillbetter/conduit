@@ -17,7 +17,7 @@ class NodesScreen extends StatelessWidget {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Retriever Nodes & Health'),
+        title: const Text('Fetchers & Health'),
       ),
       body: RefreshIndicator(
         color: ConduitColors.brandLight,
@@ -58,7 +58,7 @@ class NodesScreen extends StatelessWidget {
                 child: Padding(
                   padding: EdgeInsets.all(24),
                   child: Text(
-                    'No Retriever daemons connected',
+                    'No fetchers connected',
                     style: TextStyle(color: ConduitColors.textMuted),
                   ),
                 ),

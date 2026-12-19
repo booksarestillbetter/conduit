@@ -15,24 +15,64 @@ use walkdir::WalkDir;
 /// `target.exists()` "already synced" check to be fooled by.
 pub const ALLOWED_SYNC_EXECUTABLES: &[&str] = &["cp", "rsync", "ln", "mv", "rclone"];
 
-/// Validates that `cmd` invokes an allowlisted file-transfer binary (no arbitrary shell/commands).
+/// Checks that `cmd` is one of the allowed copy programs, named on its own (not as a path), with
+/// only flags that copy, link or report. Anything else — a path to some other program that happens
+/// to be called `cp`, a positional argument, or a flag that runs another command (`rsync -e`,
+/// `--rsh`, `--rsync-path`, rclone's `--config`) — is refused. Conduit adds `--` and the two paths
+/// itself, so the command never takes paths of its own.
 pub fn validate_sync_cmd(cmd: &str) -> Result<(), String> {
-    let Some(exe) = cmd.split_whitespace().next() else {
+    validate_copy_command(cmd, ALLOWED_SYNC_EXECUTABLES)
+}
+
+/// The rules behind [`validate_sync_cmd`], with the allowed programs as a parameter so the
+/// copy2queue `post_cmd` (which may not use rclone) can share them.
+pub fn validate_copy_command(cmd: &str, allowed: &[&str]) -> Result<(), String> {
+    let mut parts = cmd.split_whitespace();
+    let Some(bin) = parts.next() else {
         return Ok(());
     };
-    let bin = Path::new(exe)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(exe);
-    if ALLOWED_SYNC_EXECUTABLES.contains(&bin) {
-        Ok(())
-    } else {
-        Err(format!(
-            "Disallowed file_sync.sync_cmd executable '{}'; allowed: {}",
-            bin,
-            ALLOWED_SYNC_EXECUTABLES.join(", ")
-        ))
+    if bin.contains('/') || bin.contains('\\') {
+        return Err(format!("Name the program on its own ('{}'), not a path to it", Path::new(bin).file_name().and_then(|s| s.to_str()).unwrap_or(bin)));
     }
+    if !allowed.contains(&bin) {
+        return Err(format!("'{}' isn't an allowed copy program; use one of: {}", bin, allowed.join(", ")));
+    }
+    let (short, long): (&str, &[&str]) = match bin {
+        "cp" => ("alrRvpfnuPdHx", &["archive", "link", "recursive", "verbose", "force", "no-clobber", "update", "preserve", "preserve=*", "reflink", "reflink=*", "sparse=*", "no-dereference", "one-file-system"]),
+        "ln" => ("sfvnrT", &["symbolic", "force", "verbose", "relative", "no-dereference"]),
+        "mv" => ("fvnu", &["force", "verbose", "no-clobber", "update"]),
+        "rsync" => ("avrlptgoDHhPzucWxSAXiqI", &["archive", "verbose", "recursive", "links", "hard-links", "perms", "times", "group", "owner", "devices", "specials", "partial", "progress", "inplace", "whole-file", "checksum", "human-readable", "compress", "no-compress", "size-only", "update", "mkpath", "one-file-system", "sparse", "acls", "xattrs", "itemize-changes", "quiet", "ignore-times", "append-verify", "info=*", "chmod=*", "bwlimit=*"]),
+        "rclone" => ("vPq", &["verbose", "progress", "quiet", "fast-list", "ignore-existing", "no-traverse", "checksum", "size-only", "update", "transfers=*", "checkers=*", "bwlimit=*", "stats=*", "stats-one-line", "log-level=*"]),
+        _ => ("", &[]),
+    };
+    let mut first = true;
+    for arg in parts {
+        // rclone's first word after the program is its subcommand.
+        if bin == "rclone" && first {
+            first = false;
+            if ["copy", "copyto", "move", "moveto"].contains(&arg) {
+                continue;
+            }
+            return Err(format!("rclone '{}' isn't allowed; use copy, copyto, move or moveto", arg));
+        }
+        first = false;
+        if let Some(name) = arg.strip_prefix("--") {
+            let ok = long.iter().any(|pat| match pat.strip_suffix('*') {
+                Some(prefix) => name.starts_with(prefix) && name.len() > prefix.len(),
+                None => name == *pat,
+            });
+            if !ok {
+                return Err(format!("The {} option '{}' isn't allowed here", bin, arg));
+            }
+        } else if let Some(letters) = arg.strip_prefix('-') {
+            if letters.is_empty() || !letters.chars().all(|c| short.contains(c)) {
+                return Err(format!("The {} option '{}' isn't allowed here", bin, arg));
+            }
+        } else {
+            return Err(format!("'{}' isn't allowed: give only options, Conduit adds the paths", arg));
+        }
+    }
+    Ok(())
 }
 
 fn is_native_hardlink_cmd(cmd: &str) -> bool {
@@ -110,6 +150,11 @@ pub async fn sync_path_native(src: &Path, staging_dest: &Path) -> std::io::Resul
                     continue;
                 }
                 let target = dest_owned.join(rel);
+                // A symlink inside a download could point anywhere on the host; copying through
+                // it would put that file in the queue. Skip links.
+                if entry.path_is_symlink() || entry.file_type().is_symlink() {
+                    continue;
+                }
                 if entry.file_type().is_dir() {
                     std::fs::create_dir_all(&target)?;
                 } else {
@@ -139,6 +184,7 @@ async fn run_sync_command(
     let cmd_parts: Vec<&str> = cmd.split_whitespace().collect();
     let status = Command::new(cmd_parts[0])
         .args(&cmd_parts[1..])
+        .arg("--")
         .arg(src)
         .arg(staging_dest)
         .status()
@@ -315,6 +361,7 @@ async fn sync_mapping_directory(
             let staging_dest = staging_path_for(&target_dest);
             let status = if mapping.delete_source_after_move {
                 Command::new("mv")
+                    .arg("--")
                     .arg(file_path)
                     .arg(&staging_dest)
                     .status()
@@ -459,38 +506,155 @@ async fn sync_directory_files(
 async fn clean_staging_queues(node_cfg: &crate::config::FetcherNodeConfig, max_age_days: u64) {
     let pre_dirs = [&node_cfg.tv_pre, &node_cfg.movie_pre, &node_cfg.music_pre];
     for dir in pre_dirs.into_iter().flatten() {
-        let trimmed = dir.trim_matches('/');
-        // Prevent dangerous root-level deletes
-        if trimmed.len() < 3 || dir == "/" || dir == "/root" || dir == "/etc" || dir == "/usr" || dir == "/bin" {
-            continue;
-        }
-        let path = Path::new(dir);
-        if path.exists() && path.is_dir() {
-            let max_age_str = format!("+{}", max_age_days);
-            let _ = Command::new("find")
-                .arg(path)
-                .args(["-mindepth", "1", "-mtime", &max_age_str, "-not", "-name", ".*", "-exec", "rm", "-rf", "{}", ";"])
-                .status()
-                .await;
+        let dir = PathBuf::from(dir);
+        let max_age = std::time::Duration::from_secs(max_age_days.saturating_mul(86_400));
+        match tokio::task::spawn_blocking(move || prune_old_files(&dir, max_age)).await {
+            Ok(Ok(n)) if n > 0 => info!("Staging cleanup removed {} old file(s)", n),
+            Ok(Err(e)) => warn!("Staging cleanup skipped: {}", e),
+            _ => {}
         }
     }
 }
 
+/// Directories that must never be cleaned, whatever the config says.
+const PROTECTED_DIRS: &[&str] = &["/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/media", "/mnt", "/opt", "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var", "/data", "/store", "/Users", "/Volumes", "/System", "/Library"];
+
+/// Deletes files older than `max_age` under `root`, then directories left empty. Hidden entries
+/// (`.something`, such as sync tool state) are left alone, symlinks are removed as links and never
+/// followed, and a directory is removed only when nothing newer is left inside it. The old
+/// `find -mtime … -exec rm -rf` went by a directory's own age and could take newer files with it.
+pub(crate) fn prune_old_files(root: &Path, max_age: std::time::Duration) -> std::io::Result<usize> {
+    let canon = root.canonicalize()?;
+    if canon.components().count() < 3 || PROTECTED_DIRS.iter().any(|p| canon == Path::new(p)) {
+        return Err(std::io::Error::other(format!("refusing to clean {}", canon.display())));
+    }
+    let cutoff = std::time::SystemTime::now().checked_sub(max_age).unwrap_or(std::time::UNIX_EPOCH);
+    let mut removed = 0usize;
+    // Directories we emptied this run: removing their files bumped their mtime, so they'd
+    // otherwise wait another full period.
+    let mut emptied: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    // Walk top-down so hidden folders are skipped whole (`filter_entry` with `contents_first`
+    // skips the wrong directory: rejecting `.sync` after its contents dropped the rest of its
+    // parent too, depending on directory order). Then go through the list backwards, so
+    // files come before the folders holding them.
+    let entries: Vec<walkdir::DirEntry> = WalkDir::new(&canon)
+        .min_depth(1)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .flatten()
+        .collect();
+    for entry in entries.into_iter().rev() {
+        let ft = entry.file_type();
+        if ft.is_dir() {
+            // Only empty directories go, and only if they're old too.
+            let old = emptied.contains(entry.path())
+                || entry.metadata().ok().and_then(|m| m.modified().ok()).is_some_and(|t| t < cutoff);
+            if old && std::fs::remove_dir(entry.path()).is_ok() {
+                removed += 1;
+                if let Some(p) = entry.path().parent() {
+                    emptied.insert(p.to_path_buf());
+                }
+            }
+        } else {
+            let old = entry.metadata().ok().and_then(|m| m.modified().ok()).is_some_and(|t| t < cutoff);
+            if old && std::fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+                if let Some(p) = entry.path().parent() {
+                    emptied.insert(p.to_path_buf());
+                }
+            }
+        }
+    }
+    Ok(removed)
+}
+
 pub async fn refresh_plex_sections(plex_url: &str, token: &str) -> anyhow::Result<()> {
-    let client = reqwest::Client::builder()
+    let client = crate::net::client_builder()
         .timeout(Duration::from_secs(10))
         .connect_timeout(Duration::from_secs(5))
         .build()
         .unwrap_or_default();
-    let url = format!("{}/library/sections/all/refresh?X-Plex-Token={}", plex_url.trim_end_matches('/'), token);
-    let _ = client.get(&url).send().await?;
+    crate::api::validate_integration_url(plex_url).map_err(|e| anyhow::anyhow!("Plex URL: {e}"))?;
+    // The token goes in a header, not the URL, so it stays out of access logs.
+    let url = format!("{}/library/sections/all/refresh", plex_url.trim_end_matches('/'));
+    let _ = client
+        .get(&url)
+        .header("X-Plex-Token", token)
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!(crate::net::error_text(&e)))?;
     info!("Triggered Plex library sections refresh at {}", plex_url);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn common_existing_commands_still_pass() {
+        // Commands real installs already use must keep saving after the stricter checks.
+        for cmd in ["cp -al", "cp -av", "cp -a", "rsync -a"] {
+            assert!(super::validate_sync_cmd(cmd).is_ok(), "sync: {cmd}");
+        }
+        for cmd in ["cp -al", "cp -av", "cp -a", "ln", "rsync -a", "mv"] {
+            assert!(super::validate_copy_command(cmd, &["cp", "ln", "rsync", "mv"]).is_ok(), "copy: {cmd}");
+        }
+    }
+
     use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("conduit-{tag}-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn copy_commands_are_checked() {
+        for ok in ["cp -al", "cp -av", "cp --reflink=auto -a", "rsync -avP --partial", "ln -s", "mv -f", "rclone copy --transfers=4", ""] {
+            assert!(validate_sync_cmd(ok).is_ok(), "{ok}");
+        }
+        for bad in ["./bin/cp -a", "sh -c", "rsync -e x", "rsync --rsh=x", "rsync -ae", "rsync --rsync-path=x", "cp -a extra", "rclone --config=x copy", "rclone serve", "cp --target-directory=x", "cp -S"] {
+            assert!(validate_sync_cmd(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn prune_keeps_new_files_and_hidden_entries() {
+        let root = scratch("prune");
+        let stage = root.join("stage");
+        let old_dir = stage.join("Old.Show.S01");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::write(old_dir.join("old.mkv"), b"x").unwrap();
+        std::fs::write(old_dir.join("new.mkv"), b"x").unwrap();
+        std::fs::create_dir_all(stage.join(".sync")).unwrap();
+        std::fs::write(stage.join(".sync").join("state"), b"x").unwrap();
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(8 * 86_400);
+        std::fs::File::options().write(true).open(old_dir.join("old.mkv")).unwrap().set_modified(long_ago).unwrap();
+        std::fs::File::options().write(true).open(stage.join(".sync").join("state")).unwrap().set_modified(long_ago).unwrap();
+
+        let week = Duration::from_secs(7 * 86_400);
+        assert_eq!(prune_old_files(&stage, week).unwrap(), 1);
+        assert!(!old_dir.join("old.mkv").exists());
+        assert!(old_dir.join("new.mkv").exists(), "a newer file in an old folder must stay");
+        assert!(stage.join(".sync").join("state").exists(), "hidden entries are left alone");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_copy_skips_symlinks() {
+        let root = scratch("link");
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.mkv"), b"x").unwrap();
+        std::fs::write(root.join("outside.txt"), b"x").unwrap();
+        std::os::unix::fs::symlink(root.join("outside.txt"), src.join("linked.txt")).unwrap();
+        sync_path_native(&src, &root.join("dst")).await.unwrap();
+        assert!(root.join("dst").join("a.mkv").exists());
+        assert!(!root.join("dst").join("linked.txt").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn test_is_native_hardlink_cmd() {

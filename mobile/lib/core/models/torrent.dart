@@ -250,7 +250,8 @@ class Torrent {
   bool get isSeeding => status == 'seeding' || status == 'seed_wait';
   bool get isPaused => status == 'stopped' || status == 'paused';
   bool get hasError => (errorString != null && errorString!.isNotEmpty) || status == 'error';
-  bool get isComplete => progress >= 1.0 || downloadedBytes >= totalSize;
+  // A magnet link with no metadata yet has size 0; that isn't "complete".
+  bool get isComplete => totalSize > 0 && (progress >= 1.0 || downloadedBytes >= totalSize);
 
   String get displayTitle => (arrGrab != null && arrGrab!.title.isNotEmpty) ? arrGrab!.title : name;
   String? get posterUrl => arrGrab?.posterUrl;

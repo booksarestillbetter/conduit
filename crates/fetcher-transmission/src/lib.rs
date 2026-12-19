@@ -69,6 +69,9 @@ pub struct TransmissionClient {
     session_id: Arc<RwLock<Option<String>>>,
     url: String,
     list_cache: Arc<Mutex<ListCache>>,
+    /// One full-refresh step at a time: two overlapping calls could each take or start a
+    /// sweep and overwrite the other's progress.
+    scan_turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -97,7 +100,7 @@ impl TransmissionClient {
         } else {
             format!("/{}", config.rpc_path)
         };
-        let url = format!("{}://{}:{}{}", scheme, config.host, config.port, rpc_path);
+        let url = format!("{}://{}:{}{}", scheme, fetcher_core::url_host(&config.host), config.port, rpc_path);
 
         let mut builder = reqwest::Client::builder().timeout(RPC_TIMEOUT);
         if !config.verify_tls {
@@ -111,6 +114,7 @@ impl TransmissionClient {
             session_id: Arc::new(RwLock::new(None)),
             url,
             list_cache: Arc::new(Mutex::new(ListCache::default())),
+            scan_turn: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -284,6 +288,7 @@ impl TransmissionClient {
         // comments) and merges it straight into the mirror before returning, so a big
         // library's sweep never blocks the caller from seeing fresher data until the whole
         // thing finishes -- each poll tick's worth of progress lands immediately.
+        let _turn = self.scan_turn.lock().await;
         let existing_scan = self.list_cache.lock().full_scan.take();
         let mut scan = match existing_scan {
             Some(s) => s,
@@ -538,7 +543,8 @@ impl TransmissionClient {
 
     pub async fn test_port(&self) -> anyhow::Result<bool> {
         let res = self.send_rpc("port-test", None).await?;
-        Ok(res["port-is-open"].as_bool().unwrap_or(false))
+        // "port-is-open" in the classic RPC, "port_is_open" in Transmission 4.1's newer names.
+        Ok(res["port-is-open"].as_bool().or_else(|| res["port_is_open"].as_bool()).unwrap_or(false))
     }
 }
 
@@ -579,10 +585,13 @@ impl TorrentClientTrait for TransmissionAdapter {
 
     async fn get_torrent_details_by_hash(&self, hash: &str) -> anyhow::Result<Torrent> {
         let torrents = self.inner.get_torrents(None).await?;
-        torrents
+        let id = torrents
             .into_iter()
             .find(|t| t.hash_string.eq_ignore_ascii_case(hash))
-            .ok_or_else(|| anyhow::anyhow!("Torrent with hash {} not found on node {}", hash, self.inner.node_name()))
+            .map(|t| t.id)
+            .ok_or_else(|| anyhow::anyhow!("Torrent with hash {} not found on node {}", hash, self.inner.node_name()))?;
+        // The list has only summary fields; the details call adds files, peers and trackers.
+        self.inner.get_torrent_details(id).await
     }
 
     async fn add_torrent(

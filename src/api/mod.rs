@@ -8,6 +8,7 @@ pub mod op_error;
 pub mod openapi;
 pub mod poster_routes;
 pub mod search_routes;
+pub mod security;
 pub mod plex_oauth_routes;
 pub mod settings_routes;
 pub mod stats_routes;
@@ -93,6 +94,7 @@ pub fn build_api_router(state: AppState) -> Router {
 
         // Settings & Backups
         .route("/api/settings", get(settings_routes::get_settings).put(settings_routes::update_settings))
+        .route("/api/ui/bootstrap", get(settings_routes::ui_bootstrap))
         .route("/api/settings/backup", post(settings_routes::export_backup))
         .route("/api/settings/backup/offsite", post(settings_routes::run_offsite_backup_now))
         .route("/api/settings/restore", post(settings_routes::restore_backup))
@@ -164,7 +166,7 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/api/sync/trackers", get(sync_routes::get_tracker_mappings).post(sync_routes::save_tracker_mappings))
         .route("/api/sync/media-types", get(sync_routes::get_media_types).post(sync_routes::save_media_types))
         .route("/api/nodes/{name}/media-overrides", put(sync_routes::update_node_media_overrides))
-        .route("/api/sync/hook-script", get(sync_routes::get_hook_script))
+        .route("/api/sync/hook-script", get(sync_routes::get_hook_script).post(sync_routes::post_hook_script))
 
         // Events & Health
         .route("/api/events", get(sync_routes::get_events))
@@ -190,6 +192,8 @@ pub fn build_api_router(state: AppState) -> Router {
         // Realtime WebSocket
         .route("/api/ws", get(ws::ws_handler))
 
+        .layer(axum::middleware::from_fn(security::webhook_rate_limit))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), security::docs_access))
         .with_state(state)
 }
 
@@ -199,7 +203,7 @@ static SHARED_HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::Onc
 /// Callers can override the default 15s timeout per request with `.timeout(...)`.
 pub fn shared_http_client() -> &'static reqwest::Client {
     SHARED_HTTP_CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
+        crate::net::client_builder()
             // Some services (Trakt, for one) refuse requests that don't say who is asking.
             .user_agent(concat!("Conduit/", env!("CARGO_PKG_VERSION")))
             .timeout(std::time::Duration::from_secs(15))
@@ -225,11 +229,8 @@ pub fn validate_integration_url(raw: &str) -> Result<reqwest::Url, &'static str>
     }
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
-        let blocked = match ip {
-            std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
-            std::net::IpAddr::V6(v6) => v6.is_unicast_link_local() || v6.is_unspecified(),
-        };
-        if blocked {
+        // Also catches IPv4-mapped IPv6 forms such as [::ffff:169.254.169.254].
+        if crate::net::is_never_allowed(ip) {
             return Err("Link-local and unspecified IP addresses are not allowed");
         }
     }

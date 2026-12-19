@@ -206,7 +206,7 @@ pub struct NotifyDownloadPayload {
     )
 )]
 pub async fn get_events(
-    _auth: RequireRead,
+    _auth: RequireAdmin,
     State(db): State<Database>,
     Query(params): Query<EventQueryParams>,
 ) -> Result<Json<Vec<EventLogRecord>>, StatusCode> {
@@ -243,8 +243,35 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     if pat.is_empty() || text.is_empty() {
         return false;
     }
-    let p_clean = pat.trim_matches('*').to_lowercase();
-    text.to_lowercase().contains(&p_clean)
+    // Unanchored, case-insensitive: the pieces between `*`s must appear in order. (Before, an
+    // inner `*` had to appear literally.) Patterns without an inner `*` match as before.
+    let text = text.to_lowercase();
+    let pat = pat.to_lowercase();
+    let pieces: Vec<&str> = pat.split('*').filter(|p| !p.is_empty()).collect();
+    if pieces.is_empty() {
+        return false;
+    }
+    let mut pos = 0;
+    for piece in pieces {
+        match text[pos..].find(piece) {
+            Some(i) => pos += i + piece.len(),
+            None => return false,
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod wildcard_tests {
+    use super::wildcard_match;
+    #[test]
+    fn inner_stars_match_anything() {
+        assert!(wildcard_match("*2160p*", "Movie.2021.2160p.WEB"));
+        assert!(wildcard_match("show*s01", "Show.Name.S01E02"));
+        assert!(!wildcard_match("s01*show", "Show.Name.S01E02"));
+        assert!(wildcard_match("tracker.example", "https://tracker.example/announce"));
+        assert!(!wildcard_match("***", "x") && !wildcard_match("", "x"));
+    }
 }
 
 fn extract_tracker_host(raw: &str) -> String {
@@ -755,7 +782,7 @@ pub async fn update_node_media_overrides(
     }
 }
 
-#[derive(Debug, Deserialize, IntoParams)]
+#[derive(Debug, Deserialize, IntoParams, ToSchema)]
 pub struct HookScriptQueryParams {
     /// Script format: "sh" | "bash" | "py" | "pl" (default: "sh")
     pub format: Option<String>,
@@ -786,13 +813,68 @@ pub async fn get_hook_script(
     State(config_mgr): State<ConfigManager>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+    // A key in the URL ends up in proxy logs and shell history; take it only in a POST body.
+    if params.api_key.as_deref().is_some_and(|k| !k.is_empty()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Send api_key with POST /api/sync/hook-script (JSON body), not in the URL."})),
+        )
+            .into_response();
+    }
+    render_hook_script(params, &config_mgr).await
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/sync/hook-script",
+    tag = "File Staging",
+    summary = "Generate Fetcher Done-Hook Script with an embedded key",
+    description = "Same as the GET form, but takes its options as a JSON body so an embedded `api_key` never appears in a URL.",
+    request_body = HookScriptQueryParams,
+    responses(
+        (status = 200, description = "Generated executable hook script", body = String),
+        (status = 400, description = "An option contains characters that aren't allowed")
+    )
+)]
+pub async fn post_hook_script(
+    _auth: RequireRead,
+    State(config_mgr): State<ConfigManager>,
+    Json(params): Json<HookScriptQueryParams>,
+) -> axum::response::Response {
+    render_hook_script(params, &config_mgr).await
+}
+
+/// Checks a value that gets written into a generated script. Only plain characters are allowed,
+/// so nothing can break out of the script's quotes in any of the three languages.
+fn hook_value_ok(value: &str, extra: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+}
+
+async fn render_hook_script(params: HookScriptQueryParams, config_mgr: &ConfigManager) -> axum::response::Response {
+    use axum::response::IntoResponse;
     let config = config_mgr.get().await;
+    let bad = |what: &str| {
+        (StatusCode::BAD_REQUEST, Json(json!({"error": format!("The {what} contains characters that can't go in a script")}))).into_response()
+    };
 
     let base_url = params.url.unwrap_or_else(|| {
         format!("http://{}:{}", config.system.bind_addr, config.system.port)
     });
+    let url_ok = reqwest::Url::parse(&base_url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+        && hook_value_ok(&base_url, ":/.-_[]%~");
+    if !url_ok {
+        return bad("Conduit URL");
+    }
     let default_node = params.node.unwrap_or_else(|| "Transmission".to_string());
+    if !hook_value_ok(&default_node, " ._-()") {
+        return bad("node name");
+    }
     let api_key = params.api_key.unwrap_or_default();
+    if !api_key.is_empty() && !hook_value_ok(&api_key, "._-") {
+        return bad("API key");
+    }
     let insecure_default = if params.insecure.unwrap_or(false) { "1" } else { "0" };
     let format = params.format.unwrap_or_else(|| "sh".to_string()).to_lowercase();
 
@@ -938,13 +1020,30 @@ def main():
         print(f"  [TRACE] {{step}}")
 
     # 2. Execute Staging Copy / Hardlink
+    # The torrent name must be a plain name inside the download folder.
+    if os.path.isabs(torrent_name) or ".." in torrent_name.replace("\\", "/").split("/"):
+        print(f"[ERROR] Refusing unsafe torrent name: {{torrent_name!r}}", file=sys.stderr)
+        sys.exit(1)
     os.makedirs(target_dir, exist_ok=True)
     source_path = os.path.join(download_dir, torrent_name) if download_dir else torrent_name
 
     import shlex
     cmd_parts = shlex.split(post_cmd) if post_cmd else ["cp", "-av"]
+    # Only plain copy/link programs with options; anything else falls back to cp -av.
+    def _safe(parts):
+        if not parts or parts[0] not in ("cp", "ln", "rsync", "mv"):
+            return False
+        for a in parts[1:]:
+            if not a.startswith("-") or a.startswith(("--rsh", "--rsync-path", "--remote-option")):
+                return False
+            if parts[0] == "rsync" and not a.startswith("--") and ("e" in a or "M" in a):
+                return False
+        return True
+    if not _safe(cmd_parts):
+        print(f"[WARN] Ignoring unsafe copy command {{post_cmd!r}}; using cp -av", file=sys.stderr)
+        cmd_parts = ["cp", "-av"]
     exec_target = target_dir.rstrip("/") + "/"
-    exec_args = cmd_parts + [source_path, exec_target]
+    exec_args = cmd_parts + ["--", source_path, exec_target]
     print(f"[EXEC] {{' '.join(shlex.quote(a) for a in exec_args)}}")
     ret = subprocess.call(exec_args, shell=False)
 
@@ -1111,14 +1210,29 @@ if ($resp->{{success}}) {{
 print "[CLASSIFIED] Media: $media_type -> Queue: $queue -> Target: $target_dir\n";
 
 # 2. Execute Staging Copy
+# The torrent name must be a plain name inside the download folder.
+if ($torrent_name =~ m{{^/}} || grep {{ $_ eq ".." }} split(m{{/}}, $torrent_name)) {{
+    print STDERR "[ERROR] Refusing unsafe torrent name: $torrent_name\n";
+    exit 1;
+}}
 make_path($target_dir) unless -d $target_dir;
 my $source_path = $download_dir ? "$download_dir/$torrent_name" : $torrent_name;
 
 my @cmd_parts = split(/\s+/, $post_cmd || "cp -av");
+# Only plain copy/link programs with options; anything else falls back to cp -av.
+my $safe = ($cmd_parts[0] // "") =~ /^(cp|ln|rsync|mv)$/;
+for my $a (@cmd_parts[1 .. $#cmd_parts]) {{
+    $safe = 0 if $a !~ /^-/ || $a =~ /^--(rsh|rsync-path|remote-option)/;
+    $safe = 0 if $cmd_parts[0] eq "rsync" && $a !~ /^--/ && $a =~ /[eM]/;
+}}
+unless ($safe) {{
+    print STDERR "[WARN] Ignoring unsafe copy command '$post_cmd'; using cp -av\n";
+    @cmd_parts = ("cp", "-av");
+}}
 my $target_dest = $target_dir;
 $target_dest =~ s{{/+$}}{{}};
 $target_dest .= "/";
-my @full_cmd = (@cmd_parts, $source_path, $target_dest);
+my @full_cmd = (@cmd_parts, "--", $source_path, $target_dest);
 print "[EXEC] " . join(" ", map {{ qq("$_") }} @full_cmd) . "\n";
 system(@full_cmd);
 
@@ -1263,7 +1377,7 @@ if [ -n "$CONDUIT_API_KEY" ]; then
 fi
 
 HTTP_CODE=0
-RESPONSE=$(curl -sSL $CURL_INSECURE_FLAG --max-time 10 -w "\n%{{http_code}}" -X POST "$CONDUIT_URL/api/sync/classify" \
+RESPONSE=$(curl -sS --proto =http,https $CURL_INSECURE_FLAG --max-time 10 -w "\n%{{http_code}}" -X POST "$CONDUIT_URL/api/sync/classify" \
     -H "Content-Type: application/json" \
     ${{AUTH_HEADER:+-H "$AUTH_HEADER"}} \
     ${{API_KEY_HEADER:+-H "$API_KEY_HEADER"}} \
@@ -1335,17 +1449,48 @@ fi
 
 POST_CMD="${{POST_CMD:-cp -av}}"
 
+# Only plain copy/link programs with options; anything else falls back to cp -av.
+set -f
+set -- $POST_CMD
+SAFE=1
+case "$1" in cp|ln|rsync|mv) ;; *) SAFE=0 ;; esac
+PROG="$1"
+shift
+for a in "$@"; do
+    case "$a" in
+        --rsh*|--rsync-path*|--remote-option*) SAFE=0 ;;
+        --*) ;;
+        -*) if [ "$PROG" = "rsync" ]; then case "$a" in *e*|*M*) SAFE=0 ;; esac; fi ;;
+        *) SAFE=0 ;;
+    esac
+done
+set +f
+if [ "$SAFE" != "1" ]; then
+    echo "[WARN] Ignoring unsafe copy command '$POST_CMD'; using cp -av" >&2
+    POST_CMD="cp -av"
+fi
+
 echo "[CLASSIFIED] Media: $MEDIA_TYPE -> Queue: $QUEUE -> Target: $TARGET_DIR"
 
 # 2. Ensure Target Directory Exists & Execute Staging Command
+# The torrent name must be a plain name inside the download folder.
+case "/$NAME/" in
+    */../*) echo "[ERROR] Refusing unsafe torrent name: $NAME" >&2; exit 1 ;;
+esac
+case "$NAME" in
+    /*) echo "[ERROR] Refusing unsafe torrent name: $NAME" >&2; exit 1 ;;
+esac
 mkdir -p "$TARGET_DIR"
 SOURCE_PATH="$NAME"
 if [ -n "$DIR" ]; then
     SOURCE_PATH="$DIR/$NAME"
 fi
 
-echo "[EXEC] $POST_CMD \"$SOURCE_PATH\" \"$TARGET_DIR/\""
-$POST_CMD "$SOURCE_PATH" "$TARGET_DIR/" || echo "[WARN] Copy command failed" >&2
+echo "[EXEC] $POST_CMD -- \"$SOURCE_PATH\" \"$TARGET_DIR/\""
+set -f
+# shellcheck disable=SC2086 # POST_CMD is split into program + options on purpose (checked above)
+$POST_CMD -- "$SOURCE_PATH" "$TARGET_DIR/" || echo "[WARN] Copy command failed" >&2
+set +f
 
 # 3. Notify Conduit of Successful Staging
 SOURCE_PATH_ESC=$(escape_json "$SOURCE_PATH")
@@ -1375,7 +1520,7 @@ if [ "$CONDUIT_DEBUG" = "1" ] || [ "$CONDUIT_DEBUG" = "true" ]; then
     echo "[DEBUG] Notification Payload: $NOTIFY_PAYLOAD" >&2
 fi
 
-NOTIFY_RESP=$(curl -sSL $CURL_INSECURE_FLAG --max-time 5 -w "\n%{{http_code}}" -X POST "$CONDUIT_URL/api/sync/notify-download" \
+NOTIFY_RESP=$(curl -sS --proto =http,https $CURL_INSECURE_FLAG --max-time 5 -w "\n%{{http_code}}" -X POST "$CONDUIT_URL/api/sync/notify-download" \
     -H "Content-Type: application/json" \
     ${{AUTH_HEADER:+-H "$AUTH_HEADER"}} \
     ${{API_KEY_HEADER:+-H "$API_KEY_HEADER"}} \
@@ -1424,4 +1569,20 @@ pub async fn health_check(State(config_mgr): State<ConfigManager>) -> Json<serde
         "version": env!("CARGO_PKG_VERSION"),
         "greeting": "ruff ruff"
     }))
+}
+
+#[cfg(test)]
+mod hook_script_tests {
+    use super::hook_value_ok;
+
+    #[test]
+    fn script_values_are_plain() {
+        assert!(hook_value_ok("http://conduit.example.com:4242", ":/.-_[]%~"));
+        assert!(hook_value_ok("Kennel 4K", " ._-()"));
+        assert!(hook_value_ok("cnd_abc-123", "._-"));
+        for bad in ["x\"; rm", "a$(b)", "a`b`", "x\ny", "@x", "a'b", "a\\b"] {
+            assert!(!hook_value_ok(bad, " ._-()"), "{bad}");
+            assert!(!hook_value_ok(bad, ":/.-_[]%~"), "{bad}");
+        }
+    }
 }

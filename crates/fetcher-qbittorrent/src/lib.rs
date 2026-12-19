@@ -70,7 +70,7 @@ struct QbitTorrentItem {
 impl QBittorrentClient {
     pub fn new(config: FetcherNodeConfig) -> Self {
         let scheme = if config.use_ssl { "https" } else { "http" };
-        let base_url = format!("{}://{}:{}", scheme, config.host, config.port);
+        let base_url = format!("{}://{}:{}", scheme, fetcher_core::url_host(&config.host), config.port);
 
         let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
         if !config.verify_tls {
@@ -188,33 +188,45 @@ impl QBittorrentClient {
         Err(anyhow::anyhow!("Failed POST request to qBittorrent after re-authentication"))
     }
 
-    async fn send_api_multipart(&self, endpoint: &str, form: reqwest::multipart::Form) -> anyhow::Result<reqwest::Response> {
+    /// `make_form` builds the form afresh for each try: a form can't be sent twice, and an
+    /// expired session (403) needs a second try after signing in again, as for plain posts.
+    async fn send_api_multipart(&self, endpoint: &str, make_form: impl Fn() -> anyhow::Result<reqwest::multipart::Form>) -> anyhow::Result<reqwest::Response> {
         self.ensure_authenticated().await?;
         let url = format!("{}{}", self.base_url, endpoint);
 
-        let mut req = self.http.post(&url);
-        if let Some(ref sid) = *self.cookie_sid.read() {
-            if sid != "auth_ok" {
-                req = req.header(reqwest::header::COOKIE, format!("SID={}", sid));
+        for attempt in 0..2 {
+            let mut req = self.http.post(&url);
+            if let Some(ref sid) = *self.cookie_sid.read() {
+                if sid != "auth_ok" {
+                    req = req.header(reqwest::header::COOKIE, format!("SID={}", sid));
+                }
             }
+            let resp = req.multipart(make_form()?).send().await?;
+            if resp.status().as_u16() == 403 && attempt == 0 {
+                *self.cookie_sid.write() = None;
+                self.ensure_authenticated().await?;
+                continue;
+            }
+            if !resp.status().is_success() {
+                return Err(anyhow::anyhow!("qBittorrent API Multipart error ({}) HTTP {}", endpoint, resp.status()));
+            }
+            return Ok(resp);
         }
-
-        let resp = req.multipart(form).send().await?;
-        if !resp.status().is_success() {
-            return Err(anyhow::anyhow!("qBittorrent API Multipart error ({}) HTTP {}", endpoint, resp.status()));
-        }
-        Ok(resp)
+        Err(anyhow::anyhow!("Failed multipart request to qBittorrent after re-authentication"))
     }
 
-    fn map_qbit_to_torrent(&self, q: QbitTorrentItem, numeric_id: i64) -> Torrent {
+    fn map_qbit_to_torrent(&self, q: QbitTorrentItem) -> Torrent {
+        let numeric_id = fetcher_core::id_from_hash(&q.hash);
         let (status_code, error_str) = match q.state.as_str() {
             "downloading" | "stalledDL" | "forcedDL" => (4, None),
             "uploading" | "stalledUP" | "forcedUP" => (6, None),
-            "pausedDL" | "pausedUP" => (0, None),
+            // qBittorrent 5 renamed "paused" to "stopped".
+            "pausedDL" | "pausedUP" | "stoppedDL" | "stoppedUP" => (0, None),
             "checkingDL" | "checkingUP" | "checkingResumeData" => (2, None),
             "queuedDL" => (3, None),
             "queuedUP" => (5, None),
-            "error" | "missingFiles" => (16, Some("qBittorrent report: error or missing files".to_string())),
+            // Local problems (disk, missing files): reported as errors, never acted on.
+            "error" | "missingFiles" => (0, Some("qBittorrent reports an error or missing files".to_string())),
             _ => (0, None),
         };
 
@@ -222,12 +234,13 @@ impl QBittorrentClient {
         if !q.tracker.is_empty() {
             tracker_stats.push(TrackerStat {
                 announce: q.tracker.clone(),
-                host: q.tracker.replace("http://", "").replace("https://", "").split('/').next().unwrap_or(&q.tracker).to_string(),
+                host: fetcher_core::tracker_host(&q.tracker),
                 seeder_count: q.num_seeds,
                 leecher_count: q.num_leechs,
                 download_count: 0,
-                last_announce_succeeded: true,
-                last_announce_result: "Success".to_string(),
+                // The torrent list doesn't say how the last announce went.
+                last_announce_succeeded: false,
+                last_announce_result: String::new(),
                 is_backup: false,
                 last_announce_time: None,
                 next_announce_time: None,
@@ -252,11 +265,13 @@ impl QBittorrentClient {
             percent_done: q.progress,
             eta: q.eta,
             eta_idle: None,
-            error: if error_str.is_some() { 1 } else { 0 },
+            error: if error_str.is_some() { 3 } else { 0 },
             error_string: error_str.unwrap_or_default(),
             peers_connected: q.num_seeds + q.num_leechs,
-            peers_sending_to_us: q.num_leechs,
-            peers_getting_from_us: q.num_seeds,
+            // num_seeds are the seeds we're connected to (they send to us); num_leechs are the
+            // peers still downloading (we send to them).
+            peers_sending_to_us: q.num_seeds,
+            peers_getting_from_us: q.num_leechs,
             added_date: q.added_on,
             done_date: q.completion_on,
             download_dir: q.save_path,
@@ -304,14 +319,14 @@ impl TorrentClientTrait for QBittorrentClient {
 
     async fn get_torrents(&self, _ids: Option<Vec<i64>>) -> anyhow::Result<Vec<Torrent>> {
         let resp = self.send_api_get("/api/v2/torrents/info", &[]).await?;
-        let items: Vec<QbitTorrentItem> = resp.json().await.unwrap_or_default();
+        // An answer we can't read is an error, not an empty list: an empty list makes every
+        // torrent look gone.
+        let items: Vec<QbitTorrentItem> = resp
+            .json()
+            .await
+            .map_err(|e| anyhow::anyhow!("Unreadable torrent list from qBittorrent node {}: {}", self.config.name, e))?;
 
-        let mut torrents = Vec::with_capacity(items.len());
-        for (idx, item) in items.into_iter().enumerate() {
-            torrents.push(self.map_qbit_to_torrent(item, (idx + 1) as i64));
-        }
-
-        Ok(torrents)
+        Ok(items.into_iter().map(|item| self.map_qbit_to_torrent(item)).collect())
     }
 
     async fn get_torrent_details(&self, id: i64) -> anyhow::Result<Torrent> {
@@ -336,7 +351,7 @@ impl TorrentClientTrait for QBittorrentClient {
         let items: Vec<QbitTorrentItem> = resp.json().await.unwrap_or_default();
         let item = items.into_iter().next().ok_or_else(|| anyhow::anyhow!("Torrent {} not found", hash))?;
 
-        let mut torrent = self.map_qbit_to_torrent(item, 1);
+        let mut torrent = self.map_qbit_to_torrent(item);
 
         // Fetch detailed files list
         if let Ok(files_resp) = files_res {
@@ -423,19 +438,22 @@ impl TorrentClientTrait for QBittorrentClient {
             let torrent_bytes = base64::engine::general_purpose::STANDARD.decode(meta_b64)
                 .map_err(|e| anyhow::anyhow!("Failed to decode base64 metainfo: {}", e))?;
 
-            let part = reqwest::multipart::Part::bytes(torrent_bytes)
-                .file_name("release.torrent")
-                .mime_str("application/x-bittorrent")?;
+            let make_form = || -> anyhow::Result<reqwest::multipart::Form> {
+                let part = reqwest::multipart::Part::bytes(torrent_bytes.clone())
+                    .file_name("release.torrent")
+                    .mime_str("application/x-bittorrent")?;
+                // "paused" before qBittorrent 5, "stopped" from 5 on; each ignores the other.
+                let mut form = reqwest::multipart::Form::new()
+                    .part("torrents", part)
+                    .text("paused", paused_str.to_string())
+                    .text("stopped", paused_str.to_string());
+                if let Some(dir) = download_dir {
+                    form = form.text("savepath", dir.to_string());
+                }
+                Ok(form)
+            };
 
-            let mut form = reqwest::multipart::Form::new()
-                .part("torrents", part)
-                .text("paused", paused_str.to_string());
-
-            if let Some(dir) = download_dir {
-                form = form.text("savepath", dir.to_string());
-            }
-
-            let resp = self.send_api_multipart("/api/v2/torrents/add", form).await?;
+            let resp = self.send_api_multipart("/api/v2/torrents/add", make_form).await?;
             let text = resp.text().await.unwrap_or_default();
             return Ok(json!({ "result": "success", "message": text }));
         }
@@ -448,6 +466,7 @@ impl TorrentClientTrait for QBittorrentClient {
             params.push(("savepath", dir));
         }
         params.push(("paused", paused_str));
+        params.push(("stopped", paused_str));
 
         let resp = self.send_api_post("/api/v2/torrents/add", &params).await?;
         let text = resp.text().await.unwrap_or_default();
@@ -565,9 +584,31 @@ impl TorrentClientTrait for QBittorrentClient {
         Ok(())
     }
 
-    async fn rename_path(&self, id: i64, _path: &str, new_name: &str) -> anyhow::Result<Value> {
+    /// Renames the file or folder at `path` (relative to the torrent) to `new_name`, like
+    /// Transmission's `torrent-rename-path`. An empty path, or the torrent's own name, renames
+    /// the torrent itself (and its top folder, when it has one).
+    async fn rename_path(&self, id: i64, path: &str, new_name: &str) -> anyhow::Result<Value> {
         let torrent = self.get_torrent_details(id).await?;
-        self.send_api_post("/api/v2/torrents/rename", &[("hash", &torrent.hash_string), ("name", new_name)]).await?;
+        let hash = torrent.hash_string.clone();
+        let path = path.trim_matches('/');
+        if path.is_empty() || path == torrent.name {
+            self.send_api_post("/api/v2/torrents/rename", &[("hash", &hash), ("name", new_name)]).await?;
+            if !path.is_empty() {
+                // Single-file torrents have no folder; that failure is expected.
+                let _ = self
+                    .send_api_post("/api/v2/torrents/renameFolder", &[("hash", &hash), ("oldPath", path), ("newPath", new_name)])
+                    .await;
+            }
+            return Ok(json!({ "result": "success" }));
+        }
+        let new_path = match path.rsplit_once('/') {
+            Some((parent, _)) => format!("{parent}/{new_name}"),
+            None => new_name.to_string(),
+        };
+        let params = [("hash", hash.as_str()), ("oldPath", path), ("newPath", new_path.as_str())];
+        if self.send_api_post("/api/v2/torrents/renameFile", &params).await.is_err() {
+            self.send_api_post("/api/v2/torrents/renameFolder", &params).await?;
+        }
         Ok(json!({ "result": "success" }))
     }
 

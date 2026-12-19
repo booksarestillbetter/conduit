@@ -70,21 +70,50 @@ fn extract_plex_json(headers: &HeaderMap, body_bytes: &[u8]) -> Option<serde_jso
 }
 
 fn urlencoding_decode(s: &str) -> String {
-    let mut result = String::new();
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '%' {
-            let hex: String = chars.by_ref().take(2).collect();
-            if let Ok(byte) = u8::from_str_radix(&hex, 16) {
-                result.push(byte as char);
+    // Decode to bytes first: "%C3%A9" is one UTF-8 character, not two Latin-1 ones.
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                match std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    Some(b) => {
+                        out.push(b);
+                        i += 3;
+                    }
+                    None => {
+                        out.push(b'%');
+                        i += 1;
+                    }
+                }
             }
-        } else if c == '+' {
-            result.push(' ');
-        } else {
-            result.push(c);
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
         }
     }
-    result
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod urldecode_tests {
+    #[test]
+    fn utf8_is_kept() {
+        assert_eq!(super::urlencoding_decode("Am%C3%A9lie+%282001%29"), "Amélie (2001)");
+        assert_eq!(super::urlencoding_decode("100%"), "100%");
+    }
+}
+
+#[derive(Debug, serde::Deserialize, utoipa::IntoParams)]
+pub struct PlexInboundQuery {
+    /// The webhook secret, when `plex.webhook_secret` is set.
+    pub secret: Option<String>,
 }
 
 #[utoipa::path(
@@ -103,11 +132,19 @@ pub async fn plex_inbound(
     State(config_mgr): State<ConfigManager>,
     State(db): State<Database>,
     headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<PlexInboundQuery>,
     body: axum::body::Bytes,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let config = config_mgr.get().await;
-    if !crate::api::arr_routes::verify_webhook_secret_headers(&headers, Some(&config.plex.token), &["x-plex-token", "x-webhook-secret"]) {
-        return Err((StatusCode::UNAUTHORIZED, Json(json!({"status": "error", "message": "Invalid Plex webhook token"}))));
+    // Plex can't add headers to its webhooks, so the secret may come in the address instead.
+    // (The Plex account token was checked here before, which Plex could never send.)
+    if let Some(expected) = config.plex.webhook_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let from_query = q.secret.as_deref().is_some_and(|got| {
+            subtle::ConstantTimeEq::ct_eq(got.trim().as_bytes(), expected.as_bytes()).into()
+        });
+        if !from_query && !crate::api::arr_routes::verify_webhook_secret_headers(&headers, Some(expected), &["x-webhook-secret"]) {
+            return Err((StatusCode::UNAUTHORIZED, Json(json!({"status": "error", "message": "Invalid Plex webhook secret"}))));
+        }
     }
 
     let payload = extract_plex_json(&headers, &body).ok_or_else(|| {
@@ -579,44 +616,50 @@ pub async fn ombi_inbound(
             // Also ensure an initial grab record exists or is updated with this post_id so Arr grabs inherit it seamlessly
             let grab_id = format!("ombi_{}", req_id_clone);
             let existing_grab = db_clone.find_arr_grab_by_ids_or_title(crate::db::ZoneScope::Any, if crate::db::canonical_item_type(&mtype_str) == "movie" { crate::db::GrabKind::Movie } else { crate::db::GrabKind::SeriesLevel }, None, None, imdb_id_clone.as_deref(), tmdb_id, tvdb_id, Some(&title_clone)).ok().flatten();
-            let grab_rec = ArrGrabRecord {
-                id: existing_grab.as_ref().map(|g| g.id.clone()).unwrap_or(grab_id),
-                scene_name: title_clone.clone(),
-                release_title: title_clone.clone(),
-                event_type: "OmbiRequest".to_string(),
-                item_type: crate::db::canonical_item_type(&mtype_str),
-                series_id: None,
-                movie_id: None,
-                artist_id: None,
-                album_id: None,
-                zone_id: None,
-                season_number: None,
-                episode_numbers: None,
-                episode_ids: None,
-                indexer: None,
-                download_client: None,
-                download_id: None,
-                status: existing_grab.as_ref().map(|g| g.status.clone()).unwrap_or_else(|| "requested".to_string()),
-                re_searched: false,
-                re_search_count: 0,
-                title: Some(title_clone.clone()),
-                year: year.map(|y| y as i64),
-                overview: overview_clone,
-                poster_url: poster_url_clone,
-                genres: None,
-                quality: None,
-                size_bytes: None,
-                imdb_id: imdb_id_clone,
-                tmdb_id,
-                tvdb_id,
-                runtime_mins: None,
-                rating: None,
-                mattermost_post_id: Some(post_id.clone()),
-                payload_json: payload_str,
-                created_at: existing_grab.as_ref().map(|g| g.created_at).unwrap_or_else(Utc::now),
-                updated_at: Utc::now(),
-            };
-            let _ = db_clone.save_arr_grab(&grab_rec);
+            // A record Sonarr/Radarr already filled in keeps its release, IDs and payload:
+            // the request only links its notification card and fills gaps.
+            if let Some(existing) = existing_grab.as_ref().filter(|g| g.event_type != "OmbiRequest") {
+                let _ = db_clone.attach_request_card(&existing.id, post_id, poster_url_clone.as_deref(), overview_clone.as_deref());
+            } else {
+                let grab_rec = ArrGrabRecord {
+                    id: existing_grab.as_ref().map(|g| g.id.clone()).unwrap_or(grab_id),
+                    scene_name: title_clone.clone(),
+                    release_title: title_clone.clone(),
+                    event_type: "OmbiRequest".to_string(),
+                    item_type: crate::db::canonical_item_type(&mtype_str),
+                    series_id: None,
+                    movie_id: None,
+                    artist_id: None,
+                    album_id: None,
+                    zone_id: None,
+                    season_number: None,
+                    episode_numbers: None,
+                    episode_ids: None,
+                    indexer: None,
+                    download_client: None,
+                    download_id: None,
+                    status: existing_grab.as_ref().map(|g| g.status.clone()).unwrap_or_else(|| "requested".to_string()),
+                    re_searched: false,
+                    re_search_count: 0,
+                    title: Some(title_clone.clone()),
+                    year: year.map(|y| y as i64),
+                    overview: overview_clone,
+                    poster_url: poster_url_clone,
+                    genres: None,
+                    quality: None,
+                    size_bytes: None,
+                    imdb_id: imdb_id_clone,
+                    tmdb_id,
+                    tvdb_id,
+                    runtime_mins: None,
+                    rating: None,
+                    mattermost_post_id: Some(post_id.clone()),
+                    payload_json: payload_str,
+                    created_at: existing_grab.as_ref().map(|g| g.created_at).unwrap_or_else(Utc::now),
+                    updated_at: Utc::now(),
+                };
+                let _ = db_clone.save_arr_grab(&grab_rec);
+            }
 
             // If updating an existing card for approved/available, thread a comment
             if event_type_clone.eq_ignore_ascii_case("requestapproved") || event_type_clone.eq_ignore_ascii_case("requestavailable") {

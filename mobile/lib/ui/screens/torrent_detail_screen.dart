@@ -10,6 +10,7 @@ import '../../core/utils/formatters.dart';
 import '../../providers/torrents_provider.dart';
 import '../widgets/status_badge.dart';
 import '../widgets/piece_map_grid.dart';
+import '../widgets/poster_image.dart';
 
 class TorrentDetailScreen extends StatefulWidget {
   final String compoundId;
@@ -75,7 +76,7 @@ class _TorrentDetailScreenState extends State<TorrentDetailScreen> with SingleTi
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    'Are you sure you want to remove "${_torrent?.name ?? "this torrent"}" from ${_torrent?.node ?? "Retriever"}?',
+                    'Are you sure you want to remove "${_torrent?.name ?? "this torrent"}" from ${_torrent?.node ?? "the fetcher"}?',
                     style: const TextStyle(color: ConduitColors.textSecondary, fontSize: 13),
                   ),
                   const SizedBox(height: 16),
@@ -242,7 +243,7 @@ class _TorrentDetailScreenState extends State<TorrentDetailScreen> with SingleTi
                 if (hasPoster)
                   ClipRRect(
                     borderRadius: BorderRadius.circular(8),
-                    child: Image.network(
+                    child: PosterImage(
                       grab.posterUrl!,
                       width: 56,
                       height: 84,

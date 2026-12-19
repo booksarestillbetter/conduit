@@ -36,7 +36,7 @@ pub async fn send_generic_webhook(
         })
     };
 
-    let client = reqwest::Client::builder()
+    let client = crate::net::client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .connect_timeout(std::time::Duration::from_secs(5))
         .build()
@@ -47,7 +47,7 @@ pub async fn send_generic_webhook(
         req = req.header("X-Conduit-Secret", secret);
     }
 
-    let resp = req.send().await?;
+    let resp = req.send().await.map_err(|e| anyhow::anyhow!(crate::net::error_text(&e)))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();

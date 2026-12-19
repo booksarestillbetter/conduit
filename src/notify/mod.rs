@@ -28,10 +28,10 @@ fn categorize_event(event_type: &str) -> &'static str {
             || t.ends_with(".added") || t.starts_with("ombi.") || t == "torrent.enriched" => "grab",
         t if t.starts_with("sync.download") || t.starts_with("download.staged") || t.contains("download") || t == "torrent.started" || t == "torrent.restarted" => "download",
         t if t.starts_with("torrent.replaced") || t.starts_with("pipeline.researched") || t == "torrent.error_fixed" || t.ends_with(".delete") || t == "torrent.deleted" || t == "torrent.removed" => "replacement",
-        t if t.starts_with("health.") || t.ends_with(".health") || t.ends_with(".update") => "health",
+        t if t.starts_with("health.") || t.ends_with(".health") || t.ends_with(".update") || t == "tracker_circuit_breaker" || t == "system" => "health",
         t if t.starts_with("torrent.error") || t.starts_with("error") || t.ends_with(".manual") || t.starts_with("plex.admin") => "error",
         t if t.starts_with("space.") => "autopurge",
-        t if t.starts_with("arr.sync") || t.starts_with("plex.refresh") || t.starts_with("trakt.sync") || t.ends_with(".rename") || t == "torrent.location_changed" => "sync",
+        t if t.starts_with("sync.") || t.starts_with("arr.sync") || t.starts_with("plex.refresh") || t.starts_with("trakt.sync") || t.ends_with(".rename") || t == "torrent.location_changed" => "sync",
         t if t.starts_with("scrobble") || t.starts_with("plex.scrobble") || t.starts_with("media.scrobble") || t.starts_with("media.rate") => "scrobble",
         _ => "error",
     }
@@ -109,6 +109,8 @@ impl NotificationManager {
         }
     }
 
+    /// Sends in the background: a slow or retrying target must not hold up the webhook or
+    /// engine that raised the event (Arr apps time out and retry their webhooks).
     #[allow(clippy::too_many_arguments)]
     pub async fn dispatch_rich(
         config: &NotificationConfig,
@@ -120,18 +122,35 @@ impl NotificationManager {
         fields: Vec<(&str, &str, bool)>,
         color_hex: Option<&str>,
     ) {
-        let _ = Self::dispatch_rich_or_update(
-            config,
-            event_type,
-            zone_id,
-            None,
-            None,
-            title,
-            overview,
-            poster_url,
-            fields,
-            color_hex,
-        ).await;
+        let category = categorize_event(event_type);
+        if !config.targets.iter().any(|t| target_applies(t, category, zone_id)) {
+            return;
+        }
+        let config = config.clone();
+        let event_type = event_type.to_string();
+        let zone_id = zone_id.map(str::to_string);
+        let title = title.to_string();
+        let overview = overview.to_string();
+        let poster_url = poster_url.map(str::to_string);
+        let fields: Vec<(String, String, bool)> =
+            fields.into_iter().map(|(n, v, i)| (n.to_string(), v.to_string(), i)).collect();
+        let color_hex = color_hex.map(str::to_string);
+        tokio::spawn(async move {
+            let fields = fields.iter().map(|(n, v, i)| (n.as_str(), v.as_str(), *i)).collect();
+            let _ = Self::dispatch_rich_or_update(
+                &config,
+                &event_type,
+                zone_id.as_deref(),
+                None,
+                None,
+                &title,
+                &overview,
+                poster_url.as_deref(),
+                fields,
+                color_hex.as_deref(),
+            )
+            .await;
+        });
     }
 
     #[allow(clippy::too_many_arguments)]

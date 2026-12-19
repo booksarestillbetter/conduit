@@ -15,9 +15,23 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const TICKET_TTL: Duration = Duration::from_secs(30);
+/// Unredeemed tickets kept at most, so a flood of requests can't grow memory without bound.
+const MAX_TICKETS: usize = 10_000;
+
+/// Who a WebSocket connection belongs to, captured when its ticket is issued and re-checked
+/// while it's open.
+#[derive(Debug, Clone)]
+pub struct WsGrant {
+    /// User id, or the API token id for token sessions.
+    pub user_id: String,
+    pub is_api_token: bool,
+    pub is_admin: bool,
+    /// The user's token version at issue time; a logout or password change bumps it.
+    pub token_version: i64,
+}
 
 struct TicketInfo {
-    user_id: String,
+    grant: WsGrant,
     expires_at: Instant,
 }
 
@@ -37,25 +51,28 @@ impl WsTicketStore {
         Self { inner: Arc::new(Mutex::new(HashMap::new())) }
     }
 
-    pub fn issue(&self, user_id: &str) -> String {
+    pub fn issue(&self, grant: WsGrant) -> String {
         let mut bytes = [0u8; 32];
         rand::rng().fill_bytes(&mut bytes);
         let ticket = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, bytes);
 
         let mut map = self.inner.lock();
-        // Opportunistic cleanup of anything that expired without being redeemed.
         let now = Instant::now();
         map.retain(|_, info| info.expires_at > now);
-
-        map.insert(ticket.clone(), TicketInfo { user_id: user_id.to_string(), expires_at: now + TICKET_TTL });
+        if map.len() >= MAX_TICKETS {
+            if let Some(oldest) = map.iter().min_by_key(|(_, i)| i.expires_at).map(|(k, _)| k.clone()) {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(ticket.clone(), TicketInfo { grant, expires_at: now + TICKET_TTL });
         ticket
     }
 
     /// Consumes the ticket if valid and unexpired — a ticket can only ever redeem once.
-    pub fn redeem(&self, ticket: &str) -> Option<String> {
+    pub fn redeem(&self, ticket: &str) -> Option<WsGrant> {
         let mut map = self.inner.lock();
         match map.remove(ticket) {
-            Some(info) if info.expires_at > Instant::now() => Some(info.user_id),
+            Some(info) if info.expires_at > Instant::now() => Some(info.grant),
             _ => None,
         }
     }

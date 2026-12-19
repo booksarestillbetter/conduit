@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { SystemHealthOverview, EngineStatus, HardlinkHealthReport } from '../types';
 import { batchReplaceTrackers, forceTripCircuitBreaker, forceResetCircuitBreaker, getHardlinkHealth, scanHardlinksNow } from '../services/api';
+import { notify } from '../context/ToastContext';
 
 interface HealthPanelProps {
   health: SystemHealthOverview | null;
@@ -294,7 +295,7 @@ export const HealthPanel: React.FC<HealthPanelProps> = ({
             <div className="flex items-center space-x-3">
               <button
                 onClick={() => setIsReplaceModalOpen(true)}
-                className="px-3 py-1 rounded-lg text-xs font-semibold bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-500/30 transition-colors flex items-center space-x-1.5 cursor-pointer shadow-xs"
+                className="px-3 py-1 rounded-lg text-xs font-semibold bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-500/30 transition-colors flex items-center space-x-1.5 cursor-pointer shadow-sm"
                 title="Search and replace tracker announce URLs across torrents"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
@@ -878,7 +879,7 @@ export const HealthPanel: React.FC<HealthPanelProps> = ({
               onSubmit={async (e) => {
                 e.preventDefault();
                 if (!replaceOldUrl.trim() || !replaceNewUrl.trim()) {
-                  alert('Please enter both current and replacement tracker URLs');
+                  notify('Please enter both current and replacement tracker URLs');
                   return;
                 }
                 setReplacing(true);
@@ -888,12 +889,12 @@ export const HealthPanel: React.FC<HealthPanelProps> = ({
                     old_url: replaceOldUrl.trim(),
                     new_url: replaceNewUrl.trim(),
                   });
-                  alert(`✅ Tracker URLs updated across ${res.replaced_torrents} active fetchers.`);
+                  notify(`✅ Tracker URLs updated across ${res.replaced_torrents} active fetchers.`);
                   setIsReplaceModalOpen(false);
                   setReplaceOldUrl('');
                   setReplaceNewUrl('');
                 } catch (err: any) {
-                  alert(`Replacement failed: ${err.message}`);
+                  notify(`Replacement failed: ${err.message}`);
                 } finally {
                   setReplacing(false);
                 }

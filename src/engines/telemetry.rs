@@ -32,6 +32,8 @@ pub fn compute_snapshot(pool: &FetcherPool, db: &Database) -> serde_json::Value 
         if let Some(grab) = Database::match_grab_in_map(&grab_map, &t.hash_string, &t.name) {
             t.arr_grab = Some(grab.clone());
         }
+        // This stream goes to every signed-in user, so tracker passkeys are never in it.
+        t.redact_trackers();
     }
 
     serde_json::json!({

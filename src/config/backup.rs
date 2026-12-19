@@ -27,34 +27,35 @@ pub struct BackupRestoreRequest {
     pub passphrase: Option<String>,
 }
 
+/// Builds an encrypted backup. A passphrase is required: a backup holds every key and password.
 pub fn create_backup_bundle(config: &AppConfig, passphrase: Option<&str>) -> Result<BackupBundle, VaultError> {
-    if let Some(pass) = passphrase {
-        let json_bytes = serde_json::to_vec(config)
-            .map_err(|e| VaultError::EncryptionFailed(e.to_string()))?;
-        let envelope = encrypt_with_passphrase(&json_bytes, pass)?;
-        Ok(BackupBundle {
-            version: 1,
-            created_at: Utc::now(),
-            is_encrypted: true,
-            vault_envelope: Some(envelope),
-            plaintext_config: None,
-        })
-    } else {
-        Ok(BackupBundle {
-            version: 1,
-            created_at: Utc::now(),
-            is_encrypted: false,
-            vault_envelope: None,
-            plaintext_config: Some(config.clone()),
-        })
-    }
+    let pass = passphrase
+        .map(str::trim)
+        .filter(|p| p.len() >= 8)
+        .ok_or_else(|| VaultError::EncryptionFailed("a passphrase of at least 8 characters is required".to_string()))?;
+    let json_bytes = zeroize::Zeroizing::new(serde_json::to_vec(config).map_err(|e| VaultError::EncryptionFailed(e.to_string()))?);
+    let envelope = encrypt_with_passphrase(&json_bytes, pass)?;
+    Ok(BackupBundle {
+        version: 2,
+        created_at: Utc::now(),
+        is_encrypted: true,
+        vault_envelope: Some(envelope),
+        plaintext_config: None,
+    })
 }
 
+/// Opens a backup. Encrypted backups are tried with the passphrase as typed and trimmed (export
+/// always trimmed it). Plain backups from older versions still restore; the caller validates the
+/// result either way.
 pub fn restore_backup_bundle(bundle: &BackupBundle, passphrase: Option<&str>) -> Result<AppConfig, VaultError> {
     if bundle.is_encrypted {
         let envelope = bundle.vault_envelope.as_ref().ok_or(VaultError::InvalidEnvelope)?;
         let pass = passphrase.ok_or_else(|| VaultError::DecryptionFailed("Passphrase required for encrypted backup".to_string()))?;
-        let plaintext_bytes = decrypt_with_passphrase(envelope, pass)?;
+        let plaintext_bytes = match decrypt_with_passphrase(envelope, pass.trim()) {
+            Ok(p) => p,
+            Err(e) if pass.trim() != pass => decrypt_with_passphrase(envelope, pass).map_err(|_| e)?,
+            Err(e) => return Err(e),
+        };
         let config: AppConfig = serde_json::from_slice(&plaintext_bytes)
             .map_err(|e| VaultError::DecryptionFailed(format!("Invalid JSON in backup payload: {}", e)))?;
         Ok(config)

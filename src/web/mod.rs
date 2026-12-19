@@ -29,6 +29,14 @@ pub async fn static_handler(uri: Uri) -> impl IntoResponse {
                 .body(Body::from(content.data))
                 .unwrap()
         }
+        None if path.starts_with("api/") => {
+            // An unknown API address is an error, not the web app's page.
+            Response::builder()
+                .status(axum::http::StatusCode::NOT_FOUND)
+                .header(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                .body(Body::from(r#"{"error":"Not found"}"#))
+                .unwrap()
+        }
         None => {
             // SPA fallback: return index.html for unknown HTML/client routes
             if let Some(index) = Asset::get("index.html") {

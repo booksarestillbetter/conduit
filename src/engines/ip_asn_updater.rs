@@ -75,24 +75,31 @@ pub async fn run_ip_asn_updater_loop(config_mgr: ConfigManager, cache: IpAsnCach
             handle.tick();
         }
 
-        heartbeat_sleep(&handle, CHECK_INTERVAL).await;
+        // Not `heartbeat_sleep`: that marks the engine healthy and would hide the error above.
+        handle.beat();
+        tokio::time::sleep(CHECK_INTERVAL).await;
     }
 }
 
 async fn download(dest: &PathBuf) -> anyhow::Result<()> {
-    let client = reqwest::Client::builder()
+    let client = crate::net::client_builder()
         .timeout(Duration::from_secs(120))
         .build()?;
-    let bytes = client
-        .get(SOURCE_URL)
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
+    // Stream with a size cap (the real file is ~10 MB), then swap it in atomically.
+    const MAX_DOWNLOAD: usize = 100 * 1024 * 1024;
+    let mut resp = client.get(SOURCE_URL).send().await?.error_for_status()?;
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if bytes.len() + chunk.len() > MAX_DOWNLOAD {
+            anyhow::bail!("ASN download is larger than expected; stopped");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent).await.ok();
     }
-    tokio::fs::write(dest, &bytes).await?;
+    let tmp = dest.with_extension("part");
+    tokio::fs::write(&tmp, &bytes).await?;
+    tokio::fs::rename(&tmp, dest).await?;
     Ok(())
 }

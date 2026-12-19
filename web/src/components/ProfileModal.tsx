@@ -27,6 +27,7 @@ import {
   fetchMe,
   createMobilePairToken,
 } from '../services/api';
+import { useEscape } from '../hooks/useEscape';
 
 interface ProfileModalProps {
   user: UserRecord;
@@ -101,6 +102,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   onClose,
   onUserUpdated,
 }) => {
+  useEscape(onClose);
   const [activeTab, setActiveTab] = useState<'profile' | 'password' | '2fa' | 'mobile'>('profile');
 
   // Mobile pairing state

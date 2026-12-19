@@ -3,6 +3,7 @@ import '../../core/constants/app_colors.dart';
 import '../../core/models/media_grab.dart';
 import '../../core/network/api_client.dart';
 import '../../core/utils/formatters.dart';
+import 'poster_image.dart';
 
 class MediaDetailBottomSheet extends StatefulWidget {
   final MediaGrab item;
@@ -151,7 +152,7 @@ class _MediaDetailBottomSheetState extends State<MediaDetailBottomSheet> with Si
                     if (widget.item.posterUrl != null && widget.item.posterUrl!.isNotEmpty)
                       ClipRRect(
                         borderRadius: BorderRadius.circular(10),
-                        child: Image.network(
+                        child: PosterImage(
                           widget.item.posterUrl!,
                           width: 60,
                           height: 90,

@@ -5,6 +5,7 @@ import '../../core/models/torrent.dart';
 import '../../core/utils/formatters.dart';
 import '../../providers/torrents_provider.dart';
 import 'status_badge.dart';
+import 'poster_image.dart';
 
 class TorrentCard extends StatelessWidget {
   final Torrent torrent;
@@ -131,7 +132,7 @@ class TorrentCard extends StatelessWidget {
                       padding: const EdgeInsets.only(right: 12),
                       child: ClipRRect(
                         borderRadius: BorderRadius.circular(8),
-                        child: Image.network(
+                        child: PosterImage(
                           poster,
                           width: 48,
                           height: 72,

@@ -97,6 +97,11 @@ pub struct ZoneConfig {
 pub struct SystemConfig {
     #[serde(default = "default_bind_addr")]
     pub bind_addr: String,
+    /// Reverse proxies whose `X-Forwarded-For` is believed, as IPs or CIDR ranges (for example
+    /// `192.168.1.5` or `10.0.0.0/8`). Loopback is always trusted (the container's own nginx).
+    /// Anyone else's forwarded headers are ignored, so they can't pretend to be another address.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
     #[serde(default = "default_port")]
     pub port: u16,
     #[serde(default = "default_poll_interval")]
@@ -118,6 +123,9 @@ pub struct SystemConfig {
     /// on only for a scraper that cannot send one.
     #[serde(default = "default_false")]
     pub metrics_public: bool,
+    /// Whether /swagger-ui and /api-docs can be opened without signing in.
+    #[serde(default = "default_true")]
+    pub docs_public: bool,
     #[serde(default = "default_false")]
     pub ssl_enabled: bool,
     #[serde(default)]
@@ -156,7 +164,13 @@ pub struct SystemConfig {
 fn default_bind_addr() -> String { "0.0.0.0".to_string() }
 fn default_port() -> u16 { 3000 }
 fn default_poll_interval() -> u64 { 2 }
-fn default_jwt_secret() -> String { uuid::Uuid::new_v4().to_string() }
+/// 256 random bits for signing sign-in tokens (a UUID only has 122).
+fn default_jwt_secret() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, bytes)
+}
 fn default_true() -> bool { true }
 fn default_false() -> bool { false }
 fn default_log_level() -> String { "info".to_string() }
@@ -169,6 +183,7 @@ impl Default for SystemConfig {
     fn default() -> Self {
         Self {
             bind_addr: default_bind_addr(),
+            trusted_proxies: Vec::new(),
             port: default_port(),
             poll_interval_secs: default_poll_interval(),
             jwt_secret: default_jwt_secret(),
@@ -176,6 +191,7 @@ impl Default for SystemConfig {
             log_level: default_log_level(),
             data_dir: default_data_dir(),
             metrics_public: false,
+            docs_public: true,
             ssl_enabled: false,
             ssl_cert: None,
             ssl_key: None,
@@ -380,6 +396,10 @@ pub struct PlexConfig {
     pub enabled: bool,
     #[serde(default)]
     pub token: String,
+    /// Optional secret for Plex's webhooks. Plex can't send headers, so it goes in the webhook
+    /// address: `…/api/plex/inbound?secret=<value>`.
+    #[serde(default)]
+    pub webhook_secret: Option<String>,
     #[serde(default)]
     pub nodes: Vec<PlexNodeConfig>,
     #[serde(default = "default_true")]
@@ -403,6 +423,7 @@ impl Default for PlexConfig {
         Self {
             enabled: false,
             token: String::new(),
+            webhook_secret: None,
             nodes: Vec::new(),
             refresh_on_sync: true,
             digest_scrobbles: true,
@@ -707,6 +728,7 @@ pub struct RemoteSyncFolderMapping {
 }
 
 fn default_settle_time() -> u64 { 10 }
+fn default_clean_queue_days() -> Option<u64> { Some(30) }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct FileSyncConfig {
@@ -724,7 +746,8 @@ pub struct FileSyncConfig {
     pub movie_post: Option<String>,
     #[serde(default)]
     pub music_post: Option<String>,
-    #[serde(default)]
+    /// Same default whether the key is missing or the config is new.
+    #[serde(default = "default_clean_queue_days")]
     pub clean_queue_days: Option<u64>,
 }
 
@@ -1079,7 +1102,7 @@ impl Default for QueueRoutingConfig {
 pub struct RulePipelineConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub auto_delete_unregistered: bool,
     #[serde(default = "default_unregistered_pattern")]
     pub unregistered_pattern: String,
@@ -1223,9 +1246,12 @@ fn mask_notification_channel(ch: &mut NotificationChannel) {
         }
         NotificationChannel::Pushover(p) => {
             mask_str(&mut p.api_token);
+            mask_str(&mut p.user_key);
         }
         NotificationChannel::Webhook(w) => {
             mask_opt(&mut w.secret);
+            // Webhook URLs often carry their own key.
+            mask_str(&mut w.url);
         }
     }
 }
@@ -1241,15 +1267,42 @@ fn restore_notification_channel(curr: &mut NotificationChannel, prev: &Notificat
         }
         (NotificationChannel::Pushover(c), NotificationChannel::Pushover(p)) => {
             restore_str(&mut c.api_token, &p.api_token);
+            restore_str(&mut c.user_key, &p.user_key);
         }
         (NotificationChannel::Webhook(c), NotificationChannel::Webhook(p)) => {
             restore_opt(&mut c.secret, &p.secret);
+            restore_str(&mut c.url, &p.url);
         }
         _ => {}
     }
 }
 
 impl AppConfig {
+    /// Checks the settings that could run commands or lock Conduit out, so a bad value is
+    /// refused when it's saved or restored instead of failing later. Returns every problem found.
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut problems = Vec::new();
+        if let Err(e) = crate::engines::file_sync::validate_sync_cmd(&self.file_sync.sync_cmd) {
+            problems.push(format!("File sync command: {e}"));
+        }
+        // The fetcher done hook runs this; it only ever copies or links into a queue folder.
+        if let Err(e) = crate::engines::file_sync::validate_copy_command(&self.queue_routing.post_cmd, &["cp", "ln", "rsync", "mv"]) {
+            problems.push(format!("Queue routing copy command: {e}"));
+        }
+        for (name, node) in &self.nodes {
+            if node.enabled && node.use_ssl && matches!(node.client_type, crate::config::RetrieverClientType::Synapse) {
+                problems.push(format!("Node '{name}': Synapse doesn't support TLS yet, so turn TLS off for it."));
+            }
+        }
+        let secret = self.system.jwt_secret.trim();
+        if secret.is_empty() || secret == SECRET_MASK {
+            problems.push("The sign-in secret (system.jwt_secret) is missing.".to_string());
+        } else if secret.len() < 16 {
+            problems.push("The sign-in secret (system.jwt_secret) must be at least 16 characters.".to_string());
+        }
+        if problems.is_empty() { Ok(()) } else { Err(problems) }
+    }
+
     pub fn arr_enabled(&self, app: ArrApp) -> bool {
         match app {
             ArrApp::Sonarr => self.sonarr.enabled,
@@ -1379,6 +1432,7 @@ impl AppConfig {
         mask_opt(&mut out.radarr.webhook_secret);
         mask_opt(&mut out.lidarr.webhook_secret);
         mask_str(&mut out.plex.token);
+        mask_opt(&mut out.plex.webhook_secret);
         for n in &mut out.plex.nodes {
             mask_opt(&mut n.token_override);
         }
@@ -1399,6 +1453,7 @@ impl AppConfig {
         }
         if let Some(ref mut w) = out.notifications.generic_webhook {
             mask_opt(&mut w.secret);
+            mask_str(&mut w.url);
         }
         for t in &mut out.notifications.targets {
             mask_notification_channel(&mut t.channel);
@@ -1406,6 +1461,10 @@ impl AppConfig {
         mask_str(&mut out.oidc.client_secret);
         mask_str(&mut out.offsite_backup.passphrase);
         mask_str(&mut out.offsite_backup.auth_secret);
+        // A presigned upload URL is a credential in itself.
+        if out.offsite_backup.destination.contains('?') {
+            mask_str(&mut out.offsite_backup.destination);
+        }
         out
     }
 
@@ -1416,7 +1475,11 @@ impl AppConfig {
             self.system.jwt_secret = prev.system.jwt_secret.clone();
         }
         for (id, node) in &mut self.nodes {
-            if let Some(prev_node) = prev.nodes.get(id) {
+            // By name, then (for a renamed node) by address.
+            let prev_node = prev.nodes.get(id).or_else(|| {
+                prev.nodes.values().find(|p| p.host.eq_ignore_ascii_case(&node.host) && p.port == node.port && p.client_type == node.client_type)
+            });
+            if let Some(prev_node) = prev_node {
                 restore_opt(&mut node.password, &prev_node.password);
             }
         }
@@ -1449,8 +1512,12 @@ impl AppConfig {
         restore_opt(&mut self.radarr.webhook_secret, &prev.radarr.webhook_secret);
         restore_opt(&mut self.lidarr.webhook_secret, &prev.lidarr.webhook_secret);
         restore_str(&mut self.plex.token, &prev.plex.token);
+        restore_opt(&mut self.plex.webhook_secret, &prev.plex.webhook_secret);
         for n in &mut self.plex.nodes {
-            if let Some(pn) = prev.plex.nodes.iter().find(|p| p.name == n.name) {
+            let pn = prev.plex.nodes.iter().find(|p| p.name == n.name).or_else(|| {
+                prev.plex.nodes.iter().find(|p| same_base_url(&p.url, &n.url))
+            });
+            if let Some(pn) = pn {
                 restore_opt(&mut n.token_override, &pn.token_override);
             }
         }
@@ -1471,6 +1538,7 @@ impl AppConfig {
         }
         if let (Some(c), Some(p)) = (&mut self.notifications.generic_webhook, &prev.notifications.generic_webhook) {
             restore_opt(&mut c.secret, &p.secret);
+            restore_str(&mut c.url, &p.url);
         }
         for t in &mut self.notifications.targets {
             if let Some(pt) = prev.notifications.targets.iter().find(|p| p.id == t.id) {
@@ -1480,6 +1548,31 @@ impl AppConfig {
         restore_str(&mut self.oidc.client_secret, &prev.oidc.client_secret);
         restore_str(&mut self.offsite_backup.passphrase, &prev.offsite_backup.passphrase);
         restore_str(&mut self.offsite_backup.auth_secret, &prev.offsite_backup.auth_secret);
+        restore_str(&mut self.offsite_backup.destination, &prev.offsite_backup.destination);
+        self.clear_leftover_masks();
+    }
+
+    /// Any mask still left (for example on an item renamed in the same save, with nothing
+    /// saved to match it to) becomes empty, so the mask text is never stored as a real secret.
+    fn clear_leftover_masks(&mut self) {
+        fn walk(v: &mut serde_json::Value) -> bool {
+            match v {
+                serde_json::Value::String(s) if s == SECRET_MASK => {
+                    s.clear();
+                    true
+                }
+                serde_json::Value::Array(a) => a.iter_mut().fold(false, |acc, x| walk(x) | acc),
+                serde_json::Value::Object(o) => o.values_mut().fold(false, |acc, x| walk(x) | acc),
+                _ => false,
+            }
+        }
+        let Ok(mut value) = serde_json::to_value(&*self) else { return };
+        if walk(&mut value) {
+            match serde_json::from_value::<AppConfig>(value) {
+                Ok(cleaned) => *self = cleaned,
+                Err(e) => tracing::warn!("Could not clear leftover secret masks: {e}"),
+            }
+        }
     }
 }
 
@@ -1538,6 +1631,14 @@ pub struct OidcConfig {
     pub default_role: String,
     #[serde(default)]
     pub admin_groups: Vec<String>,
+    /// Allow an `http://` provider. Off by default: tokens would cross the network unencrypted.
+    #[serde(default)]
+    pub allow_http: bool,
+    /// On first SSO sign-in, attach to an existing local account with the same username.
+    /// Off by default, because anyone who can choose their username at the provider could then
+    /// take over that account (skipping its password and 2FA).
+    #[serde(default)]
+    pub link_local_accounts: bool,
 }
 
 fn default_oidc_provider_name() -> String { "SSO".to_string() }
@@ -1557,6 +1658,8 @@ impl Default for OidcConfig {
             auto_provision_users: true,
             default_role: default_oidc_default_role(),
             admin_groups: Vec::new(),
+            allow_http: false,
+            link_local_accounts: false,
         }
     }
 }

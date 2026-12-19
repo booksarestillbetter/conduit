@@ -185,8 +185,11 @@ pub fn start_all_engines(
             registry.clone(),
             shutdown_rx.clone(),
         );
-        tokio::spawn(async move {
-            hardlink_checker::run_hardlink_checker_loop(config_mgr, db, notifiers, hardlink_cache, registry, rx).await;
+        // Supervised like the others, so a panic restarts it and shows in Platform Health.
+        spawn_supervised("hardlink_checker", registry.clone(), rx.clone(), move || {
+            hardlink_checker::run_hardlink_checker_loop(
+                config_mgr.clone(), db.clone(), notifiers.clone(), hardlink_cache.clone(), registry.clone(), rx.clone(),
+            )
         });
     }
 
@@ -199,8 +202,8 @@ pub fn start_all_engines(
             registry.clone(),
             shutdown_rx,
         );
-        tokio::spawn(async move {
-            backup::run_backup_loop(config_mgr, db, notifiers, registry, rx).await;
+        spawn_supervised("offsite_backup", registry.clone(), rx.clone(), move || {
+            backup::run_backup_loop(config_mgr.clone(), db.clone(), notifiers.clone(), registry.clone(), rx.clone())
         });
     }
 

@@ -49,21 +49,55 @@ export const AddTorrentModal: React.FC<AddTorrentModalProps> = ({
   const [sequentialDownload, setSequentialDownload] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [dragOver, setDragOver] = useState(false);
+
+  // Escape closes, like the other dialogs.
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
 
+  const readTorrentFile = (file: File) => {
+    if (!file.name.toLowerCase().endsWith('.torrent')) {
+      setError(`${file.name} is not a .torrent file`);
+      return;
+    }
+    setError('');
+    setFileName(file.name);
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = reader.result as string;
+      // Strip data:application/x-bittorrent;base64, prefix
+      const base64 = result.split(',')[1] || result;
+      setFileBase64(base64);
+    };
+    reader.readAsDataURL(file);
+  };
+
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    if (file) readTorrentFile(file);
+  };
+
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    setDragOver(false);
+    const file = e.dataTransfer.files?.[0];
     if (file) {
-      setFileName(file.name);
-      const reader = new FileReader();
-      reader.onload = () => {
-        const result = reader.result as string;
-        // Strip data:application/x-bittorrent;base64, prefix
-        const base64 = result.split(',')[1] || result;
-        setFileBase64(base64);
-      };
-      reader.readAsDataURL(file);
+      readTorrentFile(file);
+      return;
+    }
+    // A magnet link or URL dragged from another tab.
+    const text = e.dataTransfer.getData('text/uri-list') || e.dataTransfer.getData('text/plain');
+    if (text.trim()) {
+      setMode('url');
+      setUrlOrMagnet(text.trim().split('\n')[0]);
     }
   };
 
@@ -107,7 +141,7 @@ export const AddTorrentModal: React.FC<AddTorrentModalProps> = ({
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-4">
       <div className="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl animate-in zoom-in-95 duration-200">
         <div className="flex items-center justify-between border-b border-slate-800 pb-4">
-          <h2 className="text-lg font-bold text-slate-100">Add New Fetcher</h2>
+          <h2 className="text-lg font-bold text-slate-100">Add Torrent</h2>
           <button
             onClick={onClose}
             className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
@@ -187,7 +221,17 @@ export const AddTorrentModal: React.FC<AddTorrentModalProps> = ({
               <label className="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1.5">
                 Upload .torrent
               </label>
-              <label className="flex flex-col items-center justify-center border-2 border-dashed border-slate-700 rounded-lg p-6 bg-slate-800/50 hover:bg-slate-800 cursor-pointer transition-colors">
+              <label
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragOver(true);
+                }}
+                onDragLeave={() => setDragOver(false)}
+                onDrop={handleDrop}
+                className={`flex flex-col items-center justify-center border-2 border-dashed rounded-lg p-6 cursor-pointer transition-colors ${
+                  dragOver ? 'border-brand-400 bg-slate-800' : 'border-slate-700 bg-slate-800/50 hover:bg-slate-800'
+                }`}
+              >
                 <Upload className="h-8 w-8 text-brand-400 mb-2" />
                 <span className="text-sm font-medium text-slate-300">
                   {fileName || 'Click or drag .torrent file here'}

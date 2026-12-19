@@ -1,5 +1,5 @@
 // web/src/components/DeleteConfirmModal.tsx
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { AlertTriangle, Trash2, X } from 'lucide-react';
 
 interface DeleteConfirmModalProps {
@@ -18,6 +18,26 @@ export const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
   const [deleteLocalData, setDeleteLocalData] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Each time the dialog opens it starts with "also delete data" off, so an earlier choice
+  // can't carry over to a different torrent.
+  useEffect(() => {
+    if (isOpen) {
+      setDeleteLocalData(false);
+      setError(null);
+      setLoading(false);
+    }
+  }, [isOpen]);
+
+  // Escape closes.
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
 

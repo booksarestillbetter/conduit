@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   X,
   Clock,
@@ -35,6 +35,9 @@ import { fetchTorrentDetails, enrichTorrent, setSequentialDownload, renameTorren
 import { useNodeCapabilities } from '../hooks/useNodeCapabilities';
 import { BandwidthChart, BandwidthDataPoint } from './BandwidthChart';
 import { parseMediaRelease, getEffectivePoster, getPosterPlaceholder } from '../utils/mediaParser';
+import { formatBytes, tmdbUrl } from '../utils/format';
+import { notify } from '../context/ToastContext';
+import { useEscape } from '../hooks/useEscape';
 
 function decodePiecesBitfield(base64Str?: string | null, pieceCount?: number): boolean[] {
   if (!base64Str || !pieceCount || pieceCount <= 0) return [];
@@ -60,13 +63,6 @@ interface TorrentDetailsModalProps {
   onClose: () => void;
 }
 
-function formatBytes(bytes: number): string {
-  if (!bytes || bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return `${(bytes / Math.pow(k, i)).toFixed(2)} ${sizes[i]}`;
-}
 
 function formatSpeed(bytesPerSec: number): string {
   if (!bytesPerSec || bytesPerSec === 0) return '0 B/s';
@@ -129,6 +125,7 @@ function getStatusBadge(status: TorrentStatus, error: number, isCircuitBroken?: 
 }
 
 export const TorrentDetailsModal: React.FC<TorrentDetailsModalProps> = ({ compoundId, onClose }) => {
+  useEscape(onClose, !!compoundId);
   const { can } = useNodeCapabilities();
   const torrentNode = compoundId?.split(':')[0];
   const [torrent, setTorrent] = useState<DetailedTorrent | null>(null);
@@ -148,6 +145,8 @@ export const TorrentDetailsModal: React.FC<TorrentDetailsModalProps> = ({ compou
   const [migrateDeleteSource, setMigrateDeleteSource] = useState(false);
   const [migrateDeleteData, setMigrateDeleteData] = useState(false);
   const [migrating, setMigrating] = useState(false);
+  const inFlightRef = useRef(false);
+  const currentIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!compoundId) return;
@@ -155,15 +154,25 @@ export const TorrentDetailsModal: React.FC<TorrentDetailsModalProps> = ({ compou
     setError(null);
     setLoading(true);
     setSpeedHistory([]);
+    currentIdRef.current = compoundId;
     loadDetails();
     const interval = setInterval(loadDetails, 1000);
-    return () => clearInterval(interval);
+    return () => {
+      clearInterval(interval);
+      currentIdRef.current = null;
+    };
   }, [compoundId]);
 
   const loadDetails = async () => {
     if (!compoundId) return;
+    // One request at a time: a slow fetcher would otherwise stack up a request every second.
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
+    const requestedId = compoundId;
     try {
       const data = await fetchTorrentDetails(compoundId);
+      // The dialog moved on to another torrent (or closed) while this was loading.
+      if (currentIdRef.current !== requestedId) return;
       setTorrent(data);
       setError(null);
       setSpeedHistory((prev) => {
@@ -213,9 +222,10 @@ export const TorrentDetailsModal: React.FC<TorrentDetailsModalProps> = ({ compou
         return next.slice(-300); // 300 data points @ 1s = 5 minutes
       });
     } catch (e: any) {
-      setError(e.message || 'Failed to load details');
+      if (currentIdRef.current === requestedId) setError(e.message || 'Failed to load details');
     } finally {
-      setLoading(false);
+      inFlightRef.current = false;
+      if (currentIdRef.current === requestedId) setLoading(false);
     }
   };
 
@@ -226,7 +236,7 @@ export const TorrentDetailsModal: React.FC<TorrentDetailsModalProps> = ({ compou
       const updated = await enrichTorrent(compoundId);
       setTorrent(updated);
     } catch (e: any) {
-      alert(`Enrichment failed: ${e.message}`);
+      notify(`Enrichment failed: ${e.message}`);
     } finally {
       setEnriching(false);
     }
@@ -261,7 +271,7 @@ export const TorrentDetailsModal: React.FC<TorrentDetailsModalProps> = ({ compou
       setShowMigrate(false);
       onClose();
     } catch (e: any) {
-      alert(`Migration failed: ${e.message}`);
+      notify(`Migration failed: ${e.message}`);
     } finally {
       setMigrating(false);
     }
@@ -596,7 +606,7 @@ export const TorrentDetailsModal: React.FC<TorrentDetailsModalProps> = ({ compou
                         )}
                         {torrent.arr_grab?.tmdb_id && (
                           <a
-                            href={`https://www.themoviedb.org/movie/${torrent.arr_grab.tmdb_id}`}
+                            href={tmdbUrl(torrent.arr_grab.tmdb_id, torrent.arr_grab.item_type)}
                             target="_blank"
                             rel="noreferrer"
                             className="text-sky-400 hover:underline flex items-center space-x-1"
@@ -875,7 +885,7 @@ export const TorrentDetailsModal: React.FC<TorrentDetailsModalProps> = ({ compou
                               await setSequentialDownload(compoundId, next);
                               setTorrent({ ...torrent, sequential_download: next });
                             } catch (err: any) {
-                              alert(`Failed to toggle sequential download: ${err.message}`);
+                              notify(`Failed to toggle sequential download: ${err.message}`);
                             }
                           }}
                           disabled={!can(torrentNode, 'sequential_download')}
@@ -1048,7 +1058,7 @@ export const TorrentDetailsModal: React.FC<TorrentDetailsModalProps> = ({ compou
                                           setRenamingPath(null);
                                           loadDetails();
                                         } catch (err: any) {
-                                          alert(`Rename failed: ${err.message}`);
+                                          notify(`Rename failed: ${err.message}`);
                                         }
                                       }}
                                       className="px-2 py-0.5 rounded bg-brand-600 text-[11px] font-bold text-white hover:bg-brand-500"
@@ -1113,15 +1123,15 @@ export const TorrentDetailsModal: React.FC<TorrentDetailsModalProps> = ({ compou
                     </div>
                     <div className="flex items-center space-x-3 text-[11px]">
                       <div className="flex items-center space-x-1.5">
-                        <span className="h-2.5 w-2.5 rounded-xs bg-emerald-500" />
+                        <span className="h-2.5 w-2.5 rounded-sm bg-emerald-500" />
                         <span>Completed</span>
                       </div>
                       <div className="flex items-center space-x-1.5">
-                        <span className="h-2.5 w-2.5 rounded-xs bg-sky-600" />
+                        <span className="h-2.5 w-2.5 rounded-sm bg-sky-600" />
                         <span>Available in Swarm</span>
                       </div>
                       <div className="flex items-center space-x-1.5">
-                        <span className="h-2.5 w-2.5 rounded-xs bg-slate-800" />
+                        <span className="h-2.5 w-2.5 rounded-sm bg-slate-800" />
                         <span>Missing</span>
                       </div>
                     </div>
@@ -1177,7 +1187,7 @@ export const TorrentDetailsModal: React.FC<TorrentDetailsModalProps> = ({ compou
                           {blocks.map((b) => {
                             let bgColor = 'bg-slate-800/60';
                             if (b.dlPct >= 1) {
-                              bgColor = 'bg-emerald-500 shadow-xs shadow-emerald-500/20';
+                              bgColor = 'bg-emerald-500 shadow-sm shadow-emerald-500/20';
                             } else if (b.dlPct > 0) {
                               bgColor = 'bg-emerald-400/60';
                             } else if (b.avail > 3) {
@@ -1189,7 +1199,7 @@ export const TorrentDetailsModal: React.FC<TorrentDetailsModalProps> = ({ compou
                             return (
                               <div
                                 key={b.bIdx}
-                                className={`aspect-square w-full rounded-xs transition-colors cursor-pointer hover:ring-2 hover:ring-white ${bgColor}`}
+                                className={`aspect-square w-full rounded-sm transition-colors cursor-pointer hover:ring-2 hover:ring-white ${bgColor}`}
                                 title={`Piece ${b.start}${b.end > b.start + 1 ? `-${b.end - 1}` : ''}: ${(b.dlPct * 100).toFixed(0)}% downloaded, Swarm Availability: ${b.avail.toFixed(1)}`}
                               />
                             );

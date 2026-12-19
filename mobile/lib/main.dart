@@ -8,18 +8,13 @@ import 'providers/torrents_provider.dart';
 import 'providers/nodes_provider.dart';
 import 'ui/screens/setup_wizard_screen.dart';
 import 'ui/screens/main_navigation_screen.dart';
+import 'core/network/cert_pins.dart';
 
-class ConduitHttpOverrides extends HttpOverrides {
-  @override
-  HttpClient createHttpClient(SecurityContext? context) {
-    return super.createHttpClient(context)
-      ..badCertificateCallback = (X509Certificate cert, String host, int port) => true;
-  }
-}
-
-void main() {
-  HttpOverrides.global = ConduitHttpOverrides();
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Normal certificate checks, plus any self-signed certificate the user has confirmed.
+  await CertPins.load();
+  HttpOverrides.global = ConduitHttpOverrides();
   runApp(const ConduitApp());
 }
 

@@ -12,7 +12,7 @@ pub use middleware::*;
 pub use mobile::*;
 pub use rate_limit::RateLimiter;
 pub use totp::*;
-pub use ws_ticket::WsTicketStore;
+pub use ws_ticket::{WsGrant, WsTicketStore};
 
 use argon2::{
     password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},

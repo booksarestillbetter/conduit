@@ -1,5 +1,5 @@
 // src/api/metrics_routes.rs
-use crate::auth::{AppState, OptionalAuth, RequireRead, RequireTorrentsWrite};
+use crate::auth::{AppState, OptionalAuth, RequireAdmin, RequireRead, RequireTorrentsWrite};
 use axum::{extract::{Path, State}, http::StatusCode, response::IntoResponse, Json};
 use serde::Serialize;
 use serde_json::json;
@@ -34,7 +34,9 @@ pub struct HostSystemStats {
 pub async fn prometheus_metrics(State(state): State<AppState>, OptionalAuth(auth): OptionalAuth) -> axum::response::Response {
     // The exposition lists node names and counts: it needs a credential (a bearer or API token
     // works for Prometheus) unless `system.metrics_public` says otherwise.
-    if auth.is_none() && !state.config.get().await.system.metrics_public {
+    // A token must actually be allowed to read system data, not just exist.
+    let allowed = auth.as_ref().is_some_and(|a| a.has_any_scope(&["system:read"]));
+    if !allowed && !state.config.get().await.system.metrics_public {
         return (
             StatusCode::UNAUTHORIZED,
             [(axum::http::header::WWW_AUTHENTICATE, "Bearer")],
@@ -83,19 +85,19 @@ pub async fn prometheus_metrics(State(state): State<AppState>, OptionalAuth(auth
     output.push_str("# TYPE conduit_node_connected gauge\n");
     for node in &health.nodes {
         let is_conn = if node.connected { 1 } else { 0 };
-        output.push_str(&format!("conduit_node_connected{{node=\"{}\"}} {}\n", node.name, is_conn));
+        output.push_str(&format!("conduit_node_connected{{node=\"{}\"}} {}\n", prom_label(&node.name), is_conn));
     }
 
     output.push_str("# HELP conduit_node_torrents Number of torrents on fetcher node\n");
     output.push_str("# TYPE conduit_node_torrents gauge\n");
     for node in &health.nodes {
-        output.push_str(&format!("conduit_node_torrents{{node=\"{}\"}} {}\n", node.name, node.total_torrents));
+        output.push_str(&format!("conduit_node_torrents{{node=\"{}\"}} {}\n", prom_label(&node.name), node.total_torrents));
     }
 
     output.push_str("# HELP conduit_node_latency_ms RPC response latency in milliseconds\n");
     output.push_str("# TYPE conduit_node_latency_ms gauge\n");
     for node in &health.nodes {
-        output.push_str(&format!("conduit_node_latency_ms{{node=\"{}\"}} {}\n", node.name, node.latency_ms));
+        output.push_str(&format!("conduit_node_latency_ms{{node=\"{}\"}} {}\n", prom_label(&node.name), node.latency_ms));
     }
 
     // 4. External Services Telemetry
@@ -112,13 +114,13 @@ pub async fn prometheus_metrics(State(state): State<AppState>, OptionalAuth(auth
     output.push_str("# TYPE conduit_tracker_circuit_broken gauge\n");
     for tr in &health.trackers {
         let broken = if tr.is_circuit_broken { 1 } else { 0 };
-        output.push_str(&format!("conduit_tracker_circuit_broken{{tracker=\"{}\"}} {}\n", tr.host, broken));
+        output.push_str(&format!("conduit_tracker_circuit_broken{{tracker=\"{}\"}} {}\n", prom_label(&tr.host), broken));
     }
 
     output.push_str("# HELP conduit_tracker_paused_torrents Number of paused torrents on tracker\n");
     output.push_str("# TYPE conduit_tracker_paused_torrents gauge\n");
     for tr in &health.trackers {
-        output.push_str(&format!("conduit_tracker_paused_torrents{{tracker=\"{}\"}} {}\n", tr.host, tr.paused_torrents));
+        output.push_str(&format!("conduit_tracker_paused_torrents{{tracker=\"{}\"}} {}\n", prom_label(&tr.host), tr.paused_torrents));
     }
 
     // 6. Host Hardware Metrics
@@ -278,6 +280,8 @@ pub async fn force_trip_circuit_breaker(
         recovery_started_at: None,
         consecutive_successes: 0,
         backoff_secs: 0,
+first_tripped_at: 0,
+ramp_total: 0,
     };
     let _ = state.db.save_circuit_breaker(&breaker);
     state.fetcher_pool.set_active_breaker(host.clone(), breaker);
@@ -362,13 +366,28 @@ pub struct CrashLogResponse {
         (status = 401, description = "Unauthorized")
     )
 )]
-pub async fn get_crash_log(_auth: RequireRead, State(state): State<AppState>) -> Result<Json<CrashLogResponse>, StatusCode> {
+pub async fn get_crash_log(_auth: RequireAdmin, State(state): State<AppState>) -> Result<Json<CrashLogResponse>, StatusCode> {
     let cfg = state.config.get().await;
     let crash_file = std::path::Path::new(&cfg.system.data_dir).join("crash.log");
     let crash_file_path = crash_file.to_string_lossy().to_string();
 
     if crash_file.exists() {
-        match tokio::fs::read_to_string(&crash_file).await {
+        // Only the last 256 KB: the file can grow large and the newest crashes matter.
+        let read_tail = |path: std::path::PathBuf| -> std::io::Result<String> {
+            use std::io::{Read, Seek, SeekFrom};
+            const MAX: u64 = 256 * 1024;
+            let mut f = std::fs::File::open(path)?;
+            let len = f.metadata()?.len();
+            if len > MAX {
+                f.seek(SeekFrom::Start(len - MAX))?;
+            }
+            let mut buf = Vec::new();
+            f.take(MAX).read_to_end(&mut buf)?;
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            Ok(if len > MAX { format!("… (older entries not shown)\n{text}") } else { text })
+        };
+        let path = crash_file.clone();
+        match tokio::task::spawn_blocking(move || read_tail(path)).await.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
             Ok(content) => Ok(Json(CrashLogResponse {
                 has_crashes: !content.trim().is_empty(),
                 log_content: content,
@@ -412,3 +431,8 @@ pub async fn scan_hardlinks_now(
     Json(report)
 }
 
+
+/// Escapes a Prometheus label value (backslash, double quote, newline).
+fn prom_label(v: &str) -> String {
+    v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+}

@@ -77,6 +77,97 @@ fn is_grab_for(hash: &str, torrent_name: &str, grab: &ArrGrabRecord) -> bool {
     same_hash || (!name.is_empty() && [&grab.release_title, &grab.scene_name].into_iter().any(|n| release_key(n) == name))
 }
 
+/// True when some tracker announced fine and doesn't itself say "unregistered".
+fn another_tracker_works(trackers: &[fetcher_core::TrackerStat], unregistered: &Regex) -> bool {
+    trackers.len() > 1
+        && trackers.iter().any(|t| t.last_announce_succeeded && !unregistered.is_match(&t.last_announce_result))
+}
+
+/// The Arr instance a grab belongs to, with what's needed to blocklist and re-search it.
+struct ArrTarget<'a> {
+    app_name: &'static str,
+    base: String,
+    api_key: &'a str,
+    /// `/api/v3` for Sonarr/Radarr, `/api/v1` for Lidarr.
+    api: &'static str,
+    command: Option<serde_json::Value>,
+}
+
+impl<'a> ArrTarget<'a> {
+    fn for_grab(config: &'a crate::config::AppConfig, grab: &ArrGrabRecord) -> Option<Self> {
+        let (app, app_name, api) = match grab.item_type.as_str() {
+            "series" => (ArrApp::Sonarr, "Sonarr", "/api/v3"),
+            "movie" => (ArrApp::Radarr, "Radarr", "/api/v3"),
+            "music" => (ArrApp::Lidarr, "Lidarr", "/api/v1"),
+            _ => return None,
+        };
+        let inst = config.arr_for_zone(app, grab.zone_id.as_deref())?;
+        let command = match app {
+            ArrApp::Sonarr => {
+                let ep_ids: Vec<i64> = grab.episode_ids.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+                if !ep_ids.is_empty() {
+                    Some(json!({ "name": "EpisodeSearch", "episodeIds": ep_ids }))
+                } else {
+                    grab.series_id.map(|id| json!({ "name": "SeriesSearch", "seriesId": id }))
+                }
+            }
+            ArrApp::Radarr => grab.movie_id.map(|id| json!({ "name": "MoviesSearch", "movieIds": [id] })),
+            ArrApp::Lidarr => grab
+                .album_id
+                .map(|id| json!({ "name": "AlbumSearch", "albumIds": [id] }))
+                .or_else(|| grab.artist_id.map(|id| json!({ "name": "ArtistSearch", "artistId": id }))),
+        };
+        Some(Self { app_name, base: inst.base_url.trim_end_matches('/').to_string(), api_key: &inst.api_key, api, command })
+    }
+
+    /// Blocklists the release and drops its queue entry. `skipRedownload=true`: the search
+    /// comes later, once, after the torrent is off the fetcher.
+    async fn blocklist_queue_item(&self, client: &reqwest::Client, hash: &str, name: &str, grab: &ArrGrabRecord) {
+        let extra = if self.app_name == "Sonarr" { "&includeUnknownSeriesItems=true" } else { "" };
+        let queue_url = format!("{}{}/queue?pageSize=1000{extra}", self.base, self.api);
+        let Ok(res) = client.get(&queue_url).header("X-Api-Key", self.api_key).send().await else { return };
+        let Ok(queue_json) = res.json::<serde_json::Value>().await else { return };
+        let Some(recs) = queue_json.get("records").and_then(|r| r.as_array()).or_else(|| queue_json.as_array()) else { return };
+        for item in recs {
+            let Some(q_id) = item.get("id").and_then(|v| v.as_i64()) else { continue };
+            let download_id = item.get("downloadId").and_then(|v| v.as_str()).unwrap_or("");
+            let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let matches = (!hash.is_empty() && download_id.eq_ignore_ascii_case(hash))
+                || grab.download_id.as_deref().is_some_and(|d| !d.is_empty() && download_id.eq_ignore_ascii_case(d))
+                || (!name.is_empty() && title.eq_ignore_ascii_case(name))
+                || (!grab.release_title.is_empty() && title.eq_ignore_ascii_case(&grab.release_title));
+            if !matches {
+                continue;
+            }
+            let del_url = format!("{}{}/queue/{q_id}?removeFromClient=false&blocklist=true&skipRedownload=true", self.base, self.api);
+            if let Ok(r) = client.delete(&del_url).header("X-Api-Key", self.api_key).send().await {
+                if r.status().is_success() {
+                    info!("MediaReplacer blocklisted the dead release and removed item #{q_id} from the {} queue", self.app_name);
+                }
+            }
+        }
+    }
+
+    async fn search(&self, client: &reqwest::Client, grab: &ArrGrabRecord) -> bool {
+        let Some(body) = &self.command else { return false };
+        let url = format!("{}{}/command", self.base, self.api);
+        match client.post(&url).header("X-Api-Key", self.api_key).json(body).send().await {
+            Ok(res) if res.status().is_success() => {
+                info!("Asked {} to search for a replacement for '{}'", self.app_name, grab.release_title);
+                true
+            }
+            Ok(res) => {
+                warn!("{} search command returned status {}", self.app_name, res.status());
+                false
+            }
+            Err(e) => {
+                error!("Failed to contact {} for MediaReplacer: {}", self.app_name, crate::net::error_text(&e));
+                false
+            }
+        }
+    }
+}
+
 pub async fn run_pipeline_loop(
     config_mgr: ConfigManager,
     fetcher_pool: Arc<FetcherPool>,
@@ -90,6 +181,9 @@ pub async fn run_pipeline_loop(
     // Nodes already reported as halted, so each incident alerts once rather than every tick.
     let mut halted_nodes: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut checked_enrichment_hashes: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Torrents already dealt with ("node:hash"), so one that stays in place (auto-remove off)
+    // isn't re-searched every 30 s. Entries go once the torrent is gone.
+    let mut handled: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Cache the compiled unregistered-error regex and only rebuild it when the configured
     // pattern actually changes, rather than recompiling on every 30s tick.
     let mut cached_pattern: Option<String> = None;
@@ -98,7 +192,7 @@ pub async fn run_pipeline_loop(
     // Built once, reused for every MediaReplacer re-search command below — previously this was
     // `reqwest::Client::new()` rebuilt per broken torrent found, with no timeout at all, so a
     // dead Sonarr/Radarr could hang this whole engine loop indefinitely.
-    let client = reqwest::Client::builder()
+    let client = crate::net::client_builder()
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap_or_default();
@@ -179,6 +273,10 @@ pub async fn run_pipeline_loop(
             *totals.entry(t.node.clone()).or_default() += 1;
             *name_counts.entry(t.name.clone()).or_default() += 1;
             let announces = t.tracker_stats.iter().map(|ts| ts.last_announce_result.as_str());
+            // Another tracker still serving the torrent means it isn't dead.
+            if another_tracker_works(&t.tracker_stats, regex) {
+                continue;
+            }
             if let Some(reason) = unregistered_reason(t.error, &t.error_string, announces, regex) {
                 *unregistered.entry(t.node.clone()).or_default() += 1;
                 matched.push((t, reason));
@@ -198,8 +296,14 @@ pub async fn run_pipeline_loop(
             }
         }
 
+        let present: std::collections::HashSet<String> = matched.iter().map(|(t, _)| format!("{}:{}", t.node, t.hash_string)).collect();
+        handled.retain(|k| present.contains(k));
         for (t, error_reason) in matched {
             if halted_now.contains_key(&t.node) {
+                continue;
+            }
+            let key = format!("{}:{}", t.node, t.hash_string);
+            if handled.contains(&key) {
                 continue;
             }
             if !take_removal_slot(recent_removals.entry(t.node.clone()).or_default(), Instant::now()) {
@@ -210,215 +314,34 @@ pub async fn run_pipeline_loop(
                 continue;
             }
 
+            handled.insert(key.clone());
             warn!(
                 "Pipeline resolving unregistered torrent: '{}' on node '{}' (Reason: {})",
                 t.name, t.node, error_reason
             );
 
-            // 1. Check if we have a grab record to trigger MediaReplacer in Sonarr / Radarr / Lidarr
-            let mut re_searched = false;
-            if config.rule_pipeline.auto_trigger_media_replacer {
+            // 1. Find the grab record so Sonarr/Radarr/Lidarr can replace the release.
+            let grab = if config.rule_pipeline.auto_trigger_media_replacer {
                 let grab = db.find_arr_grab_by_hash_or_name(&t.hash_string, &t.name).ok().flatten();
-                let grab = grab.filter(|g| g.item_type == "music" || is_grab_for(&t.hash_string, &t.name, g));
+                // Music too: a loose title match may be another release.
+                let grab = grab.filter(|g| is_grab_for(&t.hash_string, &t.name, g));
                 if grab.is_none() {
                     info!("MediaReplacer has no grab record for '{}'; not searching for a replacement", t.name);
                 }
-                // Library files are never touched here: Sonarr/Radarr replace them on their own when
-                // they import something better.
-                if let Some(grab) = grab {
-                    if grab.item_type == "series" {
-                        if let Some(primary) = config.arr_for_zone(ArrApp::Sonarr, grab.zone_id.as_deref()) {
-                            let ep_ids: Vec<i64> = grab.episode_ids
-                                .as_deref()
-                                .and_then(|s| serde_json::from_str(s).ok())
-                                .unwrap_or_default();
+                grab
+            } else {
+                None
+            };
+            let arr = grab.as_ref().and_then(|g| ArrTarget::for_grab(&config, g));
 
-                            // Step 1: Find in Sonarr Queue, Blocklist release, and delete queue item
-                            let queue_url = format!("{}/api/v3/queue?pageSize=1000&includeUnknownSeriesItems=true", primary.base_url.trim_end_matches('/'));
-                            if let Ok(res) = client.get(&queue_url).header("X-Api-Key", &primary.api_key).send().await {
-                                if let Ok(queue_json) = res.json::<serde_json::Value>().await {
-                                    let records = queue_json.get("records").and_then(|r| r.as_array()).or_else(|| queue_json.as_array());
-                                    if let Some(recs) = records {
-                                        for item in recs {
-                                            let item_id = item.get("id").and_then(|v| v.as_i64());
-                                            let download_id = item.get("downloadId").and_then(|v| v.as_str()).unwrap_or("");
-                                            let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
-
-                                            let matches_hash = !t.hash_string.is_empty() && download_id.to_lowercase().contains(&t.hash_string.to_lowercase());
-                                            let matches_grab_dl = grab.download_id.as_deref().map(|d| download_id.eq_ignore_ascii_case(d)).unwrap_or(false);
-                                            let matches_name = !t.name.is_empty() && title.eq_ignore_ascii_case(&t.name);
-                                            let matches_grab_title = title.eq_ignore_ascii_case(&grab.release_title);
-
-                                            if let (true, Some(q_id)) = (matches_hash || matches_grab_dl || matches_name || matches_grab_title, item_id) {
-                                                let del_url = format!("{}/api/v3/queue/{}?removeFromClient=false&blocklist=true&skipRedownload=false", primary.base_url.trim_end_matches('/'), q_id);
-                                                if let Ok(del_res) = client.delete(&del_url).header("X-Api-Key", &primary.api_key).send().await {
-                                                    if del_res.status().is_success() {
-                                                        info!("MediaReplacer blocklisted dead release and purged item #{} from Sonarr queue", q_id);
-                                                        re_searched = true;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Step 2: Trigger Explicit Re-Search Command
-                            let cmd_url = format!("{}/api/v3/command", primary.base_url.trim_end_matches('/'));
-                            let cmd_body = if !ep_ids.is_empty() {
-                                json!({ "name": "EpisodeSearch", "episodeIds": ep_ids })
-                            } else if let Some(series_id) = grab.series_id {
-                                json!({ "name": "SeriesSearch", "seriesId": series_id })
-                            } else {
-                                json!({})
-                            };
-
-                            if cmd_body.get("name").is_some() {
-                                match client.post(&cmd_url)
-                                    .header("X-Api-Key", &primary.api_key)
-                                    .json(&cmd_body)
-                                    .send()
-                                    .await
-                                {
-                                    Ok(res) if res.status().is_success() => {
-                                        info!("Successfully triggered Sonarr MediaReplacer search for '{}'", grab.release_title);
-                                        let _ = db.mark_grab_status(&grab.id, "replaced", true);
-                                        re_searched = true;
-                                    }
-                                    Ok(res) => {
-                                        warn!("Sonarr MediaReplacer command returned status {}", res.status());
-                                    }
-                                    Err(e) => {
-                                        error!("Failed to contact Sonarr primary for MediaReplacer: {}", e);
-                                    }
-                                }
-                            }
-                        }
-                    } else if grab.item_type == "movie" {
-                        if let Some(primary) = config.arr_for_zone(ArrApp::Radarr, grab.zone_id.as_deref()) {
-                            if let Some(movie_id) = grab.movie_id {
-                                // Step 1: Find in Radarr Queue, Blocklist release, and delete queue item
-                                let queue_url = format!("{}/api/v3/queue?pageSize=1000", primary.base_url.trim_end_matches('/'));
-                                if let Ok(res) = client.get(&queue_url).header("X-Api-Key", &primary.api_key).send().await {
-                                    if let Ok(queue_json) = res.json::<serde_json::Value>().await {
-                                        let records = queue_json.get("records").and_then(|r| r.as_array()).or_else(|| queue_json.as_array());
-                                        if let Some(recs) = records {
-                                            for item in recs {
-                                                let item_id = item.get("id").and_then(|v| v.as_i64());
-                                                let download_id = item.get("downloadId").and_then(|v| v.as_str()).unwrap_or("");
-                                                let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
-
-                                                let matches_hash = !t.hash_string.is_empty() && download_id.to_lowercase().contains(&t.hash_string.to_lowercase());
-                                                let matches_grab_dl = grab.download_id.as_deref().map(|d| download_id.eq_ignore_ascii_case(d)).unwrap_or(false);
-                                                let matches_name = !t.name.is_empty() && title.eq_ignore_ascii_case(&t.name);
-                                                let matches_grab_title = title.eq_ignore_ascii_case(&grab.release_title);
-
-                                                if let (true, Some(q_id)) = (matches_hash || matches_grab_dl || matches_name || matches_grab_title, item_id) {
-                                                    let del_url = format!("{}/api/v3/queue/{}?removeFromClient=false&blocklist=true&skipRedownload=false", primary.base_url.trim_end_matches('/'), q_id);
-                                                    if let Ok(del_res) = client.delete(&del_url).header("X-Api-Key", &primary.api_key).send().await {
-                                                        if del_res.status().is_success() {
-                                                            info!("MediaReplacer blocklisted dead release and purged item #{} from Radarr queue", q_id);
-                                                            re_searched = true;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // Step 2: Trigger Explicit MoviesSearch
-                                let cmd_url = format!("{}/api/v3/command", primary.base_url.trim_end_matches('/'));
-                                let cmd_body = json!({ "name": "MoviesSearch", "movieIds": [movie_id] });
-
-                                match client.post(&cmd_url)
-                                    .header("X-Api-Key", &primary.api_key)
-                                    .json(&cmd_body)
-                                    .send()
-                                    .await
-                                {
-                                    Ok(res) if res.status().is_success() => {
-                                        info!("Successfully triggered Radarr MediaReplacer search for '{}'", grab.release_title);
-                                        let _ = db.mark_grab_status(&grab.id, "replaced", true);
-                                        re_searched = true;
-                                    }
-                                    Ok(res) => {
-                                        warn!("Radarr MediaReplacer command returned status {}", res.status());
-                                    }
-                                    Err(e) => {
-                                        error!("Failed to contact Radarr primary for MediaReplacer: {}", e);
-                                    }
-                                }
-                            }
-                        }
-                    } else if grab.item_type == "music" {
-                        if let Some(primary) = config.arr_for_zone(ArrApp::Lidarr, grab.zone_id.as_deref()) {
-                            // Step 1: Find in Lidarr Queue, Blocklist release, and delete queue item
-                            let queue_url = format!("{}/api/v1/queue?pageSize=1000", primary.base_url.trim_end_matches('/'));
-                            if let Ok(res) = client.get(&queue_url).header("X-Api-Key", &primary.api_key).send().await {
-                                if let Ok(queue_json) = res.json::<serde_json::Value>().await {
-                                    let records = queue_json.get("records").and_then(|r| r.as_array()).or_else(|| queue_json.as_array());
-                                    if let Some(recs) = records {
-                                        for item in recs {
-                                            let item_id = item.get("id").and_then(|v| v.as_i64());
-                                            let download_id = item.get("downloadId").and_then(|v| v.as_str()).unwrap_or("");
-                                            let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
-
-                                            let matches_hash = !t.hash_string.is_empty() && download_id.to_lowercase().contains(&t.hash_string.to_lowercase());
-                                            let matches_grab_dl = grab.download_id.as_deref().map(|d| download_id.eq_ignore_ascii_case(d)).unwrap_or(false);
-                                            let matches_name = !t.name.is_empty() && title.eq_ignore_ascii_case(&t.name);
-                                            let matches_grab_title = title.eq_ignore_ascii_case(&grab.release_title);
-
-                                            if let (true, Some(q_id)) = (matches_hash || matches_grab_dl || matches_name || matches_grab_title, item_id) {
-                                                let del_url = format!("{}/api/v1/queue/{}?removeFromClient=false&blocklist=true&skipRedownload=false", primary.base_url.trim_end_matches('/'), q_id);
-                                                if let Ok(del_res) = client.delete(&del_url).header("X-Api-Key", &primary.api_key).send().await {
-                                                    if del_res.status().is_success() {
-                                                        info!("MediaReplacer blocklisted dead release and purged item #{} from Lidarr queue", q_id);
-                                                        re_searched = true;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Step 2: Trigger Explicit AlbumSearch or ArtistSearch
-                            let cmd_url = format!("{}/api/v1/command", primary.base_url.trim_end_matches('/'));
-                            let cmd_body = if let Some(album_id) = grab.album_id {
-                                json!({ "name": "AlbumSearch", "albumIds": [album_id] })
-                            } else if let Some(artist_id) = grab.artist_id {
-                                json!({ "name": "ArtistSearch", "artistId": artist_id })
-                            } else {
-                                json!({})
-                            };
-
-                            if cmd_body.get("name").is_some() {
-                                match client.post(&cmd_url)
-                                    .header("X-Api-Key", &primary.api_key)
-                                    .json(&cmd_body)
-                                    .send()
-                                    .await
-                                {
-                                    Ok(res) if res.status().is_success() => {
-                                        info!("Successfully triggered Lidarr MediaReplacer search for '{}'", grab.release_title);
-                                        let _ = db.mark_grab_status(&grab.id, "replaced", true);
-                                        re_searched = true;
-                                    }
-                                    Ok(res) => {
-                                        warn!("Lidarr MediaReplacer command returned status {}", res.status());
-                                    }
-                                    Err(e) => {
-                                        error!("Failed to contact Lidarr primary for MediaReplacer: {}", e);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            // 2. Blocklist the dead release in the Arr app (without letting it search yet).
+            if let (Some(arr), Some(grab)) = (&arr, &grab) {
+                arr.blocklist_queue_item(&client, &t.hash_string, &t.name, grab).await;
             }
 
-            // 2. Auto-delete from the fetcher if enabled
+            // 3. Remove it from the fetcher. Library files are never touched: Sonarr/Radarr
+            //    replace them on their own when they import something better.
+            let mut removed = false;
             if config.rule_pipeline.auto_delete_unregistered {
                 // A cross-seed of the same release usually shares its files, so those must stay.
                 let delete_data = name_counts.get(&t.name).copied().unwrap_or(0) <= 1;
@@ -430,27 +353,44 @@ pub async fn run_pipeline_loop(
                 );
                 let Some(fetcher) = fetcher_pool.get_client(&t.node) else { continue };
                 if let Err(e) = fetcher.remove_torrents(&[t.id], delete_data).await {
+                    // Not removed: don't search either, and try again on a later pass.
+                    handled.remove(&key);
                     warn!("Could not remove torrent '{}' from node '{}': {}", t.name, t.node, e);
                     continue;
                 }
+                removed = true;
+            }
 
-                let msg = if re_searched {
-                    format!(
-                        "🔄 **MediaReplacer Activated**: Torrent `{}` on `{}` was trumped/unregistered (_{}_).\nRemoved it from the fetcher and asked Sonarr/Radarr to search for a replacement. Your library was not changed.",
+            // 4. Then search for a replacement, once.
+            let mut re_searched = false;
+            if let (Some(arr), Some(grab)) = (&arr, &grab) {
+                re_searched = arr.search(&client, grab).await;
+                if re_searched {
+                    let _ = db.mark_grab_status(&grab.id, "replaced", true);
+                }
+            }
+
+            if removed || re_searched {
+                let msg = match (removed, re_searched) {
+                    (true, true) => format!(
+                        "🔄 **MediaReplacer Activated**: Torrent `{}` on `{}` was trumped/unregistered (_{}_).\nRemoved it from the fetcher and asked {} to search for a replacement. Your library was not changed.",
+                        t.name, t.node, error_reason, arr.as_ref().map(|a| a.app_name).unwrap_or("the Arr app")
+                    ),
+                    (true, false) => format!(
+                        "🗑️ **Error Pipeline**: Torrent `{}` on `{}` was unregistered (_{}_) and removed from the fetcher.",
                         t.name, t.node, error_reason
-                    )
-                } else {
-                    format!(
-                        "🗑️ **Error Pipeline**: Torrent `{}` on `{}` was unregistered (_{}_) and auto-purged.",
-                        t.name, t.node, error_reason
-                    )
+                    ),
+                    _ => format!(
+                        "🔎 **MediaReplacer**: Torrent `{}` on `{}` is unregistered (_{}_). Asked {} to search for a replacement; the torrent was left in place (auto-remove is off).",
+                        t.name, t.node, error_reason, arr.as_ref().map(|a| a.app_name).unwrap_or("the Arr app")
+                    ),
                 };
 
                 NotificationManager::dispatch(&config.notifications, "torrent.error_fixed", None, "Conduit Self-Healing Alert", &msg, Some("#e63946")).await;
                 let _ = db.log_event(
                     "pipeline_error_fixed",
                     "warn",
-                    &format!("Auto-resolved broken torrent '{}' on '{}' (reason: {})", t.name, t.node, error_reason),
+                    &format!("Handled unregistered torrent '{}' on '{}' (reason: {}; removed: {removed}; searched: {re_searched})", t.name, t.node, error_reason),
                     None,
                 );
             }
@@ -509,6 +449,19 @@ mod tests {
         assert_eq!(reason(2, outage, &["Could not connect to tracker"]), None);
         let old_saved_pattern = Regex::new("(?i)unregistered|torrent deleted|not found").unwrap();
         assert_eq!(unregistered_reason(2, outage, [outage], &old_saved_pattern), None);
+    }
+
+    #[test]
+    fn a_working_second_tracker_keeps_the_torrent() {
+        let re = Regex::new(&crate::config::RulePipelineConfig::default().unregistered_pattern).unwrap();
+        let tr = |ok: bool, msg: &str| fetcher_core::TrackerStat {
+            announce: String::new(), host: String::new(), seeder_count: 0, leecher_count: 0, download_count: 0,
+            last_announce_succeeded: ok, last_announce_result: msg.into(), is_backup: false,
+            last_announce_time: None, next_announce_time: None,
+        };
+        assert!(another_tracker_works(&[tr(false, "Unregistered torrent"), tr(true, "Success")], &re));
+        assert!(!another_tracker_works(&[tr(false, "Unregistered torrent"), tr(false, "Connection failed")], &re));
+        assert!(!another_tracker_works(&[tr(true, "Success")], &re), "one tracker: decided by its own message");
     }
 
     #[test]

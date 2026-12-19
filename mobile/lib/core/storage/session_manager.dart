@@ -13,7 +13,13 @@ class SessionManager {
   // which on both platforms is plaintext on disk and readable from an unencrypted
   // backup or a rooted/jailbroken device. Everything else here (server URL, username,
   // setup-completed flag) isn't sensitive and stays in SharedPreferences.
-  static const FlutterSecureStorage _secureStorage = FlutterSecureStorage();
+  // On iOS the token stays on this device: it isn't synced to iCloud Keychain or restored
+  // from a backup onto another phone.
+  static const FlutterSecureStorage _secureStorage = FlutterSecureStorage(
+    iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock_this_device),
+  );
+  // How earlier versions stored it, read once so an upgrade doesn't sign anyone out.
+  static const FlutterSecureStorage _legacySecureStorage = FlutterSecureStorage();
 
   static Future<void> saveSession({
     required String serverUrl,
@@ -41,6 +47,14 @@ class SessionManager {
   static Future<String?> getAuthToken() async {
     final secureToken = await _secureStorage.read(key: _keyAuthToken);
     if (secureToken != null) return secureToken;
+
+    // Saved by an earlier version with the old keychain setting: move it to the new one.
+    final older = await _legacySecureStorage.read(key: _keyAuthToken).catchError((_) => null);
+    if (older != null && older.isNotEmpty) {
+      await _legacySecureStorage.delete(key: _keyAuthToken).catchError((_) {});
+      await _secureStorage.write(key: _keyAuthToken, value: older);
+      return older;
+    }
 
     // One-time migration: a token saved by a version of this app before secure
     // storage was introduced is still sitting in plaintext SharedPreferences. Move it
@@ -92,5 +106,6 @@ class SessionManager {
     await prefs.remove(_keySetupCompleted);
     await prefs.remove(_keyAuthToken); // pre-secure-storage legacy key, if never migrated
     await _secureStorage.delete(key: _keyAuthToken);
+    await _legacySecureStorage.delete(key: _keyAuthToken).catchError((_) {});
   }
 }

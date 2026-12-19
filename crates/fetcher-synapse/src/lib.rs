@@ -35,16 +35,20 @@ pub struct SynapseClient {
 
 impl SynapseClient {
     pub fn new(config: FetcherNodeConfig) -> Self {
+        // Synapse's gRPC server has no TLS yet. Connecting in the clear when TLS was asked for
+        // would send the node's token unprotected, so the node stays offline instead.
         if config.use_ssl {
-            tracing::warn!(
-                "Synapse node '{}' has use_ssl set, but synapse.v2's gRPC server has no TLS \
-                 support yet — connecting over plaintext HTTP/2 anyway.",
+            tracing::error!(
+                "Synapse node '{}' has TLS turned on, but Synapse doesn't support TLS yet. Conduit \
+                 won't connect (that would send its token unencrypted). Turn TLS off for this node, \
+                 or put it behind a TLS proxy on a trusted network.",
                 config.name
             );
         }
 
-        let uri = format!("http://{}:{}", config.host, config.port);
-        let mut client = SdkClient::connect_lazy(&uri).unwrap_or_else(|e| {
+        let uri = format!("http://{}:{}", fetcher_core::url_host(&config.host), config.port);
+        let target = if config.use_ssl { "http://127.0.0.1:1".to_string() } else { uri.clone() };
+        let mut client = SdkClient::connect_lazy(&target).unwrap_or_else(|e| {
             tracing::error!(
                 "Synapse node '{}' has an invalid host/port ({}: {}); this node will fail to \
                  connect until its config is fixed: {e}",
@@ -55,8 +59,10 @@ impl SynapseClient {
             SdkClient::connect_lazy("http://127.0.0.1:1").expect("fallback endpoint is valid")
         });
 
-        if let Some(token) = config.password.as_deref().filter(|p| !p.is_empty()) {
-            client = client.with_auth_token(token);
+        if !config.use_ssl {
+            if let Some(token) = config.password.as_deref().filter(|p| !p.is_empty()) {
+                client = client.with_auth_token(token);
+            }
         }
 
         let cache = SynapseLiveCache::spawn(client.clone());
@@ -612,7 +618,8 @@ impl TorrentClientTrait for SynapseClient {
             seed_ratio_limit: patch.seed_ratio_limit.map(|v| proto::v2::OptionalDouble { value: v }),
             seed_time_limit_secs: patch
                 .seed_time_limit_secs
-                .map(|v| proto::v2::OptionalUint64 { value: v.map(|v| v as u64) }),
+                // A negative limit means "none" (it used to wrap to a huge number of seconds).
+                .map(|v| proto::v2::OptionalUint64 { value: v.filter(|v| *v >= 0).map(|v| v as u64) }),
         };
         let resp = self
             .client

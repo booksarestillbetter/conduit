@@ -71,7 +71,7 @@ pub async fn dispatch_or_update_mattermost_card(
 
     // 1. If Bot Token is configured with Server URL & Channel ID, use REST API v4
     if !bot_token.is_empty() && !server_url.is_empty() {
-        let client = reqwest::Client::builder()
+        let client = crate::net::client_builder()
             .timeout(std::time::Duration::from_secs(10))
             .connect_timeout(std::time::Duration::from_secs(5))
             .build()
@@ -116,7 +116,7 @@ pub async fn dispatch_or_update_mattermost_card(
                         .header("Authorization", format!("Bearer {}", bot_token))
                         .json(&update_payload)
                         .send()
-                        .await?;
+                        .await.map_err(|e| anyhow::anyhow!(crate::net::error_text(&e)))?;
 
                     if resp.status().is_success() {
                         info!("🔄 Mattermost card updated in-place (Post ID: {}): '{}'", post_id, title);
@@ -153,7 +153,7 @@ pub async fn dispatch_or_update_mattermost_card(
                 .header("Authorization", format!("Bearer {}", bot_token))
                 .json(&post_body)
                 .send()
-                .await?;
+                .await.map_err(|e| anyhow::anyhow!(crate::net::error_text(&e)))?;
 
             if resp.status().is_success() {
                 let post_resp: MattermostPostResponse = resp.json().await?;
@@ -192,7 +192,7 @@ pub async fn send_mattermost_notification(
     let channel_id = config.channel_id.as_deref().unwrap_or("").trim();
 
     if !bot_token.is_empty() && !server_url.is_empty() && !channel_id.is_empty() {
-        let client = reqwest::Client::builder()
+        let client = crate::net::client_builder()
             .timeout(std::time::Duration::from_secs(10))
             .connect_timeout(std::time::Duration::from_secs(5))
             .build()
@@ -215,7 +215,7 @@ pub async fn send_mattermost_notification(
             .header("Authorization", format!("Bearer {}", bot_token))
             .json(&payload)
             .send()
-            .await?;
+            .await.map_err(|e| anyhow::anyhow!(crate::net::error_text(&e)))?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -253,12 +253,12 @@ pub async fn send_mattermost_notification(
         }],
     };
 
-    let client = reqwest::Client::builder()
+    let client = crate::net::client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .connect_timeout(std::time::Duration::from_secs(5))
         .build()
         .unwrap_or_default();
-    let resp = client.post(config.webhook_url.trim()).json(&payload).send().await?;
+    let resp = client.post(config.webhook_url.trim()).json(&payload).send().await.map_err(|e| anyhow::anyhow!(crate::net::error_text(&e)))?;
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -313,12 +313,12 @@ pub async fn send_mattermost_rich_notification(
         }],
     };
 
-    let client = reqwest::Client::builder()
+    let client = crate::net::client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .connect_timeout(std::time::Duration::from_secs(5))
         .build()
         .unwrap_or_default();
-    let resp = client.post(config.webhook_url.trim()).json(&payload).send().await?;
+    let resp = client.post(config.webhook_url.trim()).json(&payload).send().await.map_err(|e| anyhow::anyhow!(crate::net::error_text(&e)))?;
 
     if !resp.status().is_success() {
         let status = resp.status();

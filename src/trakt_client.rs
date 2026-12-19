@@ -67,6 +67,31 @@ fn auth_headers(req: reqwest::RequestBuilder, client_id: &str, access_token: &st
         .header("Authorization", format!("Bearer {}", access_token))
 }
 
+/// Sends a request, waiting and retrying (twice at most) when Trakt says "too many requests".
+/// Trakt's limits are per user, and the `Retry-After` header says how long to wait.
+async fn send_with_retry(req: reqwest::RequestBuilder) -> anyhow::Result<reqwest::Response> {
+    let mut attempt = 0;
+    loop {
+        let Some(this) = req.try_clone() else {
+            return Ok(req.send().await?);
+        };
+        let res = this.send().await?;
+        if res.status().as_u16() != 429 || attempt >= 2 {
+            return Ok(res);
+        }
+        let wait = res
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(10)
+            .clamp(1, 60);
+        tracing::info!("Trakt asked to slow down; retrying in {wait}s");
+        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+        attempt += 1;
+    }
+}
+
 /// `GET /sync/history`: every play since `since` (or ever), newest first, read page by page.
 pub async fn fetch_history(
     base_url: &str,
@@ -84,7 +109,7 @@ pub async fn fetch_history(
         let req = http_client()
             .get(format!("{}/sync/history", base_url.trim_end_matches('/')))
             .query(&query);
-        let res = auth_headers(req, client_id, access_token).send().await?.error_for_status()?;
+        let res = send_with_retry(auth_headers(req, client_id, access_token)).await?.error_for_status()?;
         let pages: u32 = res
             .headers()
             .get("x-pagination-page-count")
@@ -102,9 +127,7 @@ pub async fn fetch_history(
 /// `POST /sync/history`. Returns how many plays Trakt recorded.
 pub async fn add_to_history(base_url: &str, client_id: &str, access_token: &str, body: &serde_json::Value) -> anyhow::Result<i64> {
     let req = http_client().post(format!("{}/sync/history", base_url.trim_end_matches('/')));
-    let res: serde_json::Value = auth_headers(req, client_id, access_token)
-        .json(body)
-        .send()
+    let res: serde_json::Value = send_with_retry(auth_headers(req, client_id, access_token).json(body))
         .await?
         .error_for_status()?
         .json()
@@ -283,6 +306,11 @@ pub fn keep_newer_tokens(stored: &crate::config::TraktConfig, incoming: &mut cra
 /// refresh fails, the current token is returned anyway (it may still work, and the failure is
 /// logged); the next cycle tries again.
 pub async fn current_access_token(config_mgr: &ConfigManager, base_url: &str, now: i64) -> Option<String> {
+    // Trakt refresh tokens work once. Two callers refreshing at the same moment would spend
+    // the same token twice and lose the session, so refreshes take turns, and each re-checks
+    // after waiting (the other may already have refreshed).
+    static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _turn = REFRESH.lock().await;
     let config = config_mgr.get().await;
     let trakt = &config.trakt;
     let access = trakt.access_token.clone().filter(|t| !t.is_empty());
@@ -296,17 +324,21 @@ pub async fn current_access_token(config_mgr: &ConfigManager, base_url: &str, no
         Ok(new) => {
             // Read the config again just before saving so edits made in the meantime survive;
             // only the three token fields change.
-            let mut latest = config_mgr.get().await;
-            latest.trakt.access_token = Some(new.access_token.clone());
-            latest.trakt.refresh_token = Some(new.refresh_token);
-            latest.trakt.token_expiry = Some(new.expires_at);
-            match config_mgr.update(latest).await {
+            let access_token = new.access_token.clone();
+            let saved = config_mgr
+                .modify(|latest| {
+                    latest.trakt.access_token = Some(new.access_token);
+                    latest.trakt.refresh_token = Some(new.refresh_token);
+                    latest.trakt.token_expiry = Some(new.expires_at);
+                })
+                .await;
+            match saved {
                 Ok(()) => info!("Refreshed the Trakt access token"),
                 Err(e) => warn!(
                     "Refreshed the Trakt token but could not save it ({e}); Trakt may need to be re-authorized after a restart"
                 ),
             }
-            Some(new.access_token)
+            Some(access_token)
         }
         Err(e) => {
             warn!("Trakt token refresh failed: {e}");

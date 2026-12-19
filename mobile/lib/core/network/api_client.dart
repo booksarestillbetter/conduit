@@ -53,8 +53,37 @@ class ReleaseCandidate {
   }
 }
 
+/// Thrown when the account has two-factor sign-in on and no (or a wrong) code was given.
+class TwoFactorRequired implements Exception {
+  final String message;
+  TwoFactorRequired([this.message = 'Enter the 6-digit code from your authenticator app.']);
+  @override
+  String toString() => message;
+}
+
+/// One shared connection pool for every request. A 401 on a request that carried a session
+/// token means the session ended (expired, revoked, password changed): it's reported on
+/// [ApiClient.sessionExpired] so the app can return to sign-in.
+class _SessionClient extends http.BaseClient {
+  final http.Client _inner = http.Client();
+  final StreamController<void> expired = StreamController<void>.broadcast();
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    final response = await _inner.send(request);
+    if (response.statusCode == 401 && request.headers.containsKey('Authorization')) {
+      expired.add(null);
+    }
+    return response;
+  }
+}
+
 class ApiClient {
   static const Duration _timeout = Duration(seconds: 10);
+  static final _SessionClient _http = _SessionClient();
+
+  /// Fires when the server rejects the saved session.
+  static Stream<void> get sessionExpired => _http.expired.stream;
 
   static Future<Map<String, String>> _getHeaders({bool requireAuth = true}) async {
     final headers = {
@@ -82,7 +111,7 @@ class ApiClient {
 
     final uri = Uri.parse('$baseUrl/api/auth/mobile/pair');
     try {
-      final response = await http.post(
+      final response = await _http.post(
         uri,
         headers: {'Content-Type': 'application/json'},
         body: jsonEncode({
@@ -136,7 +165,7 @@ class ApiClient {
     if (baseUrl.endsWith('/')) baseUrl = baseUrl.substring(0, baseUrl.length - 1);
 
     final uri = Uri.parse('$baseUrl/api/auth/login');
-    final response = await http.post(
+    final response = await _http.post(
       uri,
       headers: {'Content-Type': 'application/json'},
       body: jsonEncode({
@@ -148,6 +177,10 @@ class ApiClient {
 
     if (response.statusCode >= 200 && response.statusCode < 300) {
       final data = jsonDecode(response.body) as Map<String, dynamic>;
+      // Two-step sign-in: the password was right, now the server wants the 2FA code.
+      if (data['requires_2fa'] == true || data['token'] == null) {
+        throw TwoFactorRequired();
+      }
       final token = data['token'] as String;
       await SessionManager.saveSession(
         serverUrl: baseUrl,
@@ -167,7 +200,7 @@ class ApiClient {
 
     final uri = Uri.parse('$baseUrl/api/auth/ws-ticket');
     final headers = await _getHeaders();
-    final response = await http.post(uri, headers: headers).timeout(_timeout);
+    final response = await _http.post(uri, headers: headers).timeout(_timeout);
 
     if (response.statusCode == 200) {
       final data = jsonDecode(response.body) as Map<String, dynamic>;
@@ -188,7 +221,7 @@ class ApiClient {
     if (zone != null && zone.isNotEmpty) queryParams['zone'] = zone;
 
     final uri = Uri.parse('$baseUrl/api/torrents').replace(queryParameters: queryParams.isNotEmpty ? queryParams : null);
-    final response = await http.get(uri, headers: await _getHeaders()).timeout(_timeout);
+    final response = await _http.get(uri, headers: await _getHeaders()).timeout(_timeout);
     if (response.statusCode == 200) {
       final data = jsonDecode(response.body);
       if (data is List) {
@@ -206,8 +239,8 @@ class ApiClient {
     final baseUrl = await SessionManager.getServerUrl();
     if (baseUrl == null) return null;
 
-    final response = await http.get(
-      Uri.parse('$baseUrl/api/torrents/$compoundId'),
+    final response = await _http.get(
+      Uri.parse('$baseUrl/api/torrents/${Uri.encodeComponent(compoundId)}'),
       headers: await _getHeaders(),
     ).timeout(_timeout);
 
@@ -227,8 +260,8 @@ class ApiClient {
     final baseUrl = await SessionManager.getServerUrl();
     if (baseUrl == null) return false;
 
-    final response = await http.post(
-      Uri.parse('$baseUrl/api/torrents/$compoundId/start'),
+    final response = await _http.post(
+      Uri.parse('$baseUrl/api/torrents/${Uri.encodeComponent(compoundId)}/start'),
       headers: await _getHeaders(),
     ).timeout(_timeout);
     return response.statusCode == 200;
@@ -238,8 +271,8 @@ class ApiClient {
     final baseUrl = await SessionManager.getServerUrl();
     if (baseUrl == null) return false;
 
-    final response = await http.post(
-      Uri.parse('$baseUrl/api/torrents/$compoundId/stop'),
+    final response = await _http.post(
+      Uri.parse('$baseUrl/api/torrents/${Uri.encodeComponent(compoundId)}/stop'),
       headers: await _getHeaders(),
     ).timeout(_timeout);
     return response.statusCode == 200;
@@ -249,8 +282,8 @@ class ApiClient {
     final baseUrl = await SessionManager.getServerUrl();
     if (baseUrl == null) return false;
 
-    final response = await http.delete(
-      Uri.parse('$baseUrl/api/torrents/$compoundId?delete_files=$deleteFiles'),
+    final response = await _http.delete(
+      Uri.parse('$baseUrl/api/torrents/${Uri.encodeComponent(compoundId)}?delete_data=$deleteFiles'),
       headers: await _getHeaders(),
     ).timeout(_timeout);
     return response.statusCode == 200;
@@ -260,8 +293,8 @@ class ApiClient {
     final baseUrl = await SessionManager.getServerUrl();
     if (baseUrl == null) return false;
 
-    final response = await http.post(
-      Uri.parse('$baseUrl/api/torrents/$compoundId/queue-move'),
+    final response = await _http.post(
+      Uri.parse('$baseUrl/api/torrents/${Uri.encodeComponent(compoundId)}/queue-move'),
       headers: await _getHeaders(),
       body: jsonEncode({'direction': direction}),
     ).timeout(_timeout);
@@ -272,35 +305,37 @@ class ApiClient {
     final baseUrl = await SessionManager.getServerUrl();
     if (baseUrl == null) return false;
 
-    final response = await http.post(
-      Uri.parse('$baseUrl/api/torrents/$compoundId/sequential-download'),
+    final response = await _http.post(
+      Uri.parse('$baseUrl/api/torrents/${Uri.encodeComponent(compoundId)}/sequential-download'),
       headers: await _getHeaders(),
       body: jsonEncode({'enabled': enabled}),
     ).timeout(_timeout);
     return response.statusCode == 200;
   }
 
-  static Future<bool> reannounce(String compoundId) async {
+  /// Reannounce and recheck go through the bulk endpoint (there are no per-torrent routes).
+  static Future<bool> _bulk(String compoundId, String action) async {
     final baseUrl = await SessionManager.getServerUrl();
     if (baseUrl == null) return false;
 
-    final response = await http.post(
-      Uri.parse('$baseUrl/api/torrents/$compoundId/reannounce'),
+    final response = await _http.post(
+      Uri.parse('$baseUrl/api/torrents/bulk'),
       headers: await _getHeaders(),
+      body: jsonEncode({'compound_ids': [compoundId], 'action': action}),
     ).timeout(_timeout);
-    return response.statusCode == 200;
+    if (response.statusCode != 200) return false;
+    try {
+      final results = jsonDecode(response.body) as Map<String, dynamic>;
+      final r = results[compoundId];
+      return r == null || (r is Map && r['status'] != 'error');
+    } catch (_) {
+      return true;
+    }
   }
 
-  static Future<bool> recheck(String compoundId) async {
-    final baseUrl = await SessionManager.getServerUrl();
-    if (baseUrl == null) return false;
+  static Future<bool> reannounce(String compoundId) => _bulk(compoundId, 'reannounce');
 
-    final response = await http.post(
-      Uri.parse('$baseUrl/api/torrents/$compoundId/recheck'),
-      headers: await _getHeaders(),
-    ).timeout(_timeout);
-    return response.statusCode == 200;
-  }
+  static Future<bool> recheck(String compoundId) => _bulk(compoundId, 'verify');
 
   // --- Turtle Mode ---
 
@@ -308,7 +343,7 @@ class ApiClient {
     final baseUrl = await SessionManager.getServerUrl();
     if (baseUrl == null) return false;
 
-    final response = await http.post(
+    final response = await _http.post(
       Uri.parse('$baseUrl/api/nodes/turtle-mode'),
       headers: await _getHeaders(),
       body: jsonEncode({'enabled': enabled}),
@@ -323,7 +358,7 @@ class ApiClient {
     if (baseUrl == null) return [];
 
     try {
-      final response = await http.get(
+      final response = await _http.get(
         Uri.parse('$baseUrl/api/nodes'),
         headers: await _getHeaders(),
       ).timeout(_timeout);
@@ -343,7 +378,7 @@ class ApiClient {
     if (baseUrl == null) return [];
 
     try {
-      final response = await http.get(
+      final response = await _http.get(
         Uri.parse('$baseUrl/api/system/health'),
         headers: await _getHeaders(),
       ).timeout(_timeout);
@@ -367,8 +402,9 @@ class ApiClient {
     if (baseUrl == null) return {};
 
     try {
-      final response = await http.get(
-        Uri.parse('$baseUrl/api/settings'),
+      final response = await _http.get(
+        // Zones and names only; works for every role (the full /api/settings is admin-only).
+        Uri.parse('$baseUrl/api/ui/bootstrap'),
         headers: await _getHeaders(),
       ).timeout(_timeout);
 
@@ -390,7 +426,7 @@ class ApiClient {
       if (zone != null && zone.isNotEmpty) queryParams['zone'] = zone;
 
       final uri = Uri.parse('$baseUrl/api/arr/pipeline').replace(queryParameters: queryParams);
-      final response = await http.get(uri, headers: await _getHeaders()).timeout(_timeout);
+      final response = await _http.get(uri, headers: await _getHeaders()).timeout(_timeout);
 
       if (response.statusCode == 200 && response.body.trim().startsWith('[')) {
         final data = jsonDecode(response.body);
@@ -420,7 +456,7 @@ class ApiClient {
       if (zone != null && zone.isNotEmpty) queryParams['zone'] = zone;
 
       final uri = Uri.parse('$baseUrl/api/arr/grabs').replace(queryParameters: queryParams);
-      final response = await http.get(uri, headers: await _getHeaders()).timeout(_timeout);
+      final response = await _http.get(uri, headers: await _getHeaders()).timeout(_timeout);
 
       if (response.statusCode == 200 && response.body.trim().startsWith('[')) {
         final data = jsonDecode(response.body);
@@ -436,8 +472,8 @@ class ApiClient {
     final baseUrl = await SessionManager.getServerUrl();
     if (baseUrl == null) return false;
 
-    final response = await http.post(
-      Uri.parse('$baseUrl/api/arr/pipeline/$grabId/re-search'),
+    final response = await _http.post(
+      Uri.parse('$baseUrl/api/arr/pipeline/${Uri.encodeComponent(grabId)}/re-search'),
       headers: await _getHeaders(),
     ).timeout(_timeout);
     return response.statusCode == 200;
@@ -447,8 +483,8 @@ class ApiClient {
     final baseUrl = await SessionManager.getServerUrl();
     if (baseUrl == null) return false;
 
-    final response = await http.delete(
-      Uri.parse('$baseUrl/api/arr/pipeline/$grabId'),
+    final response = await _http.delete(
+      Uri.parse('$baseUrl/api/arr/pipeline/${Uri.encodeComponent(grabId)}'),
       headers: await _getHeaders(),
     ).timeout(_timeout);
     return response.statusCode == 200;
@@ -473,7 +509,7 @@ class ApiClient {
     if (zoneId != null && zoneId.isNotEmpty) queryParams['zone_id'] = zoneId;
 
     final uri = Uri.parse('$baseUrl/api/arr/search/releases').replace(queryParameters: queryParams);
-    final response = await http.get(uri, headers: await _getHeaders()).timeout(const Duration(seconds: 25));
+    final response = await _http.get(uri, headers: await _getHeaders()).timeout(const Duration(seconds: 25));
 
     if (response.statusCode == 200) {
       final data = jsonDecode(response.body);
@@ -493,7 +529,7 @@ class ApiClient {
     final baseUrl = await SessionManager.getServerUrl();
     if (baseUrl == null) return false;
 
-    final response = await http.post(
+    final response = await _http.post(
       Uri.parse('$baseUrl/api/arr/search/grab'),
       headers: await _getHeaders(),
       body: jsonEncode({

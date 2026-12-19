@@ -58,26 +58,26 @@ impl AsnDb {
     }
 
     pub fn lookup(&self, ip: IpAddr) -> Option<AsnInfo> {
+        // Peers often show up as "::ffff:1.2.3.4"; those are IPv4 addresses.
+        let ip = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+            v4 => v4,
+        };
+        // Ranges are sorted by start. The nearest one may end early when a smaller range sits
+        // inside a bigger one, so look back a few entries for one that covers the address.
+        const LOOK_BACK: usize = 8;
         match ip {
             IpAddr::V4(v4) => {
                 let target = u32::from(v4);
                 let idx = self.v4.partition_point(|r| r.start <= target);
-                let r = idx.checked_sub(1).map(|i| &self.v4[i])?;
-                (target <= r.end).then(|| AsnInfo {
-                    country_code: r.country.clone(),
-                    asn: r.asn,
-                    as_name: r.name.clone(),
-                })
+                let r = self.v4[idx.saturating_sub(LOOK_BACK)..idx].iter().rev().find(|r| target <= r.end)?;
+                Some(AsnInfo { country_code: r.country.clone(), asn: r.asn, as_name: r.name.clone() })
             }
             IpAddr::V6(v6) => {
                 let target = u128::from(v6);
                 let idx = self.v6.partition_point(|r| r.start <= target);
-                let r = idx.checked_sub(1).map(|i| &self.v6[i])?;
-                (target <= r.end).then(|| AsnInfo {
-                    country_code: r.country.clone(),
-                    asn: r.asn,
-                    as_name: r.name.clone(),
-                })
+                let r = self.v6[idx.saturating_sub(LOOK_BACK)..idx].iter().rev().find(|r| target <= r.end)?;
+                Some(AsnInfo { country_code: r.country.clone(), asn: r.asn, as_name: r.name.clone() })
             }
         }
     }
@@ -87,9 +87,15 @@ impl AsnDb {
 /// iptoasn.com's "Not routed" / unallocated entries — skipped, since there's nothing useful to
 /// report for them (never real torrent peers in practice).
 pub fn parse_tsv_gz(bytes: &[u8]) -> anyhow::Result<AsnDb> {
-    let mut decoder = flate2::read::GzDecoder::new(bytes);
+    // The real file is ~60 MB unpacked; cap it so a bad download can't fill memory.
+    const MAX_UNPACKED: u64 = 512 * 1024 * 1024;
+    let decoder = flate2::read::GzDecoder::new(bytes);
+    let mut limited = decoder.take(MAX_UNPACKED + 1);
     let mut text = String::new();
-    decoder.read_to_string(&mut text)?;
+    limited.read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_UNPACKED {
+        anyhow::bail!("ASN database is larger than expected; refusing it");
+    }
 
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();

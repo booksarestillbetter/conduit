@@ -104,6 +104,15 @@ impl TaskHandle {
         }
     }
 
+    /// Records that the engine is alive without changing its state, so a "Degraded" from
+    /// `tick_err` stays visible until the engine itself reports success.
+    pub fn beat(&self) {
+        let mut reg = self.registry.write();
+        if let Some(status) = reg.get_mut(self.name) {
+            status.last_tick_at = Some(Utc::now());
+        }
+    }
+
     pub fn tick_err(&self, err: impl Into<String>) {
         let mut reg = self.registry.write();
         if let Some(status) = reg.get_mut(self.name) {

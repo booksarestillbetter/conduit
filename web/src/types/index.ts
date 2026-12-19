@@ -366,6 +366,8 @@ export interface TransmissionNodeConfig {
   username?: string;
   password?: string;
   use_ssl: boolean;
+  /** Check the node's HTTPS certificate (default true). Off for self-signed certificates. */
+  verify_tls?: boolean;
   enabled: boolean;
   fetcher_only: boolean;
   tv_pre?: string;

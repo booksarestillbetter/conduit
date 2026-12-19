@@ -19,9 +19,11 @@ fn is_host_all_passive(pool: &FetcherPool, t_list: &[UnifiedTorrent]) -> bool {
 /// Ensures the canary probe is running, then reports whether its most recent announce to
 /// `tracker_host` succeeded. A missing canary (removed/completed) is treated as recovered,
 /// matching this engine's long-standing "nothing left to watch, stop blocking" behavior.
-async fn check_canary_recovered(pool: &FetcherPool, tracker_host: &str, canary_opt: Option<&UnifiedTorrent>) -> bool {
+async fn check_canary_recovered(pool: &FetcherPool, tracker_host: &str, canary_id: &str, canary_opt: Option<&UnifiedTorrent>) -> bool {
     let Some(canary) = canary_opt else {
-        return true;
+        // Gone because its node is offline says nothing about the tracker: keep waiting.
+        let node = canary_id.split_once(':').map(|(n, _)| n).unwrap_or("");
+        return pool.is_node_connected(node);
     };
     if canary.raw_status == 0 {
         if let Some(client) = pool.get_client(&canary.node) {
@@ -39,6 +41,24 @@ async fn check_canary_recovered(pool: &FetcherPool, tracker_host: &str, canary_o
         }
     }
     false
+}
+
+/// Stops the running torrents among `candidates` (except the canary) with one request per
+/// node, returning the compound ids that were stopped.
+async fn stop_running(pool: &FetcherPool, candidates: &[UnifiedTorrent], canary_id: &str) -> Vec<String> {
+    let mut by_node: HashMap<&str, Vec<i64>> = HashMap::new();
+    for t in candidates.iter().filter(|t| t.compound_id != canary_id && t.raw_status != 0) {
+        by_node.entry(t.node.as_str()).or_default().push(t.id);
+    }
+    let mut stopped = Vec::new();
+    for (node, ids) in by_node {
+        if let Some(client) = pool.get_client(node) {
+            if client.stop_torrents(&ids).await.is_ok() {
+                stopped.extend(ids.iter().map(|id| format!("{node}:{id}")));
+            }
+        }
+    }
+    stopped
 }
 
 async fn resume_compound_ids(pool: &FetcherPool, compound_ids: &[String]) {
@@ -78,9 +98,11 @@ pub async fn run_circuit_breaker_loop(
             // Group torrents by tracker announce host
             let mut tracker_map: HashMap<String, Vec<UnifiedTorrent>> = HashMap::new();
             for t in torrents {
+                // Once per host, even when a torrent lists the same tracker twice.
+                let mut seen = std::collections::HashSet::new();
                 for ts in &t.tracker_stats {
                     let host = ts.host.clone();
-                    if !host.is_empty() && host != "DHT" && host != "PEX" && host != "LPD" {
+                    if !host.is_empty() && host != "DHT" && host != "PEX" && host != "LPD" && seen.insert(host.clone()) {
                         tracker_map.entry(host).or_default().push(t.clone());
                     }
                 }
@@ -117,12 +139,14 @@ pub async fn run_circuit_breaker_loop(
                 });
 
                 let tripped_secs = (now - breaker.tripped_at).max(0);
+                let first_tripped = if breaker.first_tripped_at > 0 { breaker.first_tripped_at } else { breaker.tripped_at };
+                let open_secs = (now - first_tripped).max(0);
 
                 // Stuck-open guard: applies regardless of state.
-                if cb_cfg.max_tripped_secs > 0 && tripped_secs >= cb_cfg.max_tripped_secs {
+                if cb_cfg.max_tripped_secs > 0 && open_secs >= cb_cfg.max_tripped_secs {
                     warn!(
                         "⚡ Tracker '{}' circuit breaker exceeded max tripped duration ({}s >= {}s). Force-recovering.",
-                        tracker_host, tripped_secs, cb_cfg.max_tripped_secs
+                        tracker_host, open_secs, cb_cfg.max_tripped_secs
                     );
                     if cb_cfg.auto_resume_on_recovery {
                         resume_compound_ids(&pool, &breaker.paused_torrents).await;
@@ -150,28 +174,27 @@ pub async fn run_circuit_breaker_loop(
                     // Ramp-up phase: any failure aborts immediately with doubled backoff;
                     // otherwise stagger resumption across the ramp window and graduate once
                     // both the window has elapsed and enough consecutive successes landed.
-                    let recovered_this_tick = check_canary_recovered(&pool, tracker_host, canary_opt).await;
+                    let recovered_this_tick = check_canary_recovered(&pool, tracker_host, &breaker.canary_compound_id, canary_opt).await;
 
                     if !recovered_this_tick {
                         let prev_backoff = if breaker.backoff_secs > 0 { breaker.backoff_secs } else { cb_cfg.initial_backoff_secs };
                         let new_backoff = (prev_backoff * 2).min(cb_cfg.max_tripped_secs.max(prev_backoff));
                         // Re-pause everyone but the canary, however far the ramp had gotten.
-                        let mut re_paused = Vec::new();
+                        // Still-paused ones stay on the list; running ones are stopped and added.
+                        // Torrents someone paused by hand are left alone.
+                        let mut re_paused = breaker.paused_torrents.clone();
                         if let Some(candidates) = candidate_torrents {
-                            for t in candidates {
-                                if t.compound_id != breaker.canary_compound_id {
-                                    if t.raw_status != 0 {
-                                        if let Some(client) = pool.get_client(&t.node) {
-                                            let _ = client.stop_torrents(&[t.id]).await;
-                                        }
-                                    }
-                                    re_paused.push(format!("{}:{}", t.node, t.id));
+                            for cid in stop_running(&pool, candidates, &breaker.canary_compound_id).await {
+                                if !re_paused.contains(&cid) {
+                                    re_paused.push(cid);
                                 }
                             }
                         }
                         let mut relapsed = breaker.clone();
                         relapsed.state = "tripped".to_string();
+                        relapsed.first_tripped_at = first_tripped;
                         relapsed.tripped_at = now;
+                        relapsed.ramp_total = 0;
                         relapsed.backoff_secs = new_backoff;
                         relapsed.recovery_started_at = None;
                         relapsed.consecutive_successes = 0;
@@ -234,7 +257,8 @@ pub async fn run_circuit_breaker_loop(
                     } else {
                         // Stagger: resume paused torrents proportionally to ramp progress.
                         let ramp_fraction = (elapsed_secs as f64 / ramp_secs as f64).clamp(0.0, 1.0);
-                        let total_ever_paused = breaker.paused_torrents.len();
+                        // Share of the count paused when the ramp began (the list shrinks as we go).
+                        let total_ever_paused = (breaker.ramp_total as usize).max(breaker.paused_torrents.len());
                         let target_still_paused = if total_ever_paused == 0 {
                             0
                         } else {
@@ -244,7 +268,8 @@ pub async fn run_circuit_breaker_loop(
 
                         let mut still_paused = breaker.paused_torrents.clone();
                         let drain_count = still_paused.len().saturating_sub(target_still_paused);
-                        if drain_count > 0 {
+                        // With auto-resume off, the user resumes them; the ramp only measures.
+                        if drain_count > 0 && cb_cfg.auto_resume_on_recovery {
                             let start_idx = still_paused.len() - drain_count;
                             let to_resume: Vec<String> = still_paused.drain(start_idx..).collect();
                             resume_compound_ids(&pool, &to_resume).await;
@@ -265,16 +290,9 @@ pub async fn run_circuit_breaker_loop(
                         // Still cooling down — just keep enforcing pause on anything newly active.
                         if let Some(candidates) = candidate_torrents {
                             let mut updated_paused = breaker.paused_torrents.clone();
-                            for t in candidates {
-                                if t.compound_id != breaker.canary_compound_id && t.raw_status != 0 {
-                                    if let Some(client) = pool.get_client(&t.node) {
-                                        if client.stop_torrents(&[t.id]).await.is_ok() {
-                                            let cid = format!("{}:{}", t.node, t.id);
-                                            if !updated_paused.contains(&cid) {
-                                                updated_paused.push(cid);
-                                            }
-                                        }
-                                    }
+                            for cid in stop_running(&pool, candidates, &breaker.canary_compound_id).await {
+                                if !updated_paused.contains(&cid) {
+                                    updated_paused.push(cid);
                                 }
                             }
                             if updated_paused.len() != breaker.paused_torrents.len() {
@@ -287,7 +305,7 @@ pub async fn run_circuit_breaker_loop(
                         continue;
                     }
 
-                    let recovered_this_tick = check_canary_recovered(&pool, tracker_host, canary_opt).await;
+                    let recovered_this_tick = check_canary_recovered(&pool, tracker_host, &breaker.canary_compound_id, canary_opt).await;
 
                     if recovered_this_tick {
                         info!(
@@ -312,22 +330,17 @@ pub async fn run_circuit_breaker_loop(
                         let mut updated = breaker.clone();
                         updated.state = "recovering".to_string();
                         updated.recovery_started_at = Some(now);
+                        updated.ramp_total = breaker.paused_torrents.len() as u32;
+                        updated.first_tripped_at = first_tripped;
                         updated.consecutive_successes = 1;
                         let _ = db.save_circuit_breaker(&updated);
                         pool.set_active_breaker(tracker_host.clone(), updated);
                     } else if let Some(candidates) = candidate_torrents {
                         // Still failing: keep enforcing pause on anything newly active.
                         let mut updated_paused = breaker.paused_torrents.clone();
-                        for t in candidates {
-                            if t.compound_id != breaker.canary_compound_id && t.raw_status != 0 {
-                                if let Some(client) = pool.get_client(&t.node) {
-                                    if client.stop_torrents(&[t.id]).await.is_ok() {
-                                        let cid = format!("{}:{}", t.node, t.id);
-                                        if !updated_paused.contains(&cid) {
-                                            updated_paused.push(cid);
-                                        }
-                                    }
-                                }
+                        for cid in stop_running(&pool, candidates, &breaker.canary_compound_id).await {
+                            if !updated_paused.contains(&cid) {
+                                updated_paused.push(cid);
                             }
                         }
                         if updated_paused.len() != breaker.paused_torrents.len() {
@@ -403,16 +416,7 @@ pub async fn run_circuit_breaker_loop(
                                 }
                             }
 
-                            let mut paused_list = Vec::new();
-                            for t in &t_list[1..] {
-                                if t.raw_status != 0 {
-                                    if let Some(client) = pool.get_client(&t.node) {
-                                        if client.stop_torrents(&[t.id]).await.is_ok() {
-                                            paused_list.push(format!("{}:{}", t.node, t.id));
-                                        }
-                                    }
-                                }
-                            }
+                            let paused_list = stop_running(&pool, &t_list[1..], &canary_id).await;
 
                             warn!(
                                 "⚡ Tracker Circuit Breaker Tripped for '{}' ({}/{} failing, {:.1}% >= {:.1}% threshold, Error: {}). Paused {} active torrents, maintaining canary probe '{}'.",
@@ -458,6 +462,8 @@ pub async fn run_circuit_breaker_loop(
                                 recovery_started_at: None,
                                 consecutive_successes: 0,
                                 backoff_secs: cb_cfg.initial_backoff_secs,
+                                first_tripped_at: 0,
+                                ramp_total: 0,
                             };
 
                             let _ = db.save_circuit_breaker(&breaker_record);

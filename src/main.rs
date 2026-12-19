@@ -1,19 +1,8 @@
 // src/main.rs
-mod api;
-mod auth;
-mod config;
-mod db;
-mod downloader;
-mod engines;
-mod events;
-mod ip_asn;
-mod notify;
-mod plex_client;
-mod stats;
-mod trakt_client;
-mod fetcher;
-mod web;
 
+// The binary uses the library crate's modules instead of compiling them a second time.
+#[allow(unused_imports)]
+use conduit::{api, auth, config, db, engines, events, fetcher, ip_asn, notify, web};
 use auth::AppState;
 use axum_server::tls_rustls::RustlsConfig;
 use axum_server::Handle;
@@ -61,6 +50,9 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Two TLS crypto backends are compiled in (the HTTPS listener's and the HTTP client's), so
+    // rustls can't pick one by itself: choose it once, before anything uses TLS.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let args = Args::parse();
 
     let config_path = args.config;
@@ -156,30 +148,43 @@ async fn main() -> anyhow::Result<()> {
     }));
 
     // 2. Initialize Encrypted SQLite Database (SQLCipher)
+    let key_pinned = args.db_key.as_deref().is_some_and(|k| !k.trim().is_empty());
+    if key_pinned && std::env::var_os("CONDUIT_DB_KEY").is_none() {
+        warn!("The database key was given with --db-key, where other users of this machine can see it in the process list. Use CONDUIT_DB_KEY or the key file instead.");
+    }
     let db_passphrase = if let Some(ref key) = args.db_key {
-        key.clone()
+        if key.trim().is_empty() {
+            anyhow::bail!("CONDUIT_DB_KEY / --db-key is set but empty. Remove it or give the real key.");
+        }
+        key.trim().to_string()
     } else {
         let key_path = std::path::Path::new(&db_path).with_extension("key");
+        let pending = key_path.with_extension("key.new");
+        if pending.exists() {
+            warn!(
+                "{} exists: a key change may not have finished. If Conduit can't open the database, copy it over {}.",
+                pending.display(), key_path.display()
+            );
+        }
         if key_path.exists() {
-            std::fs::read_to_string(&key_path)?.trim().to_string()
+            let key = std::fs::read_to_string(&key_path)?.trim().to_string();
+            if key.is_empty() {
+                anyhow::bail!("The database key file {} is empty", key_path.display());
+            }
+            key
         } else if std::path::Path::new(&db_path).exists() {
             // Existing DB created prior to dedicated key generation
             config.system.jwt_secret.clone()
         } else {
             let new_key = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-            if let Err(e) = std::fs::write(&key_path, &new_key) {
-                warn!("Could not write dedicated database key file to {}: {}", key_path.display(), e);
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
-            }
+            // A key that can't be saved would make a database nobody can open after a restart.
+            config::write_private_file_atomic_sync(&key_path, new_key.as_bytes())?;
             info!("Generated dedicated SQLCipher database encryption key at {}", key_path.display());
             new_key
         }
     };
     let db = Database::init(&db_path, Some(&db_passphrase))?;
+    db.set_key_pinned(key_pinned);
     info!("Encrypted SQLite database (SQLCipher) initialized at {}", db_path);
 
     // Process-wide WebSocket channel bus — wired into Database now so log_event/save_arr_grab
@@ -231,16 +236,28 @@ async fn main() -> anyhow::Result<()> {
     // 7. Build API & Web Routers
     let app = api::build_api_router(state.clone())
         .fallback(web::static_handler)
+        .layer(axum::middleware::from_fn(api::security::security_headers))
+        // Room for config backups and batches of .torrent files (axum's default of 2 MB
+        // refused them), without letting a webhook body grow without bound.
+        .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
         .layer(tower_http::compression::CompressionLayer::new());
 
     // 8. Start HTTP / HTTPS Server
-    let addr: SocketAddr = format!("{}:{}", config.system.bind_addr, config.system.port).parse()?;
+    // `SocketAddr::new` also handles IPv6 addresses like "::", which "{addr}:{port}" can't.
+    let addr: SocketAddr = match config.system.bind_addr.trim_matches(|c| c == '[' || c == ']').parse::<std::net::IpAddr>() {
+        Ok(ip) => SocketAddr::new(ip, config.system.port),
+        Err(_) => format!("{}:{}", config.system.bind_addr, config.system.port).parse()?,
+    };
 
     let (auto_cert, auto_key) = auto_discover_ssl();
     let ssl_cert = ssl_cert_opt.or(config.system.ssl_cert.clone()).or(auto_cert);
     let ssl_key = ssl_key_opt.or(config.system.ssl_key.clone()).or(auto_key);
-    let ssl_enabled = ssl_enabled_cli.unwrap_or(config.system.ssl_enabled)
-        || (ssl_cert.is_some() && ssl_key.is_some() && (config.system.ssl_enabled || ssl_enabled_cli.is_none()));
+    // The command line wins, then the setting. Certificates found on disk no longer switch
+    // HTTPS on when the setting says off.
+    let ssl_enabled = ssl_enabled_cli.unwrap_or(config.system.ssl_enabled);
+    if !ssl_enabled && ssl_cert.is_some() && ssl_key.is_some() && ssl_enabled_cli.is_none() {
+        info!("A TLS certificate was found but HTTPS is turned off in Settings; serving plain HTTP.");
+    }
 
     let handle = Handle::new();
     let handle_clone = handle.clone();
@@ -254,6 +271,7 @@ async fn main() -> anyhow::Result<()> {
         if let (Some(cert_path), Some(key_path)) = (ssl_cert, ssl_key) {
             info!("🔒 Loading TLS certificates (Cert: {}, Key: {})...", cert_path, key_path);
             let rustls_config = RustlsConfig::from_pem_file(&cert_path, &key_path).await?;
+            auth::middleware::set_native_tls(true);
             info!("🔒 Conduit HTTPS Server listening on https://{}", addr);
             info!("Swagger API documentation available at https://{}/swagger-ui", addr);
 
@@ -281,6 +299,13 @@ async fn main() -> anyhow::Result<()> {
             .await?;
     }
 
+    // Let the engines see the shutdown flag, then fold the WAL into the database file so a
+    // stop never leaves recent writes only in the -wal file.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    match db.checkpoint() {
+        Ok(()) => info!("Database checkpointed."),
+        Err(e) => warn!("Database checkpoint on shutdown failed: {e}"),
+    }
     info!("Conduit daemon stopped cleanly.");
     Ok(())
 }

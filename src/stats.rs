@@ -199,9 +199,31 @@ fn normalize_client_name(raw: &str) -> String {
     if trimmed.is_empty() {
         return "Unknown".to_string();
     }
-    let cut = trimmed.find(|c: char| c.is_ascii_digit() || c == '/').unwrap_or(trimmed.len());
-    let name = trimmed[..cut].trim();
-    if name.is_empty() { trimmed.to_string() } else { name.to_string() }
+    // Drop the version: everything after "/" and from the first word that is a version
+    // ("3.5", "v2.0", "4.6.2.0"). Digits inside a name stay ("aria2", "rTorrent" → as is).
+    let head = trimmed.split('/').next().unwrap_or(trimmed);
+    let is_version = |w: &str| {
+        let w = w.strip_prefix(['v', 'V']).unwrap_or(w);
+        w.starts_with(|c: char| c.is_ascii_digit()) && w.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-' || c.is_ascii_alphabetic())
+            && w.chars().filter(|c| c.is_ascii_digit()).count() >= 1
+            && (w.contains('.') || w.chars().all(|c| c.is_ascii_digit()))
+    };
+    let words: Vec<&str> = head.split_whitespace().take_while(|w| !is_version(w)).collect();
+    let name = words.join(" ");
+    if name.is_empty() { trimmed.to_string() } else { name }
+}
+
+#[cfg(test)]
+mod client_name_tests {
+    #[test]
+    fn versions_go_names_stay() {
+        assert_eq!(super::normalize_client_name("aria2/1.36.0"), "aria2");
+        assert_eq!(super::normalize_client_name("qBittorrent 4.6.2"), "qBittorrent");
+        assert_eq!(super::normalize_client_name("µTorrent 3.5.5"), "µTorrent");
+        assert_eq!(super::normalize_client_name("Transmission 4.1.5"), "Transmission");
+        assert_eq!(super::normalize_client_name("Deluge v2.1.1"), "Deluge");
+        assert_eq!(super::normalize_client_name("libtorrent (Rasterbar) 2.0.10"), "libtorrent (Rasterbar)");
+    }
 }
 
 /// Samples remote peer client names across the most active torrents on each connected node.

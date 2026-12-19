@@ -13,7 +13,7 @@ pub async fn run_influx_pusher_loop(
 ) {
     info!("Starting InfluxDB v2 Metrics Pusher Engine");
 
-    let client = reqwest::Client::builder()
+    let client = crate::net::client_builder()
         .timeout(Duration::from_secs(10))
         .connect_timeout(Duration::from_secs(5))
         .build()
@@ -27,13 +27,18 @@ pub async fn run_influx_pusher_loop(
             let scheme = if config.influx.use_ssl { "https" } else { "http" };
             let url = format!(
                 "{}://{}:{}/api/v2/write?org={}&bucket={}&precision=s",
-                scheme, config.influx.host, config.influx.port, config.influx.org, config.influx.bucket
+                scheme,
+                config.influx.host,
+                config.influx.port,
+                urlencoding::encode(&config.influx.org),
+                urlencoding::encode(&config.influx.bucket)
             );
 
             let mut lines = Vec::new();
             for node_stat in stats.nodes {
                 let escaped_host = node_stat
                     .node
+                    .replace(['\r', '\n'], " ")
                     .replace('\\', "\\\\")
                     .replace(' ', "\\ ")
                     .replace(',', "\\,")

@@ -21,11 +21,12 @@ import {
   HeartPulse,
 } from 'lucide-react';
 import { AggregateStats, ArrStats, EventLogRecord, AppConfig, ArrGrabRecord, SystemHealthOverview, EngineStatus } from '../types';
-import { fetchEvents, fetchArrStats, triggerArrSyncNow, fetchSettings, fetchPipelineItems, fetchSystemHealth, fetchEngineHealth, fetchBandwidthHistory } from '../services/api';
+import { fetchEvents, fetchArrStats, triggerArrSyncNow, fetchUiConfig, fetchPipelineItems, fetchSystemHealth, fetchEngineHealth, fetchBandwidthHistory } from '../services/api';
 import { BandwidthChart, BandwidthDataPoint } from '../components/BandwidthChart';
 import { HealthPanel } from '../components/HealthPanel';
 import { useToast } from '../context/ToastContext';
 import type { PendingFetches, PendingState } from '../utils/pendingFetches';
+import { formatBytes, arrAppLabel } from '../utils/format';
 
 type DashboardTab = 'overview' | 'apps' | 'nodes' | 'health';
 const DASHBOARD_TABS: Array<{ id: DashboardTab; label: string; Icon: typeof Layers }> = [
@@ -62,12 +63,6 @@ const PENDING_STATES: { id: PendingState; label: string; color: string; hint: st
   { id: 'error', label: 'Errors', color: 'text-rose-400', hint: 'Unfinished, with an error' },
 ];
 
-function formatBytes(bytes: number): string {
-  if (bytes <= 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(1024));
-  return `${(bytes / Math.pow(1024, i)).toFixed(2)} ${units[i]}`;
-}
 
 function formatSpeed(bytesPerSec: number): string {
   if (bytesPerSec <= 0) return '0 B/s';
@@ -207,7 +202,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   }, [zone]);
 
   useEffect(() => {
-    fetchSettings().then(setConfig).catch((e) => console.error('Failed to load settings:', e));
+    fetchUiConfig().then(setConfig).catch((e) => console.error('Failed to load settings:', e));
   }, []);
 
   const handleTriggerSync = async (appType: string) => {
@@ -829,7 +824,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                         {isImported ? '🏆 Retrieved' : '🦴 Sniffed'}
                       </span>
                       <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
-                        {item.item_type === 'series' ? 'Sonarr' : 'Radarr'}
+                        {arrAppLabel(item.item_type)}
                       </span>
                       {item.quality && (
                         <span className="text-[10px] font-mono text-slate-400">

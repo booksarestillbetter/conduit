@@ -43,54 +43,53 @@ class NodesProvider extends ChangeNotifier {
     _refreshTimer = null;
   }
 
+  bool _fetching = false;
+  bool _disposed = false;
+
   Future<void> fetchAll({bool silent = false}) async {
+    // A slow server could otherwise pile up a new round every 4 seconds.
+    if (_fetching || _disposed) return;
+    _fetching = true;
     if (!silent && _nodes.isEmpty && _mediaGrabs.isEmpty) {
       _isLoading = true;
       notifyListeners();
     }
 
-    // Fetch each independently so a failure or empty state in one doesn't wipe the others
-    try {
-      final fetchedNodes = await ApiClient.getNodes();
-      _nodes = fetchedNodes;
-    } catch (e) {
-      debugPrint('[NodesProvider] Error fetching nodes: $e');
-    }
-
-    try {
-      final fetchedBreakers = await ApiClient.getCircuitBreakers();
-      _circuitBreakers = fetchedBreakers;
-    } catch (e) {
-      debugPrint('[NodesProvider] Error fetching circuit breakers: $e');
-    }
-
-    try {
-      final fetchedGrabs = await ApiClient.getMediaGrabs(zone: _activeZone);
-      _mediaGrabs = fetchedGrabs;
-    } catch (e) {
-      debugPrint('[NodesProvider] Error fetching mediaGrabs: $e');
-    }
-
-    try {
-      final fetchedGhost = await ApiClient.getGhostArchive(zone: _activeZone, limit: 100);
-      _ghostGrabs = fetchedGhost;
-    } catch (e) {
-      debugPrint('[NodesProvider] Error fetching ghostGrabs: $e');
-    }
-
-    try {
-      final settings = await ApiClient.getSettings();
-      if (settings.containsKey('zones') && settings['zones'] is List) {
-        _zones = (settings['zones'] as List)
-            .map((e) => ZoneConfig.fromJson(e as Map<String, dynamic>))
-            .toList();
+    // All at once, each on its own, so one failure or empty answer doesn't wipe the others.
+    Future<void> load(String what, Future<void> Function() f) async {
+      try {
+        await f();
+      } catch (e) {
+        debugPrint('[NodesProvider] Error fetching $what: $e');
       }
-    } catch (e) {
-      debugPrint('[NodesProvider] Error fetching settings: $e');
     }
 
+    await Future.wait([
+      load('nodes', () async => _nodes = await ApiClient.getNodes()),
+      load('circuit breakers', () async => _circuitBreakers = await ApiClient.getCircuitBreakers()),
+      load('pipeline', () async => _mediaGrabs = await ApiClient.getMediaGrabs(zone: _activeZone)),
+      load('ghost archive', () async => _ghostGrabs = await ApiClient.getGhostArchive(zone: _activeZone, limit: 100)),
+      load('zones', () async {
+        final settings = await ApiClient.getSettings();
+        if (settings['zones'] is List) {
+          _zones = (settings['zones'] as List)
+              .map((e) => ZoneConfig.fromJson(e as Map<String, dynamic>))
+              .toList();
+        }
+      }),
+    ]);
+
+    _fetching = false;
+    if (_disposed) return;
     _isLoading = false;
     notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    stopRefreshing();
+    super.dispose();
   }
 
   Future<bool> triggerResearch(String grabId) async {

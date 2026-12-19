@@ -26,15 +26,30 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
     SettingsScreen(),
   ];
 
+  TelemetryProvider? _telemetry;
+  TorrentsProvider? _torrents;
+  NodesProvider? _nodes;
+
   @override
   void initState() {
     super.initState();
     // Start live background stream & polling
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      context.read<TelemetryProvider>().startListening();
-      context.read<TorrentsProvider>().startPolling();
-      context.read<NodesProvider>().startRefreshing();
+      if (!mounted) return;
+      _telemetry = context.read<TelemetryProvider>()..startListening();
+      _torrents = context.read<TorrentsProvider>()..startPolling();
+      _nodes = context.read<NodesProvider>()..startRefreshing();
     });
+  }
+
+  @override
+  void dispose() {
+    // Signing out replaces this screen: stop the live stream and the timers with it, so
+    // nothing keeps calling the server without a session.
+    _telemetry?.stopListening(notify: false);
+    _torrents?.stopPolling();
+    _nodes?.stopRefreshing();
+    super.dispose();
   }
 
   @override

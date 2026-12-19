@@ -32,7 +32,8 @@ import {
 import { ArrGrabRecord } from '../types';
 import { getEffectivePoster, getPosterPlaceholder } from '../utils/mediaParser';
 import { GrabHistoryTimeline } from './GrabHistoryTimeline';
-import { getStoredToken } from '../services/api';
+import { tmdbUrl } from '../utils/format';
+import { useEscape } from '../hooks/useEscape';
 
 interface MediaDetailModalProps {
   item: ArrGrabRecord | null;
@@ -67,6 +68,7 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
   onDelete,
   onViewTorrent,
 }) => {
+  useEscape(onClose);
   const [activeTab, setActiveTab] = useState<'overview' | 'timeline' | 'releases' | 'payload'>('overview');
   const [copiedHash, setCopiedHash] = useState(false);
   const [copiedPayload, setCopiedPayload] = useState(false);
@@ -158,10 +160,7 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
         setSearchedSeason(season === undefined && episodeIds.length === 1 ? null : seasonToSearch ?? null);
       }
 
-      const token = getStoredToken();
-      const resp = await fetch(`/api/arr/search/releases?${params.toString()}`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-      });
+      const resp = await fetch(`/api/arr/search/releases?${params.toString()}`, { credentials: 'same-origin' });
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({}));
         if (err.need_season && Array.isArray(err.seasons)) {
@@ -182,13 +181,10 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
   const handleGrabRelease = async (rel: any) => {
     setGrabbingGuid(rel.guid);
     try {
-      const token = getStoredToken();
       const resp = await fetch('/api/arr/search/grab', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           item_type: item.item_type || 'movie',
           guid: rel.guid,
@@ -302,7 +298,7 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
                   )}
                   {item.tmdb_id && (
                     <a
-                      href={`https://www.themoviedb.org/movie/${item.tmdb_id}`}
+                      href={tmdbUrl(item.tmdb_id, item.item_type)}
                       target="_blank"
                       rel="noreferrer"
                       className="text-sky-400 hover:underline inline-flex items-center space-x-1 font-semibold"

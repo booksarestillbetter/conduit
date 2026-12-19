@@ -63,7 +63,7 @@ pub async fn get_node_capabilities(
     )
 )]
 pub async fn get_node_session(
-    _auth: RequireRead,
+    _auth: crate::auth::RequireAdmin,
     State(pool): State<Arc<FetcherPool>>,
     Path(name): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
@@ -124,7 +124,7 @@ pub async fn update_node_session(
     )
 )]
 pub async fn test_node_port(
-    _auth: RequireRead,
+    _auth: crate::auth::RequireTorrentsWrite,
     State(pool): State<Arc<FetcherPool>>,
     Path(name): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {

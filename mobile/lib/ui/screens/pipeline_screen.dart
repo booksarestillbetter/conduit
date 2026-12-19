@@ -6,6 +6,7 @@ import '../../core/models/zone.dart';
 import '../../core/utils/formatters.dart';
 import '../../providers/nodes_provider.dart';
 import '../widgets/media_detail_bottom_sheet.dart';
+import '../widgets/poster_image.dart';
 
 class PipelineScreen extends StatefulWidget {
   const PipelineScreen({super.key});
@@ -274,7 +275,7 @@ class _PipelineScreenState extends State<PipelineScreen> {
               if (grab.posterUrl != null && grab.posterUrl!.isNotEmpty)
                 ClipRRect(
                   borderRadius: BorderRadius.circular(8),
-                  child: Image.network(
+                  child: PosterImage(
                     grab.posterUrl!,
                     width: 48,
                     height: 72,

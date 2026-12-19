@@ -7,6 +7,7 @@ pub mod downloader;
 pub mod engines;
 pub mod events;
 pub mod ip_asn;
+pub mod net;
 pub mod notify;
 pub mod stats;
 pub mod trakt_client;

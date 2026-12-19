@@ -8,9 +8,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ---
 
 ## [Unreleased]
+
+## [0.26.0] - 2026-12-18
+A full review of Conduit (`docs/AUDIT-2026-12-18.md`) turned up data-loss risks, security holes and many smaller bugs. This release fixes them; the audit's section 6 lists every item and what was done.
+
+### Upgrade notes
+- **Web users sign in once more.** The browser no longer keeps a copy of the sign-in token; the session cookie is the only credential, so an attacker's script can't read it.
+- **Plex webhooks can carry a secret** (`?secret=…` on the webhook address, or `X-Webhook-Secret`) set in `plex.webhook_secret`. The Plex account token is no longer expected on webhooks.
+- **A zone without its own webhook secret now uses the app's global one** (as the docs always said), and an unknown `?zone=` is refused.
+- **The poll interval is honored.** Fetchers are asked for updates every `system.poll_interval_secs`; before, a fast built-in rate overrode it.
+- **HTTPS is only on when it's turned on.** Certificates found on disk no longer switch it on by themselves.
+- **Behind your own reverse proxy?** Add its address to `system.trusted_proxies` so Conduit sees real client addresses (only loopback is trusted by default, which covers the container's own nginx).
+- Old Mattermost/Discord settings that were already copied into the notification list are removed from `config.json` on first start (they did nothing).
+- Settings, Fetcher Settings and the System Log are admin-only in the web app; other roles get the dashboard, fetchers, pipeline and stats.
+
+### Fixed: data loss and lock-outs
+- Deluge and qBittorrent torrents got new IDs whenever the list changed order, so an action could hit the **wrong torrent**. IDs now come from the info hash and never change.
+- An unreadable `config.json` was replaced with defaults, wiping the setup. Conduit now refuses to start, keeps a copy, and tells you why. Saves are atomic and private (`0600`).
+- Changing the database key could lock you out if anything failed half-way. The new key is written first, the database is checkpointed before and after, and the key is only switched once everything worked.
+- "Purge pipeline" ignored the filters on screen and could delete everything. It now deletes only what's shown, and is admin-only.
+- Staging cleanup used `find -exec rm -rf` and followed links. It's now done in Conduit itself, never leaves the staging folders, and skips links.
+- File-sync and queue-routing copy commands are limited to `cp`, `ln`, `rsync` and `mv` with safe options, so a setting can't run other programs.
+- The done-hook script's API key travelled in the URL; it now goes in the request body. `copy2queue.py` keeps its state in a private folder.
+- First-time setup could create two admins if two requests raced. Empty 2FA secrets could be accepted. Both fixed.
+- Synapse with "use SSL" sent the token in the clear. It now refuses to connect until TLS is supported.
+- The mobile app accepted any HTTPS certificate. It now asks you to confirm a self-signed certificate's fingerprint once per server.
+
+### Fixed: security
+- Outbound requests (posters, notifications, Plex, backups, Influx) can't be pointed at internal-only addresses such as cloud metadata services, and don't follow redirects to other sites.
+- OIDC sign-in now checks the ID token properly (signature, issuer, audience, expiry, nonce) and ties accounts to the provider's subject, not the username.
+- Tracker passkeys are hidden from the live stream and from users who can't change torrents.
+- Several admin-only pages and actions were open to other roles; each now needs the right permission. `/metrics` needs `system:read`.
+- Security headers on every page; cross-site writes refused; webhook rate limit; sign-in throttles per username; backups are always encrypted.
+- Mobile: no cloud backups of the app's data; the sign-in token stays on the device.
+
+### Fixed: engines, fetchers and the database
+- **Unregistered torrents:** the torrent is blocklisted in Sonarr/Radarr, removed from the fetcher, and only then is one replacement search started. A torrent that another tracker still serves is left alone.
+- **Circuit breaker:** a missing canary only counts as "tracker recovered" when its fetcher is reachable; re-pausing after a relapse no longer loses torrents; the recovery ramp counts correctly.
+- A deadlock between the health overview and node sync; a Synapse stream that could hang forever; live-cache resyncs marking nodes offline.
+- qBittorrent and Deluge errors and tracker failures now show as errors; Deluge sign-in checks the password answer; Deluge shows files and peers; qBittorrent renames files and folders; Transmission details by hash include files and peers.
+- IPv6 fetcher addresses work.
+- Database clean-ups run once instead of on every start; episode matching uses the stored list properly; deleting a grab deletes its timeline; the shutdown flushes the database.
+- Trakt token refreshes can't race; Trakt rate limits are retried. Discord and Pushover limits respected.
+- Unknown API addresses return a JSON 404; larger webhook bodies accepted; Ombi requests don't overwrite Sonarr/Radarr grabs; Radarr lookups fall back to history; short tracker names only match whole words; `aria2` and IPv4-mapped peers are named correctly.
+
+### Faster
+- New database indexes and a statement cache; API tokens record "last used" at most once a minute; transfer stats look up only current torrents.
+- The circuit breaker stops torrents with one request per fetcher, not one per torrent; free space is checked every 30 seconds.
+- Notifications send in the background, so slow Mattermost/Discord no longer holds up Sonarr/Radarr webhooks.
+- No more OpenSSL: HTTPS requests use rustls (with the system's certificates too).
+- The web app's first download is about 20% smaller (big dialogs load when first opened).
+
+### Web app
+- The **Add Torrent** button is back, and you can drop a `.torrent` file or a magnet link on it.
+- Popups are toasts now; dialogs close with Escape; the delete dialog always starts with "delete data" off.
+- Bulk actions only touch torrents that are on screen; tracker links from the health cards filter the list.
+- Show links go to TMDB's TV pages; music shows as Lidarr; sizes display correctly at every scale.
+- Live updates stop when you sign out and nothing from the last session is left on screen.
+- Fetchers can use HTTPS, with or without checking the certificate.
+
+### Mobile app
+- Live stats, circuit-breaker details, reannounce/recheck and "delete with data" work (they used the wrong fields or addresses).
+- Two-step 2FA sign-in; an expired session goes back to sign-in; the live connection really disconnects on sign-out and backs off when the server is away.
+- Posters load through Conduit; node names with spaces work; "Retriever" is now "Fetchers"; Settings shows the real app version.
+
 ### Added
 - A demo you can run on your own machine: `demo/run.sh` starts Conduit filled with made-up data (stand-in Transmission fetchers, Sonarr, Radarr and Plex servers, a 4K zone, and a few weeks of history), so you can try Conduit without connecting anything. Everything listens on 127.0.0.1 only. See `demo/README.md`.
 - Screenshots in the README, taken from the demo. `node demo/screenshots.mjs` retakes them.
+- `GET /api/ui/bootstrap`: the names, links and zones the web and mobile apps show, for any signed-in user, without keys.
 
 ### Changed
 - The Plex rescan tests use neutral example paths.

@@ -1206,6 +1206,28 @@ fn resolve_zone<'a>(config: &'a crate::config::AppConfig, zone_param: Option<&st
     config.zones.iter().find(|z| z.id == zone_param)
 }
 
+/// The secret a webhook must carry and the zone it belongs to. A zone without its own secret
+/// uses the app's global one (so adding `?zone=` can't skip the check), and a zone id that
+/// isn't configured is refused rather than treated as global.
+#[allow(clippy::result_large_err, clippy::type_complexity)]
+fn inbound_secret_and_zone(
+    config: &crate::config::AppConfig,
+    zone_param: Option<&str>,
+    global_secret: &Option<String>,
+) -> Result<(Option<String>, Option<String>), (StatusCode, Json<serde_json::Value>)> {
+    let zone_param = zone_param.map(str::trim).filter(|z| !z.is_empty());
+    match zone_param {
+        None => Ok((global_secret.clone(), None)),
+        Some(id) => match resolve_zone(config, Some(id)) {
+            Some(z) => {
+                let secret = z.webhook_secret.clone().filter(|s| !s.trim().is_empty()).or_else(|| global_secret.clone());
+                Ok((secret, Some(z.id.clone())))
+            }
+            None => Err((StatusCode::BAD_REQUEST, Json(json!({"status": "error", "message": format!("Unknown zone '{id}'. Check the webhook address in the Arr app.")})))),
+        },
+    }
+}
+
 /// A webhook's title/ID fallback lookup (used when the torrent hash didn't match any row) can
 /// land on a *different* torrent's row for the same media item — e.g. a 4K grab arriving while
 /// the 1080p grab of the same movie is still downloading. Reusing that row would overwrite it
@@ -1306,11 +1328,7 @@ pub async fn sonarr_inbound(
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let config = state.config.get().await;
-    let zone = resolve_zone(&config, zone_q.zone.as_deref());
-    let (expected_secret, zone_id) = match zone {
-        Some(z) => (z.webhook_secret.clone(), Some(z.id.clone())),
-        None => (config.sonarr.webhook_secret.clone(), None),
-    };
+    let (expected_secret, zone_id) = inbound_secret_and_zone(&config, zone_q.zone.as_deref(), &config.sonarr.webhook_secret)?;
     if !verify_webhook_secret_headers(&headers, expected_secret.as_deref(), &["x-sonarr-secret", "x-webhook-secret"]) {
         return Err((StatusCode::UNAUTHORIZED, Json(json!({"status": "error", "message": "Invalid Sonarr webhook secret"}))));
     }
@@ -1336,9 +1354,13 @@ pub async fn sonarr_inbound(
         return handle_arr_media_added(&state, "sonarr", &payload, zone_id.as_deref()).await;
     }
     if event_type.eq_ignore_ascii_case("SeriesDelete") {
+        // Plex should see the change too (the general path below is never reached).
+        schedule_plex_update(&state, crate::config::ArrApp::Sonarr, event_type, &payload, zone_id.as_deref()).await;
         return handle_arr_media_deleted(&state, "sonarr", &payload, zone_id.as_deref()).await;
     }
     if event_type.eq_ignore_ascii_case("Rename") {
+        // Plex should see the change too (the general path below is never reached).
+        schedule_plex_update(&state, crate::config::ArrApp::Sonarr, event_type, &payload, zone_id.as_deref()).await;
         return handle_arr_rename(&state, "sonarr", &payload, zone_id.as_deref()).await;
     }
 
@@ -1380,9 +1402,13 @@ pub async fn process_sonarr_inbound_direct(
         return handle_arr_media_added(&state, "sonarr", &payload, zone_id.as_deref()).await;
     }
     if event_type.eq_ignore_ascii_case("SeriesDelete") {
+        // Plex should see the change too (the general path below is never reached).
+        schedule_plex_update(&state, crate::config::ArrApp::Sonarr, event_type, &payload, zone_id.as_deref()).await;
         return handle_arr_media_deleted(&state, "sonarr", &payload, zone_id.as_deref()).await;
     }
     if event_type.eq_ignore_ascii_case("Rename") {
+        // Plex should see the change too (the general path below is never reached).
+        schedule_plex_update(&state, crate::config::ArrApp::Sonarr, event_type, &payload, zone_id.as_deref()).await;
         return handle_arr_rename(&state, "sonarr", &payload, zone_id.as_deref()).await;
     }
 
@@ -1711,11 +1737,7 @@ pub async fn radarr_inbound(
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let config = state.config.get().await;
-    let zone = resolve_zone(&config, zone_q.zone.as_deref());
-    let (expected_secret, zone_id) = match zone {
-        Some(z) => (z.webhook_secret.clone(), Some(z.id.clone())),
-        None => (config.radarr.webhook_secret.clone(), None),
-    };
+    let (expected_secret, zone_id) = inbound_secret_and_zone(&config, zone_q.zone.as_deref(), &config.radarr.webhook_secret)?;
     if !verify_webhook_secret_headers(&headers, expected_secret.as_deref(), &["x-radarr-secret", "x-webhook-secret"]) {
         return Err((StatusCode::UNAUTHORIZED, Json(json!({"status": "error", "message": "Invalid Radarr webhook secret"}))));
     }
@@ -1741,9 +1763,13 @@ pub async fn radarr_inbound(
         return handle_arr_media_added(&state, "radarr", &payload, zone_id.as_deref()).await;
     }
     if event_type.eq_ignore_ascii_case("MovieDelete") {
+        // Plex should see the change too (the general path below is never reached).
+        schedule_plex_update(&state, crate::config::ArrApp::Radarr, event_type, &payload, zone_id.as_deref()).await;
         return handle_arr_media_deleted(&state, "radarr", &payload, zone_id.as_deref()).await;
     }
     if event_type.eq_ignore_ascii_case("Rename") {
+        // Plex should see the change too (the general path below is never reached).
+        schedule_plex_update(&state, crate::config::ArrApp::Radarr, event_type, &payload, zone_id.as_deref()).await;
         return handle_arr_rename(&state, "radarr", &payload, zone_id.as_deref()).await;
     }
 
@@ -1785,9 +1811,13 @@ pub async fn process_radarr_inbound_direct(
         return handle_arr_media_added(&state, "radarr", &payload, zone_id.as_deref()).await;
     }
     if event_type.eq_ignore_ascii_case("MovieDelete") {
+        // Plex should see the change too (the general path below is never reached).
+        schedule_plex_update(&state, crate::config::ArrApp::Radarr, event_type, &payload, zone_id.as_deref()).await;
         return handle_arr_media_deleted(&state, "radarr", &payload, zone_id.as_deref()).await;
     }
     if event_type.eq_ignore_ascii_case("Rename") {
+        // Plex should see the change too (the general path below is never reached).
+        schedule_plex_update(&state, crate::config::ArrApp::Radarr, event_type, &payload, zone_id.as_deref()).await;
         return handle_arr_rename(&state, "radarr", &payload, zone_id.as_deref()).await;
     }
 
@@ -2077,11 +2107,7 @@ pub async fn lidarr_inbound(
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let config = state.config.get().await;
-    let zone = resolve_zone(&config, zone_q.zone.as_deref());
-    let (expected_secret, zone_id) = match zone {
-        Some(z) => (z.webhook_secret.clone(), Some(z.id.clone())),
-        None => (config.lidarr.webhook_secret.clone(), None),
-    };
+    let (expected_secret, zone_id) = inbound_secret_and_zone(&config, zone_q.zone.as_deref(), &config.lidarr.webhook_secret)?;
     if !verify_webhook_secret_headers(&headers, expected_secret.as_deref(), &["x-lidarr-secret", "x-webhook-secret"]) {
         return Err((StatusCode::UNAUTHORIZED, Json(json!({"status": "error", "message": "Invalid Lidarr webhook secret"}))));
     }
@@ -2585,7 +2611,7 @@ pub async fn trigger_arr_sync_now(
 }
 
 async fn fetch_sonarr_live_stats(primary: &crate::config::ArrNodeConfig) -> Result<SonarrLiveStats, String> {
-    let client = reqwest::Client::builder()
+    let client = crate::net::client_builder()
         .timeout(std::time::Duration::from_secs(15))
         .connect_timeout(std::time::Duration::from_secs(5))
         .build()
@@ -2709,7 +2735,7 @@ async fn fetch_sonarr_live_stats(primary: &crate::config::ArrNodeConfig) -> Resu
 }
 
 async fn fetch_radarr_live_stats(primary: &crate::config::ArrNodeConfig) -> Result<RadarrLiveStats, String> {
-    let client = reqwest::Client::builder()
+    let client = crate::net::client_builder()
         .timeout(std::time::Duration::from_secs(15))
         .connect_timeout(std::time::Duration::from_secs(5))
         .build()
@@ -2829,7 +2855,7 @@ async fn fetch_radarr_live_stats(primary: &crate::config::ArrNodeConfig) -> Resu
 }
 
 async fn fetch_lidarr_live_stats(primary: &crate::config::ArrNodeConfig) -> Result<LidarrLiveStats, String> {
-    let client = reqwest::Client::builder()
+    let client = crate::net::client_builder()
         .timeout(std::time::Duration::from_secs(15))
         .connect_timeout(std::time::Duration::from_secs(5))
         .build()
@@ -3046,9 +3072,6 @@ async fn compute_arr_stats_for(
     let radarr_count = grabs.iter().filter(|g| g.item_type == "movie").count();
     let lidarr_count = grabs.iter().filter(|g| g.item_type == "music").count();
 
-    let sonarr_primary_online = sonarr_node.is_some() && sonarr_enabled;
-    let radarr_primary_online = radarr_node.is_some() && radarr_enabled;
-    let lidarr_primary_online = lidarr_node.is_some() && lidarr_enabled;
 
     // Concurrently fetch live telemetry if enabled and configured. Errors are kept (not
     // discarded) so engines::health_monitor can detect down/recovered state from this same
@@ -3095,6 +3118,11 @@ async fn compute_arr_stats_for(
         Some(Err(e)) => (None, Some(e)),
         None => (None, None),
     };
+
+    // Online means it answered just now, not merely that it's configured.
+    let sonarr_primary_online = sonarr_live.is_some();
+    let radarr_primary_online = radarr_live.is_some();
+    let lidarr_primary_online = lidarr_live.is_some();
 
     ArrStatsResponse {
         total_grabs: grabs.len(),
@@ -3263,7 +3291,7 @@ pub async fn re_search_pipeline_item(
         .ok_or((StatusCode::NOT_FOUND, Json(json!({"error": "Pipeline item not found"}))))?;
 
     let config = state.config.get().await;
-    let client = reqwest::Client::builder()
+    let client = crate::net::client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
@@ -3385,7 +3413,7 @@ pub async fn re_search_pipeline_item(
     path = "/api/arr/pipeline",
     tag = "Arr Tracking",
     summary = "Purge pipeline grab archive",
-    description = "Purges historical Arr grabs from the database, optionally filtered by application.",
+    description = "Deletes Conduit's pipeline records that match the given filters (`app`, `status`, `q`, `zone`: the same ones the pipeline list takes), with their timelines. With no filters it deletes every record. Admins only. Nothing on disk or in the Arr apps is touched.",
     params(PipelineQueryParams),
     responses(
         (status = 200, description = "Pipeline archive purged"),
@@ -3393,12 +3421,28 @@ pub async fn re_search_pipeline_item(
     )
 )]
 pub async fn purge_pipeline(
-    _auth: RequireArrWrite,
+    _auth: RequireAdmin,
     State(state): State<AppState>,
     Query(params): Query<PipelineQueryParams>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let purged = state.db.purge_arr_grabs(params.app.as_deref()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let _ = state.db.log_event("pipeline", "info", &format!("Purged {} historical pipeline records", purged), None);
+    // An app name we don't know used to fall through to "delete everything".
+    if let Some(app) = params.app.as_deref() {
+        if !["", "all", "radarr", "movie", "sonarr", "series", "tv", "lidarr", "music"].contains(&app) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    let purged = state
+        .db
+        .purge_arr_grabs(params.app.as_deref(), params.status.as_deref(), params.q.as_deref(), params.zone.as_deref())
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut scope = Vec::new();
+    for (label, v) in [("app", &params.app), ("status", &params.status), ("zone", &params.zone), ("search", &params.q)] {
+        if let Some(v) = v.as_deref().map(str::trim).filter(|v| !v.is_empty() && *v != "all") {
+            scope.push(format!("{label} {v}"));
+        }
+    }
+    let scope = if scope.is_empty() { "all records".to_string() } else { scope.join(", ") };
+    let _ = state.db.log_event("pipeline", "info", &format!("Purged {} pipeline records ({})", purged, scope), None);
     Ok(Json(json!({"status": "ok", "purged": purged})))
 }
 
@@ -3486,12 +3530,12 @@ pub struct SearchReleasesQuery {
     )
 )]
 pub async fn search_releases(
-    _auth: RequireRead,
+    _auth: RequireArrWrite,
     State(state): State<AppState>,
     Query(params): Query<SearchReleasesQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let config = state.config.get().await;
-    let client = reqwest::Client::builder()
+    let client = crate::net::client_builder()
         .timeout(std::time::Duration::from_secs(90)) // indexer searches are slow
         .connect_timeout(std::time::Duration::from_secs(5))
         .build()
@@ -3628,7 +3672,7 @@ pub async fn grab_release(
     Json(payload): Json<GrabReleasePayload>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let config = state.config.get().await;
-    let client = reqwest::Client::builder()
+    let client = crate::net::client_builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;

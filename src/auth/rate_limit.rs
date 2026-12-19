@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 
 const MAX_ATTEMPTS: u32 = 5;
 const MAX_IP_ATTEMPTS: u32 = 25;
+/// Failures for one username from anywhere (catches guessing spread over many addresses).
+/// Higher than the per-address limit so a stranger can't easily lock the owner out.
+const MAX_USER_ATTEMPTS: u32 = 50;
 const WINDOW: Duration = Duration::from_secs(15 * 60);
 const LOCKOUT: Duration = Duration::from_secs(15 * 60);
 /// Opportunistic cleanup threshold so a spray of distinct usernames/IPs can't grow this
@@ -76,6 +79,20 @@ impl RateLimiter {
                 rec.locked_until.map(|u| u > now).unwrap_or(false)
                     || (rec.failures > 0 && rec.window_started.map(|w| now.duration_since(w) < WINDOW).unwrap_or(false))
             });
+            // Still too many live entries (a spray from many addresses): drop the oldest
+            // entries that aren't locked, so memory stays bounded.
+            if map.len() > MAX_TRACKED_KEYS {
+                let mut unlocked: Vec<(String, Instant)> = map
+                    .iter()
+                    .filter(|(_, r)| r.locked_until.is_none_or(|u| u <= now))
+                    .map(|(k, r)| (k.clone(), r.window_started.unwrap_or(now)))
+                    .collect();
+                unlocked.sort_by_key(|(_, t)| *t);
+                let excess = map.len() - MAX_TRACKED_KEYS / 2;
+                for (k, _) in unlocked.into_iter().take(excess) {
+                    map.remove(&k);
+                }
+            }
         }
 
         let rec = map.entry(key).or_default();
@@ -103,6 +120,7 @@ impl RateLimiter {
     pub fn check_login(&self, ip: &str, username: &str) -> Result<(), u64> {
         let pair_key = format!("u:{}|ip:{}", username.trim(), ip.trim());
         self.check(&pair_key)?;
+        self.check(&format!("user:{}", username.trim()))?;
         if !ip.trim().is_empty() && ip != "unknown" {
             let ip_key = format!("ip:{}", ip.trim());
             self.check(&ip_key)?;
@@ -114,10 +132,25 @@ impl RateLimiter {
     pub fn record_login_failure(&self, ip: &str, username: &str) {
         let pair_key = format!("u:{}|ip:{}", username.trim(), ip.trim());
         self.record_failure_with_max(&pair_key, MAX_ATTEMPTS);
+        self.record_failure_with_max(&format!("user:{}", username.trim()), MAX_USER_ATTEMPTS);
         if !ip.trim().is_empty() && ip != "unknown" {
             let ip_key = format!("ip:{}", ip.trim());
             self.record_failure_with_max(&ip_key, MAX_IP_ATTEMPTS);
         }
+    }
+
+    /// Throttle for checks made by a signed-in user (current password, 2FA codes) and for
+    /// pairing codes: `scope` names the check, `who` the user or address.
+    pub fn check_action(&self, scope: &str, who: &str) -> Result<(), u64> {
+        self.check(&format!("act:{scope}:{who}"))
+    }
+
+    pub fn record_action_failure(&self, scope: &str, who: &str) {
+        self.record_failure_with_max(&format!("act:{scope}:{who}"), MAX_ATTEMPTS);
+    }
+
+    pub fn record_action_success(&self, scope: &str, who: &str) {
+        self.record_success(&format!("act:{scope}:{who}"));
     }
 
     /// Clear the `(username, ip)` bucket on successful authentication.

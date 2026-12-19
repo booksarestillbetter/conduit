@@ -65,10 +65,13 @@ pub struct UnifiedTorrent {
 impl UnifiedTorrent {
     pub fn from_torrent(node: &str, t: Torrent) -> Self {
         let mut status = TorrentStatus::from(t.status);
-        if t.status == 0 {
-            status = TorrentStatus::Stopped;
-        } else if t.error == 2 || t.error == 3 {
+        // Errors first: a daemon may stop a torrent because of the error (Synapse's error
+        // state and Transmission local errors both report status 0). This is display only;
+        // the pipeline still acts on "unregistered" alone.
+        if t.error == 2 || t.error == 3 {
             status = TorrentStatus::Error;
+        } else if t.status == 0 {
+            status = TorrentStatus::Stopped;
         } else if t.peers_sending_to_us == 0 && status == TorrentStatus::Downloading {
             status = TorrentStatus::Idle;
         }
@@ -181,6 +184,14 @@ pub struct ActiveCircuitBreaker {
     /// `initial_backoff_secs`" (records written before this field existed).
     #[serde(default)]
     pub backoff_secs: i64,
+    /// When the tracker first failed; `tripped_at` moves on each relapse (for the cooldown),
+    /// this doesn't (for the stuck-open limit). 0 = same as `tripped_at`.
+    #[serde(default)]
+    pub first_tripped_at: i64,
+    /// How many torrents were paused when the recovery ramp began, so each step resumes a
+    /// share of the original total rather than of what's left.
+    #[serde(default)]
+    pub ramp_total: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -242,4 +253,39 @@ pub struct SystemHealthOverview {
     pub circuit_broken_trackers: usize,
     pub nodes: Vec<NodeHealthStatus>,
     pub trackers: Vec<TrackerHealthStatus>,
+}
+
+/// An announce URL without the parts that identify the account (passkeys live in the path or
+/// the query on private trackers): `https://tracker.example.org:443/hidden/announce`.
+pub fn redact_announce(url: &str) -> String {
+    let Ok(mut u) = reqwest::Url::parse(url) else {
+        return fetcher_core::tracker_host(url);
+    };
+    let last = u.path_segments().and_then(|mut s| s.next_back().map(str::to_string)).unwrap_or_default();
+    let _ = u.set_username("");
+    let _ = u.set_password(None);
+    u.set_query(None);
+    u.set_fragment(None);
+    let tail = if last.eq_ignore_ascii_case("announce") || last.eq_ignore_ascii_case("announce.php") { last } else { String::new() };
+    u.set_path(&if tail.is_empty() { "/hidden".to_string() } else { format!("/hidden/{tail}") });
+    u.to_string()
+}
+
+impl UnifiedTorrent {
+    /// Removes tracker passkeys, for callers that may look at torrents but not change them.
+    pub fn redact_trackers(&mut self) {
+        for t in &mut self.tracker_stats {
+            t.announce = redact_announce(&t.announce);
+        }
+    }
+}
+
+#[cfg(test)]
+mod redact_tests {
+    #[test]
+    fn passkeys_are_removed() {
+        assert_eq!(super::redact_announce("https://t.example.org/abc123def/announce"), "https://t.example.org/hidden/announce");
+        assert_eq!(super::redact_announce("http://t.example.org:2710/announce.php?passkey=xyz"), "http://t.example.org:2710/hidden/announce.php");
+        assert_eq!(super::redact_announce("udp://open.example.net:1337"), "udp://open.example.net:1337/hidden");
+    }
 }

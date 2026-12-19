@@ -40,6 +40,10 @@ pub fn verify_totp_code_at(secret: &str, code: &str, min_step: i64) -> Option<u6
     }
 
     let secret_bytes = decode_base32(secret)?;
+    // An empty or tiny secret makes codes anyone can work out. Real secrets are 20 bytes.
+    if secret_bytes.len() < 10 {
+        return None;
+    }
 
     let now_secs = chrono::Utc::now().timestamp() as u64;
     let step = now_secs / 30;
@@ -219,5 +223,21 @@ mod tests {
         assert!(url.starts_with("otpauth://totp/Conduit:admin%40example.com"));
         assert!(url.contains("secret=JBSWY3DPEHPK3PXP"));
         assert!(url.contains("issuer=Conduit"));
+    }
+}
+
+#[cfg(test)]
+mod short_secret_tests {
+    #[test]
+    fn empty_or_short_secrets_never_verify() {
+        for secret in ["", "AAAA", "MZXW6YTB"] {
+            let bytes = super::decode_base32(secret).unwrap_or_default();
+            for step in [0u64, 1, 2] {
+                if let Some(code) = super::compute_totp(&bytes, step) {
+                    assert!(super::verify_totp_code_at(secret, &code, -1).is_none());
+                }
+            }
+            assert!(!super::verify_totp_code(secret, "000000"));
+        }
     }
 }

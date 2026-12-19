@@ -5,6 +5,7 @@ import '../../providers/auth_provider.dart';
 import '../../providers/telemetry_provider.dart';
 import 'qr_scanner_screen.dart';
 import 'setup_wizard_screen.dart';
+import '../../core/app_version.dart';
 
 class SettingsScreen extends StatelessWidget {
   const SettingsScreen({super.key});
@@ -175,7 +176,7 @@ class SettingsScreen extends StatelessWidget {
                 Text('🐕', style: TextStyle(fontSize: 24)),
                 SizedBox(height: 6),
                 Text(
-                  'Conduit Mobile v0.5.0',
+                  'Conduit Mobile v$appVersion',
                   style: TextStyle(
                     color: ConduitColors.textSecondary,
                     fontSize: 12,

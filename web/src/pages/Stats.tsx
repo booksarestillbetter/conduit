@@ -26,13 +26,8 @@ import {
 } from '../types';
 import { fetchCurrentStats, fetchStatsHistory, fetchPeerClientHistory, fetchTopTorrents } from '../services/api';
 import { StatsTrendChart } from '../components/StatsTrendChart';
+import { formatBytes } from '../utils/format';
 
-function formatBytes(bytes: number): string {
-  if (bytes <= 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(1024));
-  return `${(bytes / Math.pow(1024, i)).toFixed(2)} ${units[i]}`;
-}
 
 function formatSpeed(bytesPerSec: number): string {
   if (bytesPerSec <= 0) return '0 B/s';

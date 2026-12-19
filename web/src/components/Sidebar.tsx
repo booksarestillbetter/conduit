@@ -24,9 +24,12 @@ import {
   BarChart3,
 } from 'lucide-react';
 import { AggregateStats, AppConfig, ZoneConfig } from '../types';
-import { fetchSettings } from '../services/api';
+import { fetchUiConfig } from '../services/api';
+import { safeHttpUrl } from '../utils/safeUrl';
 
 interface SidebarProps {
+  /** Admin-only pages (settings, fetcher settings, logs) are hidden from other roles. */
+  isAdmin?: boolean;
   currentRoute: string;
   onNavigate: (route: string) => void;
   activeNode: string;
@@ -62,9 +65,11 @@ const ARR_LINK_STYLE = {
 const ArrLink: React.FC<{ app: keyof typeof ARR_LINK_STYLE; url: string }> = ({ app, url }) => {
   const st = ARR_LINK_STYLE[app];
   const Icon = st.Icon;
+  const safe = safeHttpUrl(url);
+  if (!safe) return null;
   return (
     <a
-      href={url}
+      href={safe}
       target="_blank"
       rel="noopener noreferrer"
       className={`flex items-center justify-between rounded-lg px-3 py-1.5 text-xs ${st.text} ${st.hover} border border-slate-800/60 transition-all group`}
@@ -80,6 +85,7 @@ const ArrLink: React.FC<{ app: keyof typeof ARR_LINK_STYLE; url: string }> = ({ 
 };
 
 export const Sidebar: React.FC<SidebarProps> = ({
+  isAdmin = true,
   currentRoute,
   onNavigate,
   activeNode,
@@ -110,7 +116,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
 
   useEffect(() => {
-    fetchSettings().then(setConfig).catch((e) => console.error('Sidebar failed to load settings (quick links will be hidden):', e));
+    fetchUiConfig().then(setConfig).catch((e) => console.error('Sidebar failed to load settings (quick links will be hidden):', e));
   }, []);
 
   const sonarrUrl = config?.sonarr?.master?.base_url || config?.sonarr?.primary?.base_url || (config?.sonarr?.enabled ? 'http://localhost:8989' : undefined);
@@ -120,22 +126,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const zoneLinks = (config?.zones ?? zones)
     .map((z) => ({ id: z.id, name: z.name, sonarr: z.sonarr?.base_url, radarr: z.radarr?.base_url, lidarr: z.lidarr?.base_url }))
     .filter((z) => z.sonarr || z.radarr || z.lidarr);
-  const requestPortalUrl = config?.system?.request_portal_url;
+  const requestPortalUrl = safeHttpUrl(config?.system?.request_portal_url);
   const requestPortalLabel = config?.system?.request_portal_label || 'Media Requests';
-  const mediaPortalUrl = config?.system?.media_portal_url;
+  const mediaPortalUrl = safeHttpUrl(config?.system?.media_portal_url);
   const mediaPortalLabel = config?.system?.media_portal_label || 'Media Portal';
 
   const mainNav = [
     { path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { path: '/fetchers', label: 'Fetchers', icon: Layers },
-    { path: '/fetcher-settings', label: 'Fetcher Settings', icon: SlidersHorizontal },
+    { path: '/fetcher-settings', label: 'Fetcher Settings', icon: SlidersHorizontal, admin: true },
     { path: '/stats', label: 'Stats', icon: BarChart3 },
     { path: '/pipeline', label: "🐕 Conduit Pipeline", icon: Compass },
     { path: '/archive', label: 'Ghost Archive', icon: Ghost },
-    { path: '/settings', label: 'Conduit Settings', icon: Settings },
-    { path: '/logs', label: 'System Logs', icon: ScrollText },
+    { path: '/settings', label: 'Conduit Settings', icon: Settings, admin: true },
+    { path: '/logs', label: 'System Logs', icon: ScrollText, admin: true },
     { path: '/docs', label: 'Documentation', icon: BookOpen },
-  ];
+  ].filter((item) => isAdmin || !item.admin);
 
   const statusFilters = [
     { id: 'all', label: 'All', count: torrentCounts.all },

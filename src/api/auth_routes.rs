@@ -23,7 +23,8 @@ use utoipa::ToSchema;
 /// that sets X-Forwarded-Proto), so session cookies aren't marked Secure on a plain-HTTP-only
 /// deployment — which would otherwise make the browser silently refuse to send them back.
 fn secure_cookie_attr(headers: &HeaderMap) -> &'static str {
-    let is_https = headers
+    let is_https = crate::auth::middleware::native_tls()
+        || headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
         .map(|v| v.eq_ignore_ascii_case("https"))
@@ -161,7 +162,11 @@ pub async fn complete_setup(
     headers_in: HeaderMap,
     Json(payload): Json<SetupRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    if db.has_users().unwrap_or(false) {
+    // A database error must not read as "no accounts yet": that would let anyone create an admin.
+    let has_users = db
+        .has_users()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Could not check for accounts: {e}")}))))?;
+    if has_users {
         return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "Setup has already been completed"}))));
     }
 
@@ -172,8 +177,9 @@ pub async fn complete_setup(
     let password_hash = hash_password(&payload.admin_password)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
 
-    let user = db.create_user(payload.admin_username.trim(), &password_hash, true)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+    let user = db.create_first_admin(payload.admin_username.trim(), &password_hash)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, Json(json!({"error": "Setup has already been completed"}))))?;
 
     if let Some(node) = payload.initial_node {
         let mut cfg = config_mgr.get().await;
@@ -335,10 +341,28 @@ pub struct WsTicketResponse {
     )
 )]
 pub async fn issue_ws_ticket(
-    auth: RequireAuth,
+    auth: crate::auth::RequireRead,
     State(tickets): State<WsTicketStore>,
-) -> Json<WsTicketResponse> {
-    Json(WsTicketResponse { ticket: tickets.issue(&auth.0.user_id) })
+    State(db): State<Database>,
+) -> Result<Json<WsTicketResponse>, StatusCode> {
+    let ctx = auth.0;
+    let token_version = if ctx.is_api_token {
+        0
+    } else {
+        db.get_user_by_id_async(&ctx.user_id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .ok_or(StatusCode::UNAUTHORIZED)?
+            .token_version
+    };
+    Ok(Json(WsTicketResponse {
+        ticket: tickets.issue(crate::auth::WsGrant {
+            user_id: ctx.user_id,
+            is_api_token: ctx.is_api_token,
+            is_admin: ctx.is_admin,
+            token_version,
+        }),
+    }))
 }
 
 #[utoipa::path(
@@ -419,15 +443,19 @@ pub async fn update_profile(
 pub async fn change_password(
     auth: RequireAuth,
     State(db): State<Database>,
+    State(rate_limiter): State<RateLimiter>,
     Json(payload): Json<ChangePasswordRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    rate_limiter.check_action("password", &auth.0.user_id).map_err(|secs| (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": format!("Too many attempts. Try again in {} minutes.", secs.div_ceil(60).max(1))}))))?;
     let user = db.get_user_by_id(&auth.0.user_id)
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "Database error"}))))?
         .ok_or((StatusCode::UNAUTHORIZED, Json(json!({"error": "User not found"}))))?;
 
     if !crate::auth::verify_password_async(payload.current_password, user.password_hash).await {
+        rate_limiter.record_action_failure("password", &auth.0.user_id);
         return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "Current password is incorrect"}))));
     }
+    rate_limiter.record_action_success("password", &auth.0.user_id);
 
     if payload.new_password.len() < 12 {
         return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "New password must be at least 12 characters long"}))));
@@ -497,8 +525,10 @@ pub async fn setup_2fa(
 pub async fn verify_and_enable_2fa(
     auth: RequireAuth,
     State(db): State<Database>,
+    State(rate_limiter): State<RateLimiter>,
     Json(payload): Json<Verify2FaRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    rate_limiter.check_action("2fa", &auth.0.user_id).map_err(|secs| (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": format!("Too many attempts. Try again in {} minutes.", secs.div_ceil(60).max(1))}))))?;
     let user = db.get_user_by_id(&auth.0.user_id)
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "Database error"}))))?
         .ok_or((StatusCode::UNAUTHORIZED, Json(json!({"error": "User not found"}))))?;
@@ -510,8 +540,12 @@ pub async fn verify_and_enable_2fa(
 
     let step = match verify_totp_code_at(&secret, &payload.code, user.totp_last_step) {
         Some(s) => s,
-        None => return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "Invalid 6-digit verification code. Please check your authenticator clock and try again."})))),
+        None => {
+            rate_limiter.record_action_failure("2fa", &auth.0.user_id);
+            return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "Invalid 6-digit verification code. Please check your authenticator clock and try again."}))));
+        }
     };
+    rate_limiter.record_action_success("2fa", &auth.0.user_id);
 
     db.enable_totp(&auth.0.user_id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
@@ -537,15 +571,19 @@ pub async fn verify_and_enable_2fa(
 pub async fn disable_2fa(
     auth: RequireAuth,
     State(db): State<Database>,
+    State(rate_limiter): State<RateLimiter>,
     Json(payload): Json<Disable2FaRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    rate_limiter.check_action("password", &auth.0.user_id).map_err(|secs| (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": format!("Too many attempts. Try again in {} minutes.", secs.div_ceil(60).max(1))}))))?;
     let user = db.get_user_by_id(&auth.0.user_id)
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "Database error"}))))?
         .ok_or((StatusCode::UNAUTHORIZED, Json(json!({"error": "User not found"}))))?;
 
     if !crate::auth::verify_password_async(payload.password, user.password_hash).await {
+        rate_limiter.record_action_failure("password", &auth.0.user_id);
         return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "Password is incorrect"}))));
     }
+    rate_limiter.record_action_success("password", &auth.0.user_id);
 
     db.disable_totp(&auth.0.user_id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
@@ -595,7 +633,14 @@ pub async fn create_token(
     let raw_token = format!("cnd_{}", base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, raw_bytes));
     let token_hash = hash_api_token(&raw_token);
 
-    let expires_at = payload.expires_days.map(|d| Utc::now() + chrono::Duration::days(d));
+    // Up to 10 years; a huge number used to overflow and crash the request.
+    let expires_at = match payload.expires_days {
+        None => None,
+        Some(d) if (1..=3650).contains(&d) => Some(Utc::now() + chrono::Duration::days(d)),
+        Some(_) => {
+            return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "expires_days must be between 1 and 3650"}))));
+        }
+    };
 
     let record = db.create_api_token(&payload.name, &token_hash, &payload.scopes, expires_at)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
@@ -693,10 +738,17 @@ pub async fn create_mobile_pair_token(
 )]
 pub async fn redeem_mobile_pair(
     State(state): State<crate::auth::AppState>,
+    ClientIp(client_ip): ClientIp,
     Json(payload): Json<crate::auth::MobilePairRequest>,
 ) -> Result<Json<crate::auth::MobilePairResponse>, (StatusCode, Json<serde_json::Value>)> {
-    let session = state.mobile_pairs.redeem_session(&payload.pair_code)
-        .ok_or_else(|| (StatusCode::BAD_REQUEST, Json(json!({"error": "Invalid or expired mobile pairing code"}))))?;
+    state.rate_limiter.check_action("pair", &client_ip).map_err(|secs| (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": format!("Too many attempts. Try again in {} minutes.", secs.div_ceil(60).max(1))}))))?;
+    let session = match state.mobile_pairs.redeem_session(&payload.pair_code) {
+        Some(s) => s,
+        None => {
+            state.rate_limiter.record_action_failure("pair", &client_ip);
+            return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "Invalid or expired mobile pairing code"}))));
+        }
+    };
 
     let user = state.db.get_user_by_id(&session.user_id)
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "Database error"}))))?
@@ -742,26 +794,39 @@ pub async fn get_oidc_config(State(state): State<AppState>) -> Json<OidcPublicCo
     })
 }
 
+/// The callback address sent to the provider. Set `oidc.redirect_url` to pin it; otherwise it's
+/// built from the `Host` header (the provider only accepts addresses registered with it, so a
+/// wrong one fails there). `X-Forwarded-Host` isn't used: any client could set it.
 fn effective_oidc_redirect_uri(cfg: &crate::config::model::AppConfig, headers: &HeaderMap) -> String {
     if !cfg.oidc.redirect_url.trim().is_empty() {
         return cfg.oidc.redirect_url.trim().to_string();
     }
     let host = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get(header::HOST))
+        .get(header::HOST)
         .and_then(|v| v.to_str().ok())
+        .filter(|h| h.chars().all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c)))
         .unwrap_or("localhost:8787");
-    let proto = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or(if cfg.system.ssl_enabled { "https" } else { "http" });
+    let proto = if secure_cookie_attr(headers).is_empty() { "http" } else { "https" };
     format!("{}://{}/api/auth/oidc/callback", proto, host)
+}
+
+const OIDC_STATE_COOKIE: &str = "conduit_oidc_state";
+
+fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|kv| kv.trim().split_once('='))
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| v)
 }
 
 pub async fn oidc_login(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<axum::response::Redirect, (StatusCode, Json<Value>)> {
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     let cfg = state.config.get().await;
     if !cfg.oidc.enabled || cfg.oidc.issuer_url.trim().is_empty() || cfg.oidc.client_id.trim().is_empty() {
         return Err((
@@ -770,7 +835,7 @@ pub async fn oidc_login(
         ));
     }
 
-    let doc = crate::auth::oidc::discover_endpoints(crate::api::shared_http_client(), &cfg.oidc.issuer_url)
+    let doc = crate::auth::oidc::discover_endpoints(crate::api::shared_http_client(), &cfg.oidc)
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))))?;
 
@@ -806,7 +871,19 @@ pub async fn oidc_login(
         urlencoding::encode(&challenge),
     );
 
-    Ok(axum::response::Redirect::temporary(&auth_url))
+    // Tie the sign-in to this browser: the callback must come back with the same cookie, so
+    // nobody can sign a victim into the attacker's account with a crafted callback link.
+    let mut out = HeaderMap::new();
+    out.insert(
+        header::SET_COOKIE,
+        format!(
+            "{OIDC_STATE_COOKIE}={state_tok}; Path=/api/auth/oidc; HttpOnly; SameSite=Lax;{} Max-Age=600",
+            secure_cookie_attr(&headers)
+        )
+        .parse()
+        .unwrap(),
+    );
+    Ok((out, axum::response::Redirect::temporary(&auth_url)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -837,6 +914,11 @@ pub async fn oidc_callback(
         (StatusCode::BAD_REQUEST, Json(json!({"error": "Missing OIDC state"})))
     })?;
 
+    let cookie_ok = cookie_value(&headers_in, OIDC_STATE_COOKIE)
+        .is_some_and(|c| subtle::ConstantTimeEq::ct_eq(c.as_bytes(), state_tok.as_bytes()).into());
+    if !cookie_ok {
+        return Err((StatusCode::UNAUTHORIZED, Json(json!({"error": "This sign-in wasn't started in this browser. Start it again from the sign-in page."}))));
+    }
     let pending = state.oidc_states.take(&state_tok).ok_or_else(|| {
         (StatusCode::UNAUTHORIZED, Json(json!({"error": "Invalid or expired OIDC state"})))
     })?;
@@ -846,15 +928,10 @@ pub async fn oidc_callback(
         return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "OIDC is disabled"}))));
     }
 
-    let doc = crate::auth::oidc::discover_endpoints(crate::api::shared_http_client(), &cfg.oidc.issuer_url)
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))))?;
-
     let redirect_uri = effective_oidc_redirect_uri(&cfg, &headers_in);
-    let (username, role) = crate::auth::oidc::exchange_code_for_user(
+    let identity = crate::auth::oidc::exchange_code_for_user(
         crate::api::shared_http_client(),
         &cfg.oidc,
-        &doc,
         &code,
         &pending.code_verifier,
         &pending.nonce,
@@ -863,23 +940,18 @@ pub async fn oidc_callback(
     .await
     .map_err(|e| (StatusCode::UNAUTHORIZED, Json(json!({"error": e.to_string()}))))?;
 
-    let user = if cfg.oidc.auto_provision_users {
-        state
-            .db
-            .get_or_create_oidc_user(&username, &role)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?
-    } else {
-        state
-            .db
-            .get_user_by_username(&username)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?
-            .ok_or_else(|| {
-                (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({"error": "User does not exist and OIDC auto-provisioning is disabled"})),
-                )
-            })?
-    };
+    let user = state
+        .db
+        .resolve_oidc_user(
+            &identity.issuer,
+            &identity.subject,
+            &identity.username,
+            &identity.role,
+            cfg.oidc.auto_provision_users,
+            cfg.oidc.link_local_accounts,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?
+        .map_err(|reason| (StatusCode::FORBIDDEN, Json(json!({"error": reason}))))?;
 
     let jwt = crate::auth::create_jwt(
         &user.id,
@@ -902,13 +974,19 @@ pub async fn oidc_callback(
     headers.insert(
         header::SET_COOKIE,
         format!(
-            "conduit_session={}; Path=/; HttpOnly; SameSite=Strict;{} Max-Age={}",
+            // Lax: this response ends a redirect from the provider's site, and a Strict cookie
+            // set here wouldn't come back on the first page load.
+            "conduit_session={}; Path=/; HttpOnly; SameSite=Lax;{} Max-Age={}",
             jwt,
             secure_cookie_attr(&headers_in),
             30 * 86400
         )
         .parse()
         .unwrap(),
+    );
+    headers.append(
+        header::SET_COOKIE,
+        format!("{OIDC_STATE_COOKIE}=; Path=/api/auth/oidc; HttpOnly; SameSite=Lax; Max-Age=0").parse().unwrap(),
     );
 
     Ok((headers, axum::response::Redirect::temporary("/")))
@@ -946,10 +1024,11 @@ pub async fn create_user_admin(
     Json(req): Json<CreateUserRequest>,
 ) -> Result<(StatusCode, Json<UserRecord>), (StatusCode, Json<Value>)> {
     let username = req.username.trim();
-    if username.is_empty() || req.password.len() < 8 {
+    // Same minimum as setup and password changes.
+    if username.is_empty() || req.password.chars().count() < 12 {
         return Err((
             StatusCode::BAD_REQUEST,
-            Json(json!({"error": "Username required and password must be at least 8 characters"})),
+            Json(json!({"error": "Username required and password must be at least 12 characters"})),
         ));
     }
     let hash = crate::auth::hash_password(&req.password)

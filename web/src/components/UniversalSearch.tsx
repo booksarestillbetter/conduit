@@ -4,6 +4,7 @@ import { Search, X, Tv, Film, Ghost, Eye, Inbox, ExternalLink, AlertTriangle, Lo
 import { universalSearch } from '../services/api';
 import { ArrGrabRecord, ArrLookupResult, OmbiRequestRecord, PlexScrobbleRecord, UnifiedTorrent, UniversalSearchResponse } from '../types';
 import { getEffectivePoster } from '../utils/mediaParser';
+import { safeHttpUrl } from '../utils/safeUrl';
 
 const DEBOUNCE_MS = 250;
 
@@ -194,7 +195,10 @@ export const UniversalSearch: React.FC<UniversalSearchProps> = ({ isOpen, onClos
           break;
         case 'sonarr':
         case 'radarr':
-          window.open(item.data.open_url, '_blank', 'noopener,noreferrer');
+          {
+            const url = safeHttpUrl(item.data.open_url);
+            if (url) window.open(url, '_blank', 'noopener,noreferrer');
+          }
           break;
         case 'grab':
           onNavigate('/archive');

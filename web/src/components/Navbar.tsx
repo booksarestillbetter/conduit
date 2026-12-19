@@ -10,6 +10,7 @@ import {
 import { AggregateStats, UserRecord } from '../types';
 import { useServerVersion } from '../hooks/useServerVersion';
 import { enrichAllTorrents, toggleTurtleModeAll } from '../services/api';
+import { useToast } from '../context/ToastContext';
 
 interface NavbarProps {
   stats: AggregateStats | null;
@@ -44,6 +45,9 @@ export const Navbar: React.FC<NavbarProps> = ({
   dashboardTitle,
 }) => {
   const appVersion = useServerVersion();
+  const toast = useToast();
+  // Viewers and requesters can't change torrents; don't offer the buttons that would.
+  const canControl = !!user && (user.is_admin || user.role === 'admin' || user.role === 'operator');
   return (
     <header className="sticky top-0 z-30 flex h-16 w-full items-center justify-between border-b border-slate-800 bg-slate-900/80 px-6 backdrop-blur-md">
       {/* Brand & Node Selector */}
@@ -56,7 +60,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           <span className="font-bold text-xl tracking-tight bg-gradient-to-r from-sky-400 to-blue-500 bg-clip-text text-transparent">
             {dashboardTitle || 'Conduit'}
           </span>
-          <span className="rounded bg-slate-800/90 px-1.5 py-0.5 text-[10px] font-bold font-mono text-sky-400 border border-slate-700/80 shadow-xs">
+          <span className="rounded bg-slate-800/90 px-1.5 py-0.5 text-[10px] font-bold font-mono text-sky-400 border border-slate-700/80 shadow-sm">
             v{appVersion}
           </span>
           <div className="flex items-center space-x-1.5 rounded-full bg-slate-800/80 px-2.5 py-0.5 text-xs">
@@ -94,15 +98,26 @@ export const Navbar: React.FC<NavbarProps> = ({
           <kbd className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-500">⌘K</kbd>
         </button>
 
+        {canControl && (
+          <button
+            onClick={onOpenAddModal}
+            title="Add a torrent (magnet link, URL or .torrent file)"
+            className="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-sky-600/20 hover:bg-sky-600/30 text-sky-300 border border-sky-500/30 text-xs font-semibold transition-colors cursor-pointer"
+          >
+            <PlusCircle className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Add Torrent</span>
+          </button>
+        )}
+
         {/* Turtle Mode (Alt Speed Limits) Toggle */}
-        <button
+        {canControl && <button
           onClick={async () => {
             try {
               const anyActive = stats?.nodes.some((n) => n.alt_speed_enabled);
               const target = !anyActive;
               await toggleTurtleModeAll(target);
             } catch (err: any) {
-              alert(`Turtle mode toggle failed: ${err.message}`);
+              toast.error(err.message, 'Turtle mode change failed');
             }
           }}
           className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold transition-all cursor-pointer ${
@@ -120,16 +135,16 @@ export const Navbar: React.FC<NavbarProps> = ({
           <span className="hidden sm:inline">
             {stats?.nodes.some((n) => n.alt_speed_enabled) ? 'Turtle Active' : 'Turtle'}
           </span>
-        </button>
+        </button>}
 
         {/* Enrich All Button */}
-        <button
+        {canControl && <button
           onClick={async () => {
             try {
               const res = await enrichAllTorrents();
-              alert(`🐕 Enrichment Complete!\nScanned: ${res.total_scanned} fetchers\nEnriched: ${res.enriched_count} new media items.`);
+              toast.success(`Checked ${res.total_scanned} torrents, matched ${res.enriched_count} new ones to Sonarr/Radarr.`, 'Enrichment done');
             } catch (err: any) {
-              alert(`Enrichment failed: ${err.message}`);
+              toast.error(err.message, 'Enrichment failed');
             }
           }}
           className="hidden sm:flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-500/30 text-xs font-semibold transition-colors cursor-pointer"
@@ -137,7 +152,7 @@ export const Navbar: React.FC<NavbarProps> = ({
         >
           <Sparkles className="h-3.5 w-3.5" />
           <span>Enrich All</span>
-        </button>
+        </button>}
 
         {/* Theme & User Profile */}
         <div className="flex items-center space-x-3 border-l border-slate-800 pl-4">

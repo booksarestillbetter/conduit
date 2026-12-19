@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 import '../../core/constants/app_colors.dart';
 import '../../core/models/node.dart';
 import '../../core/network/api_client.dart';
+import '../../core/network/cert_pins.dart';
 import '../../core/utils/formatters.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/nodes_provider.dart';
@@ -173,10 +174,44 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
       if (success) {
         await _fetchDiscoveryData();
         _nextPage();
+      } else if (CertPins.looksLikeCertError(auth.errorMessage ?? '') && await _offerToTrust(server)) {
+        await _submitManualLogin();
       } else {
         setState(() => _connectError = auth.errorMessage ?? 'Login failed. Check server address and credentials.');
       }
     }
+  }
+
+  /// The server's certificate isn't one the phone trusts (usually a home server's self-signed
+  /// one). Show its fingerprint and let the user decide whether to trust it for this server.
+  Future<bool> _offerToTrust(String server) async {
+    final uri = Uri.tryParse(server);
+    if (uri == null || uri.scheme != 'https' || uri.host.isEmpty) return false;
+    final port = uri.hasPort ? uri.port : 443;
+    final cert = await CertPins.fetchUntrusted(uri.host, port);
+    if (cert == null || !mounted) return false;
+    final fp = CertPins.fingerprint(cert);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Trust this certificate?'),
+        content: SingleChildScrollView(
+          child: Text(
+            '${uri.host}:$port uses a certificate this phone doesn\'t recognise, which is normal '
+            'for a self-signed home server.\n\nOnly trust it if this fingerprint matches the one '
+            'of your server\'s certificate (openssl x509 -noout -fingerprint -sha256 -in cert.pem):\n\nSHA-256\n$fp\n\n'
+            'Issued to: ${cert.subject}',
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Trust')),
+        ],
+      ),
+    );
+    if (ok != true) return false;
+    await CertPins.trust(uri.host, port, fp);
+    return true;
   }
 
   Future<void> _finishSetup() async {
@@ -524,9 +559,12 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
           TextField(
             controller: _totpController,
             keyboardType: TextInputType.number,
-            decoration: const InputDecoration(
-              labelText: '2FA TOTP Code (optional)',
-              prefixIcon: Icon(Icons.pin_outlined, size: 18),
+            autofocus: context.watch<AuthProvider>().needsTotp,
+            decoration: InputDecoration(
+              labelText: context.watch<AuthProvider>().needsTotp
+                  ? '2FA code (needed for this account)'
+                  : '2FA code (only if your account uses it)',
+              prefixIcon: const Icon(Icons.pin_outlined, size: 18),
             ),
           ),
           const SizedBox(height: 16),
@@ -565,7 +603,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
     );
   }
 
-  // --- Step 2: Retriever Daemons (Skippable) ---
+  // --- Step 2: Fetchers (Skippable) ---
   Widget _buildStep2Nodes() {
     return Padding(
       padding: const EdgeInsets.all(24),
@@ -573,7 +611,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           const Text(
-            'Retriever Daemons',
+            'Fetchers',
             style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: ConduitColors.textPrimary),
           ),
           const SizedBox(height: 6),
@@ -593,7 +631,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                           children: [
                             const Icon(Icons.dns_outlined, size: 48, color: ConduitColors.textMuted),
                             const SizedBox(height: 12),
-                            const Text('No Retriever nodes discovered yet', style: TextStyle(color: ConduitColors.textSecondary)),
+                            const Text('No fetchers found yet', style: TextStyle(color: ConduitColors.textSecondary)),
                             const SizedBox(height: 6),
                             const Padding(
                               padding: EdgeInsets.symmetric(horizontal: 24),

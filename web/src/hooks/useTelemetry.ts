@@ -50,8 +50,23 @@ function torrentRowUnchanged(a: UnifiedTorrent, b: UnifiedTorrent): boolean {
     a.circuit_breaker_reason === b.circuit_breaker_reason &&
     a.download_dir === b.download_dir &&
     a.name === b.name &&
-    (a.arr_grab?.id ?? null) === (b.arr_grab?.id ?? null) &&
-    (a.arr_grab?.status ?? null) === (b.arr_grab?.status ?? null)
+    a.total_size === b.total_size &&
+    a.size_when_done === b.size_when_done &&
+    a.left_until_done === b.left_until_done &&
+    a.done_date === b.done_date &&
+    a.is_circuit_broken === b.is_circuit_broken &&
+    a.category === b.category &&
+    (a.tags ?? []).join('\u0000') === (b.tags ?? []).join('\u0000') &&
+    a.seed_ratio_limit === b.seed_ratio_limit &&
+    a.seed_time_limit_secs === b.seed_time_limit_secs &&
+    a.sequential_download === b.sequential_download &&
+    (a.tracker_stats?.length ?? 0) === (b.tracker_stats?.length ?? 0) &&
+    (a.tracker_stats ?? []).every(
+      (t, i) => t.last_announce_result === b.tracker_stats?.[i]?.last_announce_result && t.host === b.tracker_stats?.[i]?.host
+    ) &&
+    // Enrichment fills in titles, posters and IDs after the grab is linked; any change
+    // to the linked record must re-render the row.
+    JSON.stringify(a.arr_grab ?? null) === JSON.stringify(b.arr_grab ?? null)
   );
 }
 
@@ -82,7 +97,10 @@ export function useTelemetry(
   trackerFilter: string = 'all',
   // Node names belonging to the selected zone (see ZoneConfig), or null for "no zone selected" /
   // combined view — an additional filter layered on top of activeNode, same as trackerFilter.
-  activeZoneNodeNames: string[] | null = null
+  activeZoneNodeNames: string[] | null = null,
+  // False until someone is signed in: no WebSocket, no polling (they'd only collect 401s), and
+  // signing out closes both.
+  enabled: boolean = true
 ) {
   const toast = useToast();
   const [stats, setStats] = useState<AggregateStats | null>(() => globalCachedStats);
@@ -101,6 +119,19 @@ export function useTelemetry(
 
   // 1. Establish and maintain persistent WebSocket connection
   useEffect(() => {
+    if (!enabled) {
+      setIsConnected(false);
+      isConnectedRef.current = false;
+      // Nothing from the last session stays on screen for the next one.
+      setStats(null);
+      setAllTorrents([]);
+      setPipelineItems([]);
+      setRecentEvents([]);
+      setArrStats(null);
+      setEngines(null);
+      knownTorrentsRef.current.clear();
+      return;
+    }
     let unmounted = false;
     let stopReconnecting = false;
 
@@ -292,7 +323,7 @@ export function useTelemetry(
         wsRef.current.close();
       }
     };
-  }, []);
+  }, [enabled]);
 
   // Compute status counts across all node-filtered torrents (independent of statusFilter or search)
   const statusCounts = useMemo(() => {

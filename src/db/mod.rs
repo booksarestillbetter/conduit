@@ -18,6 +18,9 @@ pub struct Database {
     /// Set once at startup via `set_event_bus` (after `init()`, once the bus exists) — `None`
     /// until then, e.g. in tests that construct a `Database` without wiring one up.
     event_bus: Arc<parking_lot::RwLock<Option<crate::events::EventBus>>>,
+    /// True when the key comes from `CONDUIT_DB_KEY`/`--db-key` rather than the `.key` file.
+    /// Rotating the key then can't work: the next start would use the old key again.
+    key_pinned: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -296,12 +299,17 @@ impl Database {
     pub fn init<P: AsRef<Path>>(path: P, encryption_key: Option<&str>) -> anyhow::Result<Self> {
         let db_path_buf = path.as_ref().to_path_buf();
         let conn = Connection::open(&db_path_buf)?;
+        // Room for every fixed query, so none of them is parsed again on each call.
+        conn.set_prepared_statement_cache_capacity(64);
 
         // Apply SQLCipher encryption key if provided
+        // An empty key would silently give an unencrypted database, so refuse it. `None` (no
+        // encryption) is only used by tests and tools that ask for it on purpose.
         if let Some(key) = encryption_key {
-            if !key.is_empty() {
-                conn.pragma_update(None, "key", key)?;
+            if key.trim().is_empty() {
+                anyhow::bail!("The database encryption key is empty");
             }
+            conn.pragma_update(None, "key", key)?;
         }
 
         conn.execute_batch("
@@ -565,6 +573,10 @@ impl Database {
 
         // Migration safety checks for existing databases
         let _ = conn.execute("ALTER TABLE users ADD COLUMN totp_secret TEXT", []);
+        // SSO accounts are identified by the provider's (issuer, subject), never by username.
+        let _ = conn.execute("ALTER TABLE users ADD COLUMN oidc_issuer TEXT", []);
+        let _ = conn.execute("ALTER TABLE users ADD COLUMN oidc_sub TEXT", []);
+        let _ = conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_oidc ON users(oidc_issuer, oidc_sub) WHERE oidc_issuer IS NOT NULL", []);
         let _ = conn.execute("ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0", []);
         let _ = conn.execute("ALTER TABLE arr_grabs ADD COLUMN title TEXT", []);
         let _ = conn.execute("ALTER TABLE arr_grabs ADD COLUMN year INTEGER", []);
@@ -592,55 +604,96 @@ impl Database {
         let _ = conn.execute("ALTER TABLE circuit_breakers ADD COLUMN recovery_started_at INTEGER", []);
         let _ = conn.execute("ALTER TABLE circuit_breakers ADD COLUMN consecutive_successes INTEGER NOT NULL DEFAULT 0", []);
         let _ = conn.execute("ALTER TABLE circuit_breakers ADD COLUMN backoff_secs INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE circuit_breakers ADD COLUMN first_tripped_at INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE circuit_breakers ADD COLUMN ramp_total INTEGER NOT NULL DEFAULT 0", []);
+        // Lookups by Arr/external IDs and status (webhook matching, pipeline views) and the
+        // Trakt upload queue scanned on every sync.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_arr_grabs_movie ON arr_grabs(movie_id) WHERE movie_id IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_arr_grabs_series ON arr_grabs(series_id, season_number) WHERE series_id IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_arr_grabs_tmdb ON arr_grabs(tmdb_id) WHERE tmdb_id IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_arr_grabs_tvdb ON arr_grabs(tvdb_id) WHERE tvdb_id IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_arr_grabs_imdb ON arr_grabs(imdb_id COLLATE NOCASE) WHERE imdb_id IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_arr_grabs_status ON arr_grabs(status);
+             CREATE INDEX IF NOT EXISTS idx_arr_grab_history_event ON arr_grab_history(event_type);
+             CREATE INDEX IF NOT EXISTS idx_plex_scrobbles_unsynced ON plex_scrobbles(created_at) WHERE trakt_synced = 0;",
+        )?;
 
-        // Heal season-pack AutoEnrich rows that previously inherited episode_numbers/episode_ids
-        // from an earlier single-episode row in the same series+season.
-        let _ = conn.execute(
-            "UPDATE arr_grabs
-             SET episode_numbers = NULL, episode_ids = NULL
-             WHERE event_type = 'AutoEnrich'
-               AND episode_numbers IS NOT NULL
-               AND release_title GLOB '*[Ss][0-9][0-9].*'
-               AND release_title NOT GLOB '*[Ss][0-9][0-9][Ee][0-9]*'",
-            [],
-        );
+        // Versioned one-time data fixes. Each step runs once, inside a transaction, and moves
+        // `PRAGMA user_version` forward. (The fixes in step 1 used to run on every start, which
+        // put in-progress upgrade grabs back to "imported" after each restart.)
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap_or(0);
+        if version < 1 {
+            let tx = conn.unchecked_transaction()?;
+            {
+                let conn = &tx;
+                // Heal season-pack AutoEnrich rows that previously inherited episode_numbers/episode_ids
+                // from an earlier single-episode row in the same series+season.
+                conn.execute(
+                    "UPDATE arr_grabs
+                     SET episode_numbers = NULL, episode_ids = NULL
+                     WHERE event_type = 'AutoEnrich'
+                       AND episode_numbers IS NOT NULL
+                       AND release_title GLOB '*[Ss][0-9][0-9].*'
+                       AND release_title NOT GLOB '*[Ss][0-9][0-9][Ee][0-9]*'",
+                    [],
+                )?;
 
-        // Retroactively heal previously misclassified audio grabs (e.g. grabbed via Sonarr before Lidarr routing)
-        let _ = conn.execute(
-            "UPDATE arr_grabs
-             SET item_type = 'music'
-             WHERE (item_type = 'series' OR item_type = 'tv' OR item_type = '')
-               AND (title = 'Unknown Series' OR title = '' OR title IS NULL)
-               AND (scene_name LIKE '%[V0]%' OR scene_name LIKE '%FLAC%' OR scene_name LIKE '%MP3%' OR scene_name LIKE '%Lossless%' OR scene_name LIKE '%320kbps%')",
-            [],
-        );
-        let _ = conn.execute(
-            "UPDATE arr_grabs
-             SET title = scene_name
-             WHERE item_type = 'music'
-               AND (title = 'Unknown Series' OR title = '' OR title IS NULL)",
-            [],
-        );
+                // Retroactively heal previously misclassified audio grabs (e.g. grabbed via Sonarr before Lidarr routing)
+                conn.execute(
+                    "UPDATE arr_grabs
+                     SET item_type = 'music'
+                     WHERE (item_type = 'series' OR item_type = 'tv' OR item_type = '')
+                       AND (title = 'Unknown Series' OR title = '' OR title IS NULL)
+                       AND (scene_name LIKE '%[V0]%' OR scene_name LIKE '%FLAC%' OR scene_name LIKE '%MP3%' OR scene_name LIKE '%Lossless%' OR scene_name LIKE '%320kbps%')",
+                    [],
+                )?;
+                conn.execute(
+                    "UPDATE arr_grabs
+                     SET title = scene_name
+                     WHERE item_type = 'music'
+                       AND (title = 'Unknown Series' OR title = '' OR title IS NULL)",
+                    [],
+                )?;
 
-        // Retroactively heal grabs where an import occurred under a duplicate/generic title record
-        let _ = conn.execute(
-            "UPDATE arr_grabs
-             SET status = 'imported'
-             WHERE status = 'fetched'
-               AND (
-                 id IN (SELECT DISTINCT grab_id FROM arr_grab_history WHERE event_type = 'Download' OR status = 'imported')
-                 OR scene_name IN (SELECT DISTINCT scene_name FROM arr_grabs WHERE status = 'imported' OR event_type = 'Download')
-                 OR (series_id IS NOT NULL AND season_number IS NOT NULL AND episode_numbers IS NOT NULL AND (series_id, season_number, episode_numbers) IN (SELECT series_id, season_number, episode_numbers FROM arr_grabs WHERE status = 'imported'))
-               )",
-            [],
-        );
+                // Retroactively heal grabs where an import occurred under a duplicate/generic title record
+                conn.execute(
+                    "UPDATE arr_grabs
+                     SET status = 'imported'
+                     WHERE status = 'fetched'
+                       AND (
+                         id IN (SELECT DISTINCT grab_id FROM arr_grab_history WHERE event_type = 'Download' OR status = 'imported')
+                         OR scene_name IN (SELECT DISTINCT scene_name FROM arr_grabs WHERE status = 'imported' OR event_type = 'Download')
+                         OR (series_id IS NOT NULL AND season_number IS NOT NULL AND episode_numbers IS NOT NULL AND (series_id, season_number, episode_numbers) IN (SELECT series_id, season_number, episode_numbers FROM arr_grabs WHERE status = 'imported'))
+                       )",
+                    [],
+                )?;
+            }
+            tx.execute_batch("PRAGMA user_version = 1")?;
+            tx.commit()?;
+            tracing::info!("Database data fixes applied (schema version 1)");
+        }
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             arr_grabs_cache: Arc::new(parking_lot::RwLock::new(None)),
             db_path: Arc::new(parking_lot::RwLock::new(Some(db_path_buf))),
             event_bus: Arc::new(parking_lot::RwLock::new(None)),
+            key_pinned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
+    }
+
+    /// Writes everything in the WAL into the main database file (used on shutdown).
+    pub fn checkpoint(&self) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
+    }
+
+    /// Marks the key as supplied from outside (environment or command line), which turns off
+    /// key rotation from the API.
+    pub fn set_key_pinned(&self, pinned: bool) {
+        self.key_pinned.store(pinned, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Wires up the process-wide event bus so `log_event`/`save_arr_grab` publish onto the
@@ -667,29 +720,60 @@ impl Database {
     }
 
     /// Live database encryption key rotation using SQLCipher `PRAGMA rekey`
+    /// Changes the database encryption key and saves it to the `.key` file next to the database.
+    ///
+    /// The order matters, because a key that isn't saved locks Conduit out on the next start:
+    /// the new key is written to a temporary file first (so an unwritable directory fails before
+    /// anything changes), the write-ahead log is folded into the database, the database is
+    /// re-encrypted, and only then does the temporary file replace `.key`.
     pub fn rekey(&self, new_key: &str) -> anyhow::Result<()> {
-        let conn = self.conn.lock();
-        conn.pragma_update(None, "rekey", new_key)?;
-        if let Some(ref path) = *self.db_path.read() {
-            let key_path = path.with_extension("key");
-            if let Err(e) = std::fs::write(&key_path, new_key) {
-                tracing::warn!("Could not write updated database key to {}: {}", key_path.display(), e);
-            } else {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
-                }
-                tracing::info!("Updated database encryption key file at {}", key_path.display());
-            }
+        let new_key = new_key.trim();
+        if new_key.len() < 16 {
+            anyhow::bail!("The new key must be at least 16 characters");
         }
+        if new_key.chars().any(|c| c.is_control()) {
+            anyhow::bail!("The new key can't contain control characters");
+        }
+        if self.key_pinned.load(std::sync::atomic::Ordering::Relaxed) {
+            anyhow::bail!(
+                "The key is set by CONDUIT_DB_KEY or --db-key, so it can't be changed here: the next start would use the old key. Change it there instead."
+            );
+        }
+        let key_path = self
+            .db_path
+            .read()
+            .as_ref()
+            .map(|p| p.with_extension("key"))
+            .ok_or_else(|| anyhow::anyhow!("This database has no file to keep a key next to"))?;
+        let tmp = key_path.with_extension("key.new");
+        crate::config::write_private_file_atomic_sync(&tmp, new_key.as_bytes())?;
+
+        let conn = self.conn.lock();
+        let result = (|| -> anyhow::Result<()> {
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+            conn.pragma_update(None, "rekey", new_key)?;
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp, &key_path) {
+            tracing::error!(
+                "The database now uses a new key, but it could not be moved into {} ({}). The new key is in {}: copy it to {} before restarting Conduit.",
+                key_path.display(), e, tmp.display(), key_path.display()
+            );
+            anyhow::bail!("Key changed but not saved to {}: {}. The new key is in {}.", key_path.display(), e, tmp.display());
+        }
+        tracing::info!("Database key changed and saved to {}", key_path.display());
         Ok(())
     }
 
     // --- Users ---
     pub fn get_user_count(&self) -> anyhow::Result<usize> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT COUNT(*) FROM users")?;
+        let mut stmt = conn.prepare_cached("SELECT COUNT(*) FROM users")?;
         let count: usize = stmt.query_row([], |row| row.get(0))?;
         Ok(count)
     }
@@ -703,6 +787,37 @@ impl Database {
     pub fn create_user(&self, username: &str, password_hash: &str, is_admin: bool) -> anyhow::Result<UserRecord> {
         let role = if is_admin { "admin" } else { "viewer" };
         self.create_user_with_role(username, password_hash, role)
+    }
+
+    /// Creates the first admin account, but only while there are no accounts at all. The check
+    /// and the insert happen in one transaction, so two setup requests can't both succeed.
+    /// Returns `None` when an account already exists.
+    pub fn create_first_admin(&self, username: &str, password_hash: &str) -> anyhow::Result<Option<UserRecord>> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
+        if count > 0 {
+            return Ok(None);
+        }
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now();
+        tx.execute(
+            "INSERT INTO users (id, username, password_hash, is_admin, role, totp_enabled, token_version, totp_last_step, created_at) VALUES (?1, ?2, ?3, 1, 'admin', 0, 1, 0, ?4)",
+            params![id, username, password_hash, now.to_rfc3339()],
+        )?;
+        tx.commit()?;
+        Ok(Some(UserRecord {
+            id,
+            username: username.to_string(),
+            password_hash: password_hash.to_string(),
+            is_admin: true,
+            role: "admin".to_string(),
+            totp_enabled: false,
+            totp_secret: None,
+            token_version: 1,
+            totp_last_step: 0,
+            created_at: now,
+        }))
     }
 
     pub fn create_user_with_role(&self, username: &str, password_hash: &str, role: &str) -> anyhow::Result<UserRecord> {
@@ -762,21 +877,21 @@ impl Database {
 
     pub fn get_user_by_username(&self, username: &str) -> anyhow::Result<Option<UserRecord>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT id, username, password_hash, is_admin, created_at, totp_enabled, totp_secret, token_version, totp_last_step, role FROM users WHERE username = ?1")?;
+        let mut stmt = conn.prepare_cached("SELECT id, username, password_hash, is_admin, created_at, totp_enabled, totp_secret, token_version, totp_last_step, role FROM users WHERE username = ?1")?;
         let user = stmt.query_row(params![username], Self::map_user_row).optional()?;
         Ok(user)
     }
 
     pub fn get_user_by_id(&self, id: &str) -> anyhow::Result<Option<UserRecord>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT id, username, password_hash, is_admin, created_at, totp_enabled, totp_secret, token_version, totp_last_step, role FROM users WHERE id = ?1")?;
+        let mut stmt = conn.prepare_cached("SELECT id, username, password_hash, is_admin, created_at, totp_enabled, totp_secret, token_version, totp_last_step, role FROM users WHERE id = ?1")?;
         let user = stmt.query_row(params![id], Self::map_user_row).optional()?;
         Ok(user)
     }
 
     pub fn list_users(&self) -> anyhow::Result<Vec<UserRecord>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT id, username, password_hash, is_admin, created_at, totp_enabled, totp_secret, token_version, totp_last_step, role FROM users ORDER BY created_at ASC")?;
+        let mut stmt = conn.prepare_cached("SELECT id, username, password_hash, is_admin, created_at, totp_enabled, totp_secret, token_version, totp_last_step, role FROM users ORDER BY created_at ASC")?;
         let rows = stmt.query_map([], Self::map_user_row)?;
         let mut users = Vec::new();
         for r in rows {
@@ -826,12 +941,91 @@ impl Database {
         Ok(changed > 0)
     }
 
-    pub fn get_or_create_oidc_user(&self, username: &str, role: &str) -> anyhow::Result<UserRecord> {
-        if let Some(existing) = self.get_user_by_username(username)? {
-            return Ok(existing);
+    /// Finds (or creates) the account for an SSO sign-in, keyed on the provider's
+    /// `(issuer, subject)`. A username match is used only for accounts that were made by SSO
+    /// before identities were stored, or when `link_local` is on. SSO-made accounts get their
+    /// role from the provider on every sign-in. Returns `Ok(Err(reason))` when the sign-in is
+    /// refused.
+    pub fn resolve_oidc_user(
+        &self,
+        issuer: &str,
+        subject: &str,
+        username: &str,
+        role: &str,
+        auto_provision: bool,
+        link_local: bool,
+    ) -> anyhow::Result<Result<UserRecord, String>> {
+        const COLS: &str = "id, username, password_hash, is_admin, created_at, totp_enabled, totp_secret, token_version, totp_last_step, role";
+        let role = normalize_role(role).to_string();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let sync_role = |tx: &rusqlite::Transaction<'_>, user: &mut UserRecord| -> rusqlite::Result<()> {
+            if user.password_hash == "!oidc!" && user.role != role {
+                tx.execute(
+                    "UPDATE users SET role = ?1, is_admin = ?2, token_version = token_version + 1 WHERE id = ?3",
+                    params![role, (role == "admin") as i32, user.id],
+                )?;
+                user.role = role.clone();
+                user.is_admin = role == "admin";
+                user.token_version += 1;
+            }
+            Ok(())
+        };
+
+        let by_identity = tx
+            .query_row(
+                &format!("SELECT {COLS} FROM users WHERE oidc_issuer = ?1 AND oidc_sub = ?2"),
+                params![issuer, subject],
+                Self::map_user_row,
+            )
+            .optional()?;
+        if let Some(mut user) = by_identity {
+            sync_role(&tx, &mut user)?;
+            tx.commit()?;
+            return Ok(Ok(user));
         }
-        // Unusable password hash prevents password-based login for OIDC-provisioned accounts
-        self.create_user_with_role(username, "!oidc!", role)
+
+        let by_name = tx
+            .query_row(&format!("SELECT {COLS} FROM users WHERE username = ?1"), params![username], Self::map_user_row)
+            .optional()?;
+        if let Some(mut user) = by_name {
+            let bound: Option<String> = tx.query_row("SELECT oidc_sub FROM users WHERE id = ?1", params![user.id], |r| r.get(0))?;
+            if bound.is_some() {
+                return Ok(Err("This username belongs to a different SSO identity".to_string()));
+            }
+            if user.password_hash != "!oidc!" && !link_local {
+                return Ok(Err("A local account with this username already exists. An admin can turn on \"Link SSO to local accounts\" to allow it.".to_string()));
+            }
+            tx.execute("UPDATE users SET oidc_issuer = ?1, oidc_sub = ?2 WHERE id = ?3", params![issuer, subject, user.id])?;
+            sync_role(&tx, &mut user)?;
+            tx.commit()?;
+            return Ok(Ok(user));
+        }
+
+        if !auto_provision {
+            return Ok(Err("No account exists for this SSO user and automatic account creation is off".to_string()));
+        }
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now();
+        // An unusable password hash keeps password sign-in off for SSO accounts.
+        tx.execute(
+            "INSERT INTO users (id, username, password_hash, is_admin, role, totp_enabled, token_version, totp_last_step, created_at, oidc_issuer, oidc_sub) VALUES (?1, ?2, '!oidc!', ?3, ?4, 0, 1, 0, ?5, ?6, ?7)",
+            params![id, username, (role == "admin") as i32, role, now.to_rfc3339(), issuer, subject],
+        )?;
+        tx.commit()?;
+        Ok(Ok(UserRecord {
+            id,
+            username: username.to_string(),
+            password_hash: "!oidc!".to_string(),
+            is_admin: role == "admin",
+            role,
+            totp_enabled: false,
+            totp_secret: None,
+            token_version: 1,
+            totp_last_step: 0,
+            created_at: now,
+        }))
     }
 
     pub fn increment_user_token_version(&self, id: &str) -> anyhow::Result<()> {
@@ -963,7 +1157,7 @@ impl Database {
 
     pub fn list_api_tokens(&self) -> anyhow::Result<Vec<ApiTokenRecord>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT id, name, token_hash, scopes, created_at, expires_at, last_used_at FROM api_tokens ORDER BY created_at DESC")?;
+        let mut stmt = conn.prepare_cached("SELECT id, name, token_hash, scopes, created_at, expires_at, last_used_at FROM api_tokens ORDER BY created_at DESC")?;
         let rows = stmt.query_map([], |row| {
             let scopes_str: String = row.get(3)?;
             let created_str: String = row.get(4)?;
@@ -993,6 +1187,20 @@ impl Database {
         Ok(list)
     }
 
+    /// Whether an API token still exists and hasn't expired (used to end WebSocket sessions
+    /// whose token was revoked).
+    pub fn api_token_active(&self, id: &str) -> anyhow::Result<bool> {
+        let conn = self.conn.lock();
+        let expires: Option<Option<String>> = conn
+            .query_row("SELECT expires_at FROM api_tokens WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
+        Ok(match expires {
+            None => false,
+            Some(None) => true,
+            Some(Some(t)) => DateTime::parse_from_rfc3339(&t).map(|d| d.with_timezone(&Utc) > Utc::now()).unwrap_or(true),
+        })
+    }
+
     pub fn delete_api_token(&self, id: &str) -> anyhow::Result<bool> {
         let conn = self.conn.lock();
         let affected = conn.execute("DELETE FROM api_tokens WHERE id = ?1", params![id])?;
@@ -1001,7 +1209,7 @@ impl Database {
 
     pub fn verify_and_touch_token(&self, token_hash: &str) -> anyhow::Result<Option<ApiTokenRecord>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT id, name, token_hash, scopes, created_at, expires_at, last_used_at FROM api_tokens WHERE token_hash = ?1")?;
+        let mut stmt = conn.prepare_cached("SELECT id, name, token_hash, scopes, created_at, expires_at, last_used_at FROM api_tokens WHERE token_hash = ?1")?;
         let token = stmt.query_row(params![token_hash], |row| {
             let scopes_str: String = row.get(3)?;
             let created_str: String = row.get(4)?;
@@ -1030,8 +1238,13 @@ impl Database {
                     return Ok(None);
                 }
             }
-            let now_str = Utc::now().to_rfc3339();
-            conn.execute("UPDATE api_tokens SET last_used_at = ?1 WHERE id = ?2", params![now_str, tok.id])?;
+            // At most one write a minute per token: scripts call the API constantly, and a write
+            // on every read was most of the database's traffic.
+            let stale = tok.last_used_at.is_none_or(|t| (Utc::now() - t).num_seconds() >= 60);
+            if stale {
+                let now_str = Utc::now().to_rfc3339();
+                conn.execute("UPDATE api_tokens SET last_used_at = ?1 WHERE id = ?2", params![now_str, tok.id])?;
+            }
         }
 
         Ok(token)
@@ -1201,7 +1414,9 @@ impl Database {
                 let did: Option<String> = row.get(3)?;
                 let at: String = row.get(4)?;
                 let recent = DateTime::parse_from_rfc3339(&at)
-                    .map(|t| (Utc::now() - t.with_timezone(&Utc)).num_seconds() < 60)
+                    // A row "from the future" (the clock was set back) isn't recent: a negative age
+                    // would otherwise hide every new row until the clock caught up.
+                    .map(|t| (0..60).contains(&(Utc::now() - t.with_timezone(&Utc)).num_seconds()))
                     .unwrap_or(false);
                 Ok(recent
                     && event == record.event_type
@@ -1273,7 +1488,7 @@ impl Database {
     /// Full timeline for one canonical grab id, oldest first — see `arr_grab_history`.
     pub fn list_grab_history(&self, grab_id: &str) -> anyhow::Result<Vec<ArrGrabHistoryEntry>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, grab_id, event_type, status, release_title, scene_name, quality, size_bytes,
                     indexer, download_client, download_id, payload_json, created_at
              FROM arr_grab_history WHERE grab_id = ?1 ORDER BY created_at ASC, id ASC",
@@ -1349,7 +1564,7 @@ impl Database {
 
     pub fn list_arr_grabs(&self, limit: usize) -> anyhow::Result<Vec<ArrGrabRecord>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, scene_name, release_title, event_type, item_type,
                     series_id, movie_id, season_number, episode_numbers, episode_ids,
                     indexer, download_client, download_id, status, re_searched,
@@ -1368,16 +1583,10 @@ impl Database {
         Ok(list)
     }
 
-    pub fn list_pipeline_items(&self, limit: usize, app_filter: Option<&str>, status_filter: Option<&str>, search: Option<&str>, zone_filter: Option<&str>) -> anyhow::Result<Vec<ArrGrabRecord>> {
-        let conn = self.conn.lock();
-        let mut sql = "SELECT id, scene_name, release_title, event_type, item_type,
-                              series_id, movie_id, season_number, episode_numbers, episode_ids,
-                              indexer, download_client, download_id, status, re_searched,
-                              re_search_count, title, year, overview, poster_url, genres,
-                              quality, size_bytes, imdb_id, tmdb_id, tvdb_id, runtime_mins, rating,
-                              mattermost_post_id, payload_json, created_at, updated_at, artist_id, album_id, zone_id
-                       FROM arr_grabs WHERE 1=1".to_string();
-
+    /// The `AND …` conditions (and their parameters) behind the pipeline view's filters, shared
+    /// by the list and the purge so a purge removes exactly what the view shows.
+    fn pipeline_filter_sql(app_filter: Option<&str>, status_filter: Option<&str>, search: Option<&str>, zone_filter: Option<&str>) -> (String, Vec<rusqlite::types::Value>) {
+        let mut sql = String::new();
         let mut param_values: Vec<rusqlite::types::Value> = Vec::new();
 
         if let Some(app) = app_filter {
@@ -1426,14 +1635,30 @@ impl Database {
         if let Some(s) = search {
             let s_trim = s.trim();
             if !s_trim.is_empty() {
-                sql.push_str(" AND (title LIKE ? OR scene_name LIKE ? OR release_title LIKE ? OR indexer LIKE ?)");
-                let pattern = format!("%{}%", s_trim);
+                sql.push_str(" AND (title LIKE ? ESCAPE '\\' OR scene_name LIKE ? ESCAPE '\\' OR release_title LIKE ? ESCAPE '\\' OR indexer LIKE ? ESCAPE '\\')");
+                let pattern = like_contains(s_trim);
                 param_values.push(pattern.clone().into());
                 param_values.push(pattern.clone().into());
                 param_values.push(pattern.clone().into());
                 param_values.push(pattern.into());
             }
         }
+
+        (sql, param_values)
+    }
+
+    pub fn list_pipeline_items(&self, limit: usize, app_filter: Option<&str>, status_filter: Option<&str>, search: Option<&str>, zone_filter: Option<&str>) -> anyhow::Result<Vec<ArrGrabRecord>> {
+        let conn = self.conn.lock();
+        let mut sql = "SELECT id, scene_name, release_title, event_type, item_type,
+                              series_id, movie_id, season_number, episode_numbers, episode_ids,
+                              indexer, download_client, download_id, status, re_searched,
+                              re_search_count, title, year, overview, poster_url, genres,
+                              quality, size_bytes, imdb_id, tmdb_id, tvdb_id, runtime_mins, rating,
+                              mattermost_post_id, payload_json, created_at, updated_at, artist_id, album_id, zone_id
+                       FROM arr_grabs WHERE 1=1".to_string();
+
+        let (filter_sql, mut param_values) = Self::pipeline_filter_sql(app_filter, status_filter, search, zone_filter);
+        sql.push_str(&filter_sql);
 
         sql.push_str(" ORDER BY created_at DESC LIMIT ?");
         param_values.push((limit as i64).into());
@@ -1449,7 +1674,7 @@ impl Database {
 
     pub fn get_arr_grab_by_id(&self, id: &str) -> anyhow::Result<Option<ArrGrabRecord>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, scene_name, release_title, event_type, item_type,
                     series_id, movie_id, season_number, episode_numbers, episode_ids,
                     indexer, download_client, download_id, status, re_searched,
@@ -1463,10 +1688,31 @@ impl Database {
         Ok(grab)
     }
 
+    /// Links a request's notification card to an existing grab, filling the poster and
+    /// overview only where they're empty. Nothing else on the grab changes.
+    pub fn attach_request_card(&self, id: &str, post_id: &str, poster_url: Option<&str>, overview: Option<&str>) -> anyhow::Result<()> {
+        {
+            let conn = self.conn.lock();
+            conn.execute(
+                "UPDATE arr_grabs SET mattermost_post_id = ?2,
+                        poster_url = COALESCE(NULLIF(poster_url, ''), ?3),
+                        overview = COALESCE(NULLIF(overview, ''), ?4)
+                 WHERE id = ?1",
+                params![id, post_id, poster_url, overview],
+            )?;
+        }
+        *self.arr_grabs_cache.write() = None;
+        Ok(())
+    }
+
     pub fn delete_arr_grab(&self, id: &str) -> anyhow::Result<bool> {
         let affected = {
             let conn = self.conn.lock();
-            conn.execute("DELETE FROM arr_grabs WHERE id = ?1", params![id])?
+            let tx = conn.unchecked_transaction()?;
+            tx.execute("DELETE FROM arr_grab_history WHERE grab_id = ?1", params![id])?;
+            let n = tx.execute("DELETE FROM arr_grabs WHERE id = ?1", params![id])?;
+            tx.commit()?;
+            n
         };
         if affected > 0 {
             *self.arr_grabs_cache.write() = None;
@@ -1474,22 +1720,20 @@ impl Database {
         Ok(affected > 0)
     }
 
-    pub fn purge_arr_grabs(&self, app_filter: Option<&str>) -> anyhow::Result<usize> {
+    /// Deletes the pipeline records matching the same filters as the pipeline view (app,
+    /// status, search text and zone; `None` or `"all"` means no filter on that field), plus
+    /// their timeline rows. Only Conduit's own records are removed, never anything on disk.
+    pub fn purge_arr_grabs(&self, app_filter: Option<&str>, status_filter: Option<&str>, search: Option<&str>, zone_filter: Option<&str>) -> anyhow::Result<usize> {
+        let (filter_sql, params) = Self::pipeline_filter_sql(app_filter, status_filter, search, zone_filter);
         let affected = {
-            let conn = self.conn.lock();
-            if let Some(app) = app_filter {
-                if app == "radarr" || app == "movie" {
-                    conn.execute("DELETE FROM arr_grabs WHERE item_type = 'movie'", [])?
-                } else if app == "sonarr" || app == "series" || app == "tv" {
-                    conn.execute("DELETE FROM arr_grabs WHERE item_type = 'series' OR item_type = 'tv'", [])?
-                } else if app == "lidarr" || app == "music" {
-                    conn.execute("DELETE FROM arr_grabs WHERE item_type = 'music'", [])?
-                } else {
-                    conn.execute("DELETE FROM arr_grabs", [])?
-                }
-            } else {
-                conn.execute("DELETE FROM arr_grabs", [])?
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction()?;
+            let n = tx.execute(&format!("DELETE FROM arr_grabs WHERE 1=1{filter_sql}"), rusqlite::params_from_iter(params))?;
+            if n > 0 {
+                tx.execute("DELETE FROM arr_grab_history WHERE grab_id NOT IN (SELECT id FROM arr_grabs)", [])?;
             }
+            tx.commit()?;
+            n
         };
         if affected > 0 {
             *self.arr_grabs_cache.write() = None;
@@ -1508,7 +1752,7 @@ impl Database {
             let conn = self.conn.lock();
             let mut map = std::collections::HashMap::new();
 
-            let mut stmt = match conn.prepare(
+            let mut stmt = match conn.prepare_cached(
                 "SELECT id, scene_name, release_title, event_type, item_type,
                         series_id, movie_id, season_number, episode_numbers, episode_ids,
                         indexer, download_client, download_id, status, re_searched,
@@ -1581,7 +1825,7 @@ impl Database {
 
         // 1. Try exact download_id / hash match using index
         if !hash_clean.is_empty() {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, scene_name, release_title, event_type, item_type,
                         series_id, movie_id, season_number, episode_numbers, episode_ids,
                         indexer, download_client, download_id, status, re_searched,
@@ -1630,7 +1874,7 @@ impl Database {
             }
 
             for candidate in candidates {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT id, scene_name, release_title, event_type, item_type,
                             series_id, movie_id, season_number, episode_numbers, episode_ids,
                             indexer, download_client, download_id, status, re_searched,
@@ -1666,8 +1910,8 @@ impl Database {
         let conn = self.conn.lock();
         if let Some(s_id) = series_id {
             if let Some(ep_id) = episode_id {
-                let ep_pattern = format!("%{}%", ep_id);
-                let mut stmt = conn.prepare(
+                // Exact membership in the stored JSON list ("%1%" also matched 10, 11, 21…).
+                let mut stmt = conn.prepare_cached(
                     "SELECT id, scene_name, release_title, event_type, item_type,
                             series_id, movie_id, season_number, episode_numbers, episode_ids,
                             indexer, download_client, download_id, status, re_searched,
@@ -1675,18 +1919,19 @@ impl Database {
                             quality, size_bytes, imdb_id, tmdb_id, tvdb_id, runtime_mins, rating,
                             mattermost_post_id, payload_json, created_at, updated_at, artist_id, album_id, zone_id
                      FROM arr_grabs
-                     WHERE series_id = ?1 AND episode_ids LIKE ?2 AND zone_id IS ?3
+                     WHERE series_id = ?1 AND json_valid(episode_ids)
+                       AND EXISTS (SELECT 1 FROM json_each(episode_ids) WHERE CAST(value AS INTEGER) = ?2)
+                       AND zone_id IS ?3
                      ORDER BY created_at DESC LIMIT 1"
                 )?;
-                let grab = stmt.query_row(params![s_id, ep_pattern, zone_id], Self::map_arr_grab_row).optional()?;
+                let grab = stmt.query_row(params![s_id, ep_id, zone_id], Self::map_arr_grab_row).optional()?;
                 if grab.is_some() {
                     return Ok(grab);
                 }
             }
 
             if let (Some(s_num), Some(ep_num)) = (season_number, episode_number) {
-                let ep_pattern = format!("%{}%", ep_num);
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT id, scene_name, release_title, event_type, item_type,
                             series_id, movie_id, season_number, episode_numbers, episode_ids,
                             indexer, download_client, download_id, status, re_searched,
@@ -1694,10 +1939,11 @@ impl Database {
                             quality, size_bytes, imdb_id, tmdb_id, tvdb_id, runtime_mins, rating,
                             mattermost_post_id, payload_json, created_at, updated_at, artist_id, album_id, zone_id
                      FROM arr_grabs
-                     WHERE series_id = ?1 AND season_number = ?2 AND (episode_numbers LIKE ?3 OR episode_numbers IS NULL) AND zone_id IS ?4
+                     WHERE series_id = ?1 AND season_number = ?2 AND (episode_numbers IS NULL OR (json_valid(episode_numbers)
+                       AND EXISTS (SELECT 1 FROM json_each(episode_numbers) WHERE CAST(value AS INTEGER) = ?3))) AND zone_id IS ?4
                      ORDER BY created_at DESC LIMIT 1"
                 )?;
-                let grab = stmt.query_row(params![s_id, s_num, ep_pattern, zone_id], Self::map_arr_grab_row).optional()?;
+                let grab = stmt.query_row(params![s_id, s_num, ep_num, zone_id], Self::map_arr_grab_row).optional()?;
                 if grab.is_some() {
                     return Ok(grab);
                 }
@@ -1756,7 +2002,7 @@ impl Database {
         let conn = self.conn.lock();
         let has_id = movie_id.is_some() || series_id.is_some() || artist_id.is_some() || album_id.is_some();
         let title_clean = title.unwrap_or("").trim().to_string();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, scene_name, release_title, event_type, item_type,
                     series_id, movie_id, season_number, episode_numbers, episode_ids,
                     indexer, download_client, download_id, status, re_searched,
@@ -1797,7 +2043,7 @@ impl Database {
         let conn = self.conn.lock();
         let title_clean = title.unwrap_or("").trim().to_string();
 
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, scene_name, release_title, event_type, item_type,
                     series_id, movie_id, season_number, episode_numbers, episode_ids,
                     indexer, download_client, download_id, status, re_searched,
@@ -1810,10 +2056,11 @@ impl Database {
                         AND series_id IS NULL AND COALESCE(download_id, '') = ''))
                AND ((movie_id IS NOT NULL AND ?1 IS NOT NULL AND movie_id = ?1)
                 OR (series_id IS NOT NULL AND ?2 IS NOT NULL AND series_id = ?2)
-                OR (imdb_id IS NOT NULL AND ?3 IS NOT NULL AND imdb_id != '' AND ?3 != '' AND LOWER(imdb_id) = LOWER(?3))
+                OR (imdb_id IS NOT NULL AND ?3 IS NOT NULL AND imdb_id != '' AND ?3 != '' AND imdb_id = ?3 COLLATE NOCASE)
                 OR (tmdb_id IS NOT NULL AND ?4 IS NOT NULL AND tmdb_id = ?4)
                 OR (tvdb_id IS NOT NULL AND ?5 IS NOT NULL AND tvdb_id = ?5)
-                OR (?6 != '' AND (LOWER(title) = LOWER(?6) OR ?6 LIKE '%' || title || '%' OR title LIKE '%' || ?6 || '%')))
+                OR (?6 != '' AND COALESCE(title, '') != ''
+                    AND (LOWER(title) = LOWER(?6) OR instr(LOWER(?6), LOWER(title)) > 0 OR instr(LOWER(title), LOWER(?6)) > 0)))
                AND (?9 = 'any'
                     OR (?9 = 'movie' AND item_type = 'movie')
                     OR (?9 = 'music' AND item_type IN ('music', 'album', 'artist'))
@@ -1865,14 +2112,19 @@ impl Database {
                 download_id: row.get(6)?,
             }),
         ).optional()?;
+        // No such grab: nothing to change, and no history row pointing at nothing.
+        if release_snapshot.is_none() {
+            return Ok(());
+        }
 
+        let tx = conn.unchecked_transaction()?;
         if re_search_increment {
-            conn.execute(
+            tx.execute(
                 "UPDATE arr_grabs SET status = ?1, re_searched = 1, re_search_count = re_search_count + 1, updated_at = ?2 WHERE id = ?3",
                 params![status, now_str, id],
             )?;
         } else {
-            conn.execute(
+            tx.execute(
                 "UPDATE arr_grabs SET status = ?1, updated_at = ?2 WHERE id = ?3",
                 params![status, now_str, id],
             )?;
@@ -1881,14 +2133,20 @@ impl Database {
         let event_type = if re_search_increment { "ReSearch" } else { "StatusChange" };
         if let Some(s) = release_snapshot {
             Self::insert_grab_history_row(
-                &conn, id, event_type, status,
+                &tx, id, event_type, status,
                 Some(&s.release_title), Some(&s.scene_name), s.quality.as_deref(), s.size_bytes,
                 s.indexer.as_deref(), s.download_client.as_deref(), s.download_id.as_deref(), None,
             )?;
-        } else {
-            Self::insert_grab_history_row(&conn, id, event_type, status, None, None, None, None, None, None, None, None)?;
         }
+        tx.commit()?;
+        drop(conn);
 
+        // Same follow-up as `save_arr_grab`: the lookup cache is stale now, and open Pipeline
+        // views should see the new status without waiting for a refresh.
+        *self.arr_grabs_cache.write() = None;
+        if let Ok(Some(updated)) = self.get_arr_grab_by_id(id) {
+            self.publish_event(crate::events::TOPIC_PIPELINE, &updated);
+        }
         Ok(())
     }
 
@@ -1906,8 +2164,8 @@ impl Database {
 
         if let Some(q) = query {
             if !q.trim().is_empty() {
-                sql.push_str(" AND (title LIKE ? OR scene_name LIKE ? OR release_title LIKE ? OR indexer LIKE ? OR id LIKE ? OR download_id LIKE ?)");
-                let pattern = format!("%{}%", q.trim());
+                sql.push_str(" AND (title LIKE ? ESCAPE '\\' OR scene_name LIKE ? ESCAPE '\\' OR release_title LIKE ? ESCAPE '\\' OR indexer LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\' OR download_id LIKE ? ESCAPE '\\')");
+                let pattern = like_contains(q.trim());
                 param_vals.push(Box::new(pattern.clone()));
                 param_vals.push(Box::new(pattern.clone()));
                 param_vals.push(Box::new(pattern.clone()));
@@ -1979,7 +2237,7 @@ impl Database {
     /// Returns downsampled points from the last `since_ms` milliseconds, oldest first.
     pub fn list_bandwidth_history(&self, since_ms: i64) -> anyhow::Result<Vec<crate::fetcher::BandwidthPoint>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT time, download_speed, upload_speed FROM bandwidth_history_downsampled WHERE time >= ?1 ORDER BY time ASC",
         )?;
         let rows = stmt.query_map(params![since_ms], |row| {
@@ -2045,7 +2303,7 @@ impl Database {
         }
         let raw_rows: Vec<RawStatsRow> = {
             let conn = self.conn.lock();
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT time, total_torrents, total_size_bytes, total_seeders, total_leechers,
                         total_download_speed, total_upload_speed, by_node, by_tracker, by_media_type
                  FROM stats_history WHERE time >= ?1 ORDER BY time ASC",
@@ -2114,7 +2372,7 @@ impl Database {
     pub fn list_peer_client_history(&self, since_ms: i64) -> anyhow::Result<Vec<crate::stats::PeerClientSnapshot>> {
         let raw_rows: Vec<(i64, String)> = {
             let conn = self.conn.lock();
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT time, by_client FROM stats_peer_clients WHERE time >= ?1 ORDER BY time ASC",
             )?;
             let rows = stmt.query_map(params![since_ms], |row| Ok((row.get(0)?, row.get(1)?)))?;
@@ -2162,31 +2420,8 @@ impl Database {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
 
-        let mut prev_map: std::collections::HashMap<(String, String), (i64, i64, i64, i64)> =
-            std::collections::HashMap::new();
         {
-            let mut stmt = tx.prepare(
-                "SELECT hash_string, node, last_client_uploaded, last_client_downloaded, total_uploaded, total_downloaded
-                 FROM torrent_transfer_totals",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
-                ))
-            })?;
-            for r in rows {
-                let (hash, node, last_up, last_down, tot_up, tot_down) = r?;
-                prev_map.insert((hash, node), (last_up, last_down, tot_up, tot_down));
-            }
-        }
-
-        {
-            let mut upsert_total = tx.prepare(
+            let mut upsert_total = tx.prepare_cached(
                 "INSERT INTO torrent_transfer_totals (
                     hash_string, node, name, total_size,
                     last_client_uploaded, last_client_downloaded,
@@ -2204,7 +2439,7 @@ impl Database {
                     added_date = CASE WHEN excluded.added_date > 0 THEN excluded.added_date ELSE torrent_transfer_totals.added_date END,
                     last_seen_ms = excluded.last_seen_ms",
             )?;
-            let mut upsert_hourly = tx.prepare(
+            let mut upsert_hourly = tx.prepare_cached(
                 "INSERT INTO torrent_transfer_hourly (
                     hour_ms, hash_string, node, uploaded_delta, downloaded_delta
                  ) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -2213,17 +2448,25 @@ impl Database {
                     downloaded_delta = torrent_transfer_hourly.downloaded_delta + excluded.downloaded_delta",
             )?;
 
+            // One indexed lookup per current torrent, instead of loading every torrent ever
+            // seen (the table keeps all-time totals) on each cycle.
+            let mut prev_stmt = tx.prepare_cached(
+                "SELECT last_client_uploaded, last_client_downloaded, total_uploaded, total_downloaded
+                 FROM torrent_transfer_totals WHERE hash_string = ?1 AND node = ?2",
+            )?;
             for t in torrents {
                 let hash = t.hash_string.to_lowercase();
                 if hash.is_empty() {
                     continue;
                 }
+                let prev: Option<(i64, i64, i64, i64)> = prev_stmt
+                    .query_row(params![hash, t.node], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                    .optional()?;
                 let client_up = t.uploaded_ever.max(0);
                 let client_down = t.downloaded_ever.max(0);
 
                 let (new_total_up, new_total_down, bucket_hour_and_deltas) =
-                    if let Some(&(prev_client_up, prev_client_down, prev_tot_up, prev_tot_down)) =
-                        prev_map.get(&(hash.clone(), t.node.clone()))
+                    if let Some((prev_client_up, prev_client_down, prev_tot_up, prev_tot_down)) = prev
                     {
                         let delta_up = if client_up >= prev_client_up {
                             client_up - prev_client_up
@@ -2246,7 +2489,7 @@ impl Database {
                         // window, attribute its existing transfer to its added_date hour so
                         // recent torrents show up immediately in 24h / 7d / 30d views.
                         let bucket = if t.added_date > 0 && (client_up > 0 || client_down > 0) {
-                            let added_ms = t.added_date * 1000;
+                            let added_ms = t.added_date.saturating_mul(1000);
                             if added_ms >= seed_cutoff_ms {
                                 let seed_hour = (added_ms.min(now_ms) / HOUR_MS) * HOUR_MS;
                                 Some((seed_hour, client_up, client_down))
@@ -2460,6 +2703,19 @@ impl Database {
     }
 
     // --- Event Logs ---
+    /// When an event of this type and level was last logged, if ever.
+    pub fn last_event_at(&self, event_type: &str, level: &str) -> anyhow::Result<Option<DateTime<Utc>>> {
+        let conn = self.conn.lock();
+        let ts: Option<String> = conn
+            .query_row(
+                "SELECT created_at FROM event_logs WHERE event_type = ?1 AND level = ?2 ORDER BY id DESC LIMIT 1",
+                params![event_type, level],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(ts.and_then(|t| DateTime::parse_from_rfc3339(&t).ok()).map(|d| d.with_timezone(&Utc)))
+    }
+
     pub fn log_event(&self, event_type: &str, level: &str, message: &str, details_json: Option<&str>) -> anyhow::Result<()> {
         let created_at = Utc::now();
         let id = {
@@ -2524,15 +2780,15 @@ impl Database {
 
         if let Some(et) = event_type {
             if !et.trim().is_empty() && et != "all" {
-                sql.push_str(" AND event_type LIKE ?");
-                param_vals.push(Box::new(format!("%{}%", et.trim())));
+                sql.push_str(" AND event_type LIKE ? ESCAPE '\\'");
+                param_vals.push(Box::new(like_contains(et.trim())));
             }
         }
 
         if let Some(q) = query {
             if !q.trim().is_empty() {
-                sql.push_str(" AND (message LIKE ? OR event_type LIKE ? OR details_json LIKE ?)");
-                let pattern = format!("%{}%", q.trim());
+                sql.push_str(" AND (message LIKE ? ESCAPE '\\' OR event_type LIKE ? ESCAPE '\\' OR details_json LIKE ? ESCAPE '\\')");
+                let pattern = like_contains(q.trim());
                 param_vals.push(Box::new(pattern.clone()));
                 param_vals.push(Box::new(pattern.clone()));
                 param_vals.push(Box::new(pattern));
@@ -2575,8 +2831,9 @@ impl Database {
             "INSERT INTO circuit_breakers (
                 tracker_host, canary_compound_id, canary_name, paused_torrents_json,
                 failing_error, tripped_at, created_at, updated_at,
-                state, recovery_started_at, consecutive_successes, backoff_secs
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                state, recovery_started_at, consecutive_successes, backoff_secs,
+                first_tripped_at, ramp_total
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
             ON CONFLICT(tracker_host) DO UPDATE SET
                 canary_compound_id = excluded.canary_compound_id,
                 canary_name = excluded.canary_name,
@@ -2587,7 +2844,9 @@ impl Database {
                 state = excluded.state,
                 recovery_started_at = excluded.recovery_started_at,
                 consecutive_successes = excluded.consecutive_successes,
-                backoff_secs = excluded.backoff_secs",
+                backoff_secs = excluded.backoff_secs,
+                first_tripped_at = excluded.first_tripped_at,
+                ramp_total = excluded.ramp_total",
             params![
                 breaker.tracker_host,
                 breaker.canary_compound_id,
@@ -2601,6 +2860,8 @@ impl Database {
                 breaker.recovery_started_at,
                 breaker.consecutive_successes,
                 breaker.backoff_secs,
+                breaker.first_tripped_at,
+                breaker.ramp_total,
             ],
         )?;
         Ok(())
@@ -2617,9 +2878,10 @@ impl Database {
 
     pub fn list_circuit_breakers(&self) -> anyhow::Result<Vec<crate::fetcher::ActiveCircuitBreaker>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT tracker_host, canary_compound_id, canary_name, paused_torrents_json, failing_error, tripped_at,
-                    state, recovery_started_at, consecutive_successes, backoff_secs
+                    state, recovery_started_at, consecutive_successes, backoff_secs,
+                    first_tripped_at, ramp_total
              FROM circuit_breakers ORDER BY tripped_at DESC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -2633,6 +2895,8 @@ impl Database {
             let recovery_started_at: Option<i64> = row.get(7)?;
             let consecutive_successes: u32 = row.get(8)?;
             let backoff_secs: i64 = row.get(9)?;
+            let first_tripped_at: i64 = row.get(10)?;
+            let ramp_total: u32 = row.get(11)?;
             let paused_torrents: Vec<String> = serde_json::from_str(&paused_json).unwrap_or_default();
 
             Ok(crate::fetcher::ActiveCircuitBreaker {
@@ -2646,6 +2910,8 @@ impl Database {
                 recovery_started_at,
                 consecutive_successes,
                 backoff_secs,
+                first_tripped_at,
+                ramp_total,
             })
         })?;
 
@@ -2710,8 +2976,8 @@ impl Database {
         }
         if let Some(u) = user_filter {
             if !u.is_empty() {
-                conditions.push("user_name LIKE ?".to_string());
-                params_vec.push(format!("%{}%", u).into());
+                conditions.push("user_name LIKE ? ESCAPE '\\'".to_string());
+                params_vec.push(like_contains(u).into());
             }
         }
 
@@ -2785,14 +3051,14 @@ impl Database {
     /// of the universal search (`api::search_routes`).
     pub fn search_plex_scrobbles(&self, q: &str, limit: usize) -> anyhow::Result<Vec<PlexScrobbleRecord>> {
         let conn = self.conn.lock();
-        let pattern = format!("%{}%", q.trim());
-        let mut stmt = conn.prepare(
+        let pattern = like_contains(q.trim());
+        let mut stmt = conn.prepare_cached(
             "SELECT id, event, user_name, media_type, title, series_title,
                     season_number, episode_number, year, imdb_id, tmdb_id, tvdb_id,
                     rating_key, duration_ms, view_offset_ms, trakt_synced, raw_json, created_at,
                     source_node_name
              FROM plex_scrobbles
-             WHERE title LIKE ?1 OR series_title LIKE ?1
+             WHERE title LIKE ?1 ESCAPE '\\' OR series_title LIKE ?1 ESCAPE '\\'
              ORDER BY created_at DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![pattern, limit as i64], Self::map_plex_scrobble_row)?;
@@ -2905,7 +3171,7 @@ impl Database {
 
     pub fn find_ombi_request_by_id_or_title(&self, id: &str, title: &str) -> anyhow::Result<Option<OmbiRequestRecord>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, event_type, requested_by, media_type, title, year,
                     overview, poster_url, imdb_id, tmdb_id, tvdb_id, status,
                     raw_json, created_at, updated_at, mattermost_post_id
@@ -2957,7 +3223,7 @@ impl Database {
         tvdb_id: Option<i64>,
     ) -> anyhow::Result<Option<OmbiRequestRecord>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, event_type, requested_by, media_type, title, year,
                     overview, poster_url, imdb_id, tmdb_id, tvdb_id, status,
                     raw_json, created_at, updated_at, mattermost_post_id
@@ -3097,13 +3363,13 @@ impl Database {
     /// universal search (`api::search_routes`).
     pub fn search_ombi_requests(&self, q: &str, limit: usize) -> anyhow::Result<Vec<OmbiRequestRecord>> {
         let conn = self.conn.lock();
-        let pattern = format!("%{}%", q.trim());
-        let mut stmt = conn.prepare(
+        let pattern = like_contains(q.trim());
+        let mut stmt = conn.prepare_cached(
             "SELECT id, event_type, requested_by, media_type, title, year,
                     overview, poster_url, imdb_id, tmdb_id, tvdb_id, status,
                     raw_json, created_at, updated_at, mattermost_post_id
              FROM ombi_requests
-             WHERE title LIKE ?1
+             WHERE title LIKE ?1 ESCAPE '\\'
              ORDER BY created_at DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![pattern, limit as i64], Self::map_ombi_request_row)?;
@@ -3139,6 +3405,13 @@ pub fn canonical_item_type(raw: &str) -> String {
         "music" | "album" | "artist" => "music".to_string(),
         other => other.to_string(),
     }
+}
+
+/// A `LIKE` pattern matching `text` anywhere, with `%`, `_` and `\` in it taken literally
+/// (use with `ESCAPE '\'`).
+pub fn like_contains(text: &str) -> String {
+    let escaped = text.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+    format!("%{escaped}%")
 }
 
 #[cfg(test)]
@@ -3234,4 +3507,5 @@ mod tests {
         assert_eq!(ep2_match.episode_numbers.as_deref(), Some("[2]"));
     }
 }
+
 

@@ -1,6 +1,6 @@
 [package]
 name = "conduit"
-version = "0.25.4"
+version = "0.26.0"
 edition = "2021"
 authors = ["Conduit Team"]
 description = "Conduit - Unified Media Fetching Commander, Media Replacer & Staging Sync Daemon"
@@ -41,6 +41,7 @@ clap = { version = "4.5", features = ["derive", "env"] }
 argon2 = { version = "0.5", features = ["std"] }
 jsonwebtoken = "9.3"
 rand = "0.9"
+zeroize = "1.9"
 base64 = "0.22"
 aes-gcm = "0.10"
 sha2 = "0.10"
@@ -53,7 +54,7 @@ rusqlite = { version = "0.43", features = ["bundled-sqlcipher", "chrono", "uuid"
 parking_lot = "0.12"
 
 # Networking & HTTP Clients
-reqwest = { version = "0.12", features = ["json", "stream", "multipart"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "multipart", "charset", "http2", "rustls-tls", "rustls-tls-native-roots"] }
 
 # Time & UUID
 chrono = { version = "0.4", features = ["serde"] }
@@ -77,6 +78,7 @@ walkdir = "2.5"
 utoipa = { version = "6", features = ["axum_extras", "chrono", "uuid"] }
 utoipa-swagger-ui = { version = "10.0.2", features = ["axum"] }
 axum-server = { version = "0.8.0", features = ["tls-rustls"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 
 [features]
 default = ["synapse", "transmission", "qbittorrent", "deluge"]

@@ -53,7 +53,20 @@ pub struct NodeBackoff {
     pub last_latency: Duration,
 }
 
+/// Values that change slowly (free space, turtle mode, blocklist), refreshed every
+/// [`SLOW_REFRESH`] instead of on every poll.
+#[derive(Clone, Copy)]
+struct SlowNodeInfo {
+    at: Instant,
+    free_space: i64,
+    alt_speed_enabled: bool,
+    blocklist_enabled: bool,
+    blocklist_size: i64,
+}
+const SLOW_REFRESH: Duration = Duration::from_secs(30);
+
 pub struct FetcherPool {
+    slow_info: RwLock<HashMap<String, SlowNodeInfo>>,
     clients: RwLock<HashMap<String, Arc<dyn TorrentClientTrait>>>,
     cache: RwLock<HashMap<String, CachedNodeData>>,
     in_flight: Mutex<HashSet<String>>,
@@ -84,6 +97,7 @@ impl Default for FetcherPool {
 impl FetcherPool {
     pub fn new() -> Self {
         Self {
+            slow_info: RwLock::new(HashMap::new()),
             clients: RwLock::new(HashMap::new()),
             cache: RwLock::new(HashMap::new()),
             in_flight: Mutex::new(HashSet::new()),
@@ -131,6 +145,11 @@ impl FetcherPool {
             config.nodes.get(name).map(|n| n.enabled).unwrap_or(false)
         });
         kinds_write.retain(|name, _| clients_write.contains_key(name));
+        let keep = |name: &String| clients_write.contains_key(name);
+        self.backoffs.write().retain(|n, _| keep(n));
+        self.capabilities.write().retain(|n, _| keep(n));
+        self.native_breakers.write().retain(|n, _| keep(n));
+        self.slow_info.write().retain(|n, _| keep(n));
 
         // Add or update nodes only when config actually changed or client missing
         for (name, node_cfg) in &config.nodes {
@@ -187,7 +206,7 @@ impl FetcherPool {
         }
     }
 
-    pub fn should_poll_node(&self, node_name: &str, _base_interval_secs: u64) -> bool {
+    pub fn should_poll_node(&self, node_name: &str, base_interval_secs: u64) -> bool {
         // 1. Never stack requests: if a request is already in-flight for this node, skip
         if self.in_flight.lock().contains(node_name) {
             return false;
@@ -197,8 +216,13 @@ impl FetcherPool {
         if let Some(bo) = backoffs.get(node_name) {
             let elapsed = bo.last_poll.elapsed();
 
-            // 2. Check if error backoff or normal interval has passed
-            if elapsed < bo.backoff_duration {
+            // 2. Check if error backoff or the configured poll interval has passed
+            let wait = if bo.consecutive_errors == 0 {
+                Duration::from_secs(base_interval_secs.max(1))
+            } else {
+                bo.backoff_duration
+            };
+            if elapsed < wait {
                 return false;
             }
 
@@ -211,6 +235,11 @@ impl FetcherPool {
         }
 
         true
+    }
+
+    /// Whether the node answered its last polls (false for unknown nodes).
+    pub fn is_node_connected(&self, node_name: &str) -> bool {
+        self.cache.read().get(node_name).is_some_and(|c| c.connected)
     }
 
     pub fn get_client(&self, node_name: &str) -> Option<Arc<dyn TorrentClientTrait>> {
@@ -351,12 +380,30 @@ impl FetcherPool {
 
                 self.maybe_probe_capabilities(&node_name, &client).await;
 
-                let free_space_path = torrents
-                    .first()
-                    .map(|t| t.download_dir.clone())
-                    .filter(|d| !d.is_empty())
-                    .unwrap_or_else(|| "/".to_string());
-                let free_space = client.get_free_space(&free_space_path).await.unwrap_or(0);
+                let cached_slow = self.slow_info.read().get(&node_name).copied().filter(|i| i.at.elapsed() < SLOW_REFRESH);
+                let slow = match cached_slow {
+                    Some(info) => info,
+                    None => {
+                        let free_space_path = torrents
+                            .first()
+                            .map(|t| t.download_dir.clone())
+                            .filter(|d| !d.is_empty())
+                            .unwrap_or_else(|| "/".to_string());
+                        let free_space = client.get_free_space(&free_space_path).await.unwrap_or(0);
+                        let session = client.get_session().await.unwrap_or_default();
+                        let flag = |keys: &[&str]| keys.iter().find_map(|k| session.get(*k).and_then(|v| v.as_bool())).unwrap_or(false);
+                        let info = SlowNodeInfo {
+                            at: Instant::now(),
+                            free_space,
+                            alt_speed_enabled: flag(&["alt-speed-enabled", "alt_speed_enabled", "use_alt_speed_limits"]),
+                            blocklist_enabled: flag(&["blocklist-enabled", "blocklist_enabled", "ip_filter_enabled"]),
+                            blocklist_size: ["blocklist-size", "blocklist_size"].iter().find_map(|k| session.get(*k).and_then(|v| v.as_i64())).unwrap_or(0),
+                        };
+                        self.slow_info.write().insert(node_name.clone(), info);
+                        info
+                    }
+                };
+                let free_space = slow.free_space;
                 let free_space_gb = (free_space as f64) / (1024.0 * 1024.0 * 1024.0);
 
                 let mut unified: Vec<UnifiedTorrent> = Vec::with_capacity(torrents.len());
@@ -413,9 +460,9 @@ impl FetcherPool {
                     ratio_lt1,
                     ratio_gt1,
                     ratio_gt2,
-                    alt_speed_enabled: false,
-                    blocklist_size: 0,
-                    blocklist_enabled: false,
+                    alt_speed_enabled: slow.alt_speed_enabled,
+                    blocklist_size: slow.blocklist_size,
+                    blocklist_enabled: slow.blocklist_enabled,
                 };
 
                 let cached = CachedNodeData {
@@ -428,6 +475,10 @@ impl FetcherPool {
                     last_error: None,
                 };
 
+                // Removed while this poll was running: don't bring it back.
+                if self.get_client(&node_name).is_none() {
+                    return Ok(());
+                }
                 self.cache.write().insert(node_name, cached);
                 Ok(())
             }
@@ -539,6 +590,9 @@ impl FetcherPool {
         let total_count = unified.len();
         let free_space_gb = (free_space_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
 
+        // Look the client up before taking the cache lock: `sync_nodes_from_config` takes
+        // `clients` then `cache`, so taking them the other way round here could deadlock.
+        let client_type = self.get_client(node_name).map(|c| c.client_type()).unwrap_or_default();
         let mut cache_write = self.cache.write();
         cache_write.insert(
             node_name.to_string(),
@@ -550,7 +604,7 @@ impl FetcherPool {
                 torrents: unified,
                 stats: NodeStats {
                     node: node_name.to_string(),
-                    client_type: self.get_client(node_name).map(|c| c.client_type()).unwrap_or_default(),
+                    client_type,
                     connected: true,
                     latency_ms,
                     free_space_bytes,
@@ -1323,6 +1377,8 @@ mod tests {
         .unwrap();
         let pool = FetcherPool::new();
         let client = crate::downloader::create_client(cfg);
+        // Registered, as the poller only polls nodes the pool knows.
+        pool.clients.write().insert("slow".to_string(), client.clone());
 
         pool.poll_node(client.clone()).await.unwrap();
         assert!(pool.get_system_health().nodes[0].connected);

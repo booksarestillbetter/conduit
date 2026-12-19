@@ -221,7 +221,14 @@ impl PlexScanTarget {
     fn mapped_root(&self) -> String {
         match (self.map_from.as_deref().map(trim_sep), self.map_to.as_deref().map(trim_sep)) {
             (Some(from), Some(to)) if !from.is_empty() && !to.is_empty() && is_under(&self.root_folder, from) => {
-                format!("{}{}", to, &self.root_folder[from.len()..])
+                // Join with exactly one separator ("/" → "/srv" used to give "/srvtv").
+                let rest = self.root_folder[from.len()..].trim_start_matches(['/', '\\']);
+                let base = to.trim_end_matches(['/', '\\']);
+                if rest.is_empty() {
+                    if base.is_empty() { to.to_string() } else { base.to_string() }
+                } else {
+                    format!("{base}/{rest}")
+                }
             }
             _ => self.root_folder.clone(),
         }
@@ -294,8 +301,17 @@ pub async fn notify_library_update(nodes: &[PlexNodeConfig], shared_token: &str,
             debug!("Plex scan of '{}' on '{}' already waiting to be sent", target.relative_path, node.name);
             continue;
         }
+        // Removes the key even if this task is cancelled while waiting, so later scans of
+        // the same folder aren't skipped forever.
+        struct PendingGuard(String);
+        impl Drop for PendingGuard {
+            fn drop(&mut self) {
+                PENDING_SCANS.lock().remove(&self.0);
+            }
+        }
+        let guard = PendingGuard(key);
         tokio::time::sleep(SCAN_GROUPING_DELAY).await;
-        PENDING_SCANS.lock().remove(&key);
+        drop(guard);
 
         let sections = match fetch_sections(&node.url, token, client_identifier).await {
             Ok(s) => s,
@@ -362,6 +378,14 @@ mod scan_tests {
             ("2".to_string(), "/srv/media2/health/Dexter - Resurrection".to_string()),
             ("3".to_string(), "/srv/media/Television/Dexter - Resurrection".to_string()),
         ]);
+    }
+
+    #[test]
+    fn mapping_from_the_filesystem_root_keeps_a_separator() {
+        let t = PlexScanTarget::from_item_path("/tv/Show", &["/tv".into()], Some("/".into()), Some("/srv".into())).unwrap();
+        assert_eq!(t.mapped_root(), "/srv/tv");
+        let t = PlexScanTarget::from_item_path("/tv/Show", &["/tv".into()], Some("/tv".into()), Some("/".into())).unwrap();
+        assert_eq!(t.mapped_root(), "/");
     }
 
     #[test]

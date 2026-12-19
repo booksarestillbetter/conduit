@@ -231,7 +231,9 @@ async fn lookup_all(
                 for item in items {
                     // A title matched by more than one configured instance (e.g. the same
                     // library mirrored to a replica) should only show up once.
-                    if seen_ids.insert((item.tvdb_id, item.tmdb_id)) {
+                    // Items without IDs can't be told apart, so they're all kept.
+                    let no_ids = item.tvdb_id.is_none() && item.tmdb_id.is_none();
+                    if no_ids || seen_ids.insert((item.tvdb_id, item.tmdb_id)) {
                         merged.push(item);
                     }
                 }
@@ -251,7 +253,7 @@ async fn lookup_one(
     term: &str,
     kind: ArrKind,
 ) -> Result<Vec<ArrLookupResult>, String> {
-    let client = reqwest::Client::builder()
+    let client = crate::net::client_builder()
         .timeout(LOOKUP_TIMEOUT)
         .connect_timeout(LOOKUP_CONNECT_TIMEOUT)
         .build()

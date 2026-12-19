@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import '../core/storage/session_manager.dart';
 import '../core/network/api_client.dart';
@@ -10,6 +11,28 @@ class AuthProvider extends ChangeNotifier {
   String? _username;
   String? _errorMessage;
   bool _setupCompleted = false;
+  /// Set after a login that stopped at the 2FA step, so the screen can ask for the code.
+  bool _needsTotp = false;
+  StreamSubscription<void>? _expirySub;
+
+  AuthProvider() {
+    // The server turned the saved session away: back to sign-in, with a reason.
+    _expirySub = ApiClient.sessionExpired.listen((_) async {
+      if (_status != AuthStatus.authenticated) return;
+      await SessionManager.clearSession();
+      _status = AuthStatus.unauthenticated;
+      _errorMessage = 'Your session ended. Please sign in again.';
+      notifyListeners();
+    });
+  }
+
+  bool get needsTotp => _needsTotp;
+
+  @override
+  void dispose() {
+    _expirySub?.cancel();
+    super.dispose();
+  }
 
   AuthStatus get status => _status;
   String? get serverUrl => _serverUrl;
@@ -91,9 +114,16 @@ class AuthProvider extends ChangeNotifier {
       );
       _serverUrl = serverUrl;
       _username = username;
+      _needsTotp = false;
       _status = AuthStatus.authenticated;
       notifyListeners();
       return true;
+    } on TwoFactorRequired catch (e) {
+      _needsTotp = true;
+      _status = AuthStatus.unauthenticated;
+      _errorMessage = e.message;
+      notifyListeners();
+      return false;
     } catch (e) {
       _status = AuthStatus.unauthenticated;
       _errorMessage = e.toString().replaceAll('Exception: ', '');

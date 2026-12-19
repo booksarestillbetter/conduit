@@ -23,7 +23,13 @@ pub async fn send_pushover_notification(
         }
     }
     if let Some(priority) = config.priority {
+        let priority = priority.clamp(-2, 2);
         form.push(("priority", priority.to_string()));
+        // Emergency priority is refused without how often to repeat and when to stop.
+        if priority == 2 {
+            form.push(("retry", "60".to_string()));
+            form.push(("expire", "3600".to_string()));
+        }
     }
     if let Some(ref sound) = config.sound {
         if !sound.is_empty() {
@@ -31,7 +37,7 @@ pub async fn send_pushover_notification(
         }
     }
 
-    let client = reqwest::Client::builder()
+    let client = crate::net::client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .connect_timeout(std::time::Duration::from_secs(5))
         .build()
@@ -40,7 +46,7 @@ pub async fn send_pushover_notification(
         .post("https://api.pushover.net/1/messages.json")
         .form(&form)
         .send()
-        .await?;
+        .await.map_err(|e| anyhow::anyhow!(crate::net::error_text(&e)))?;
 
     if !resp.status().is_success() {
         let status = resp.status();
