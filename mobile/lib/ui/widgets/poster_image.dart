@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../../core/storage/session_manager.dart';
 
 /// A poster loaded through Conduit's `/api/posters` proxy (cached on the server, signed in with

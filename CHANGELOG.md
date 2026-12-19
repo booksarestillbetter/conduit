@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- The mobile app now builds with Flutter 3.50. Flutter moved its Material widgets into a separate `material_ui` package, so the app depends on it and needs Flutter 3.47 or newer.
+
 ## [0.26.0] - 2026-12-18
 A full review of Conduit (`docs/AUDIT-2026-12-18.md`) turned up data-loss risks, security holes and many smaller bugs. This release fixes them; the audit's section 6 lists every item and what was done.
 
