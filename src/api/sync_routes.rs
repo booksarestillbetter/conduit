@@ -150,6 +150,9 @@ pub struct ClassifyFilePayload {
     /// Local time string (TR_TIME_LOCALTIME)
     #[serde(default, deserialize_with = "deserialize_optional_string")]
     pub time_localtime: Option<String>,
+    /// Only show where this would go: change nothing and don't count it as a hook run.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -179,6 +182,9 @@ pub struct NotifyDownloadPayload {
     pub queue: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional_string")]
     pub target_dir: Option<String>,
+    /// False when the hook's copy/link command failed (older scripts don't send it).
+    #[serde(default)]
+    pub copy_ok: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_optional_string")]
     pub id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional_string")]
@@ -520,7 +526,13 @@ pub async fn classify_file(
         }
     }
 
-    if let Some(mut grab) = grab_opt.clone() {
+    if !payload.dry_run {
+        if let Some(ref node) = payload.node {
+            crate::api::fetcher_setup_routes::record_classify(node, &payload.name, &resolved_queue, &resolved_target_dir);
+        }
+    }
+
+    if let Some(mut grab) = grab_opt.clone().filter(|_| !payload.dry_run) {
         if let Some(ref node) = payload.node {
             if !node.is_empty() && (grab.download_client.is_none() || grab.download_client.as_deref() == Some("Transmission")) {
                 grab.download_client = Some(node.clone());
@@ -576,6 +588,16 @@ pub async fn notify_download(
     );
 
     let _ = db.log_event("file_sync", "info", &log_msg, None);
+    let copy_ok = payload.copy_ok.unwrap_or(true);
+    crate::api::fetcher_setup_routes::record_staged(&node_str, &name_str, copy_ok);
+    if !copy_ok {
+        let _ = db.log_event(
+            "fetcher_hook",
+            "warning",
+            &format!("Fetcher {node_str}: the done-hook couldn't copy '{name_str}' to {target_str}. Check that the folder exists and Transmission's user can write to it."),
+            None,
+        );
+    }
 
     // Update Arr grab record status in SQLite if matching, or perform on-the-fly enrichment
     let config = config_mgr.get().await;
@@ -852,7 +874,7 @@ fn hook_value_ok(value: &str, extra: &str) -> bool {
         && value.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
 }
 
-async fn render_hook_script(params: HookScriptQueryParams, config_mgr: &ConfigManager) -> axum::response::Response {
+pub(crate) async fn render_hook_script(params: HookScriptQueryParams, config_mgr: &ConfigManager) -> axum::response::Response {
     use axum::response::IntoResponse;
     let config = config_mgr.get().await;
     let bad = |what: &str| {
@@ -1294,11 +1316,87 @@ case "$CONDUIT_INSECURE" in
 esac
 
 # Parse CLI arguments and debug flag
+CONDUIT_CHECK=0
 for arg in "$@"; do
     case "$arg" in
         --debug|-d) CONDUIT_DEBUG=1 ;;
+        --check) CONDUIT_CHECK=1 ;;
     esac
 done
+
+# POSIX escape helper for JSON strings (handles double quotes, backslashes, and multiline trackers)
+escape_json() {{
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\r\n\t' '   '
+}}
+
+# --check: run this by hand after installing. It checks that Conduit answers, that this script can
+# write to every queue folder (run it as Transmission's user: docker exec -u abc ...), and reports
+# Transmission's watch folder so Conduit can compare it with Sonarr/Radarr's Torrent Folder.
+if [ "$CONDUIT_CHECK" = "1" ]; then
+    echo "Conduit hook check for fetcher '$CONDUIT_NODE_NAME'"
+    CHECK_USER=$(id -un 2>/dev/null || echo unknown)
+    echo "  Script: $0 (running as $CHECK_USER)"
+    CHECK_AUTH=""
+    [ -n "$CONDUIT_API_KEY" ] && CHECK_AUTH="Authorization: Bearer $CONDUIT_API_KEY"
+    if ! DIRS=$(curl -fsS --proto =http,https $CURL_INSECURE_FLAG --max-time 10 -G "$CONDUIT_URL/api/sync/hook-check" \
+            --data-urlencode "node=$CONDUIT_NODE_NAME" ${{CHECK_AUTH:+-H "$CHECK_AUTH"}}); then
+        echo "  ✗ Can't reach Conduit at $CONDUIT_URL, or it refused the API token."
+        exit 1
+    fi
+    echo "  ✓ Conduit answered at $CONDUIT_URL"
+    FAILED=0
+    RESULTS=""
+    OLD_IFS=$IFS
+    IFS='
+'
+    set -f
+    for d in $DIRS; do
+        [ -z "$d" ] && continue
+        # Never create folders here: test a missing one's nearest existing parent instead
+        # (the script creates the folder itself the first time it copies there).
+        exists=true
+        probe="$d"
+        if [ ! -d "$d" ]; then
+            exists=false
+            probe=$(dirname "$d")
+            while [ ! -d "$probe" ] && [ "$probe" != "/" ]; do probe=$(dirname "$probe"); done
+        fi
+        t="$probe/.conduit-check.$$"
+        if touch "$t" 2>/dev/null && rm -f "$t"; then
+            ok=true
+            if [ "$exists" = true ]; then echo "  ✓ can write to $d"; else echo "  ✓ $d doesn't exist yet; it will be created when first needed"; fi
+        else
+            ok=false; FAILED=1; echo "  ✗ can't write to $d"
+        fi
+        RESULTS="$RESULTS${{RESULTS:+,}}{{\"dir\":\"$(escape_json "$d")\",\"writable\":$ok,\"exists\":$exists}}"
+    done
+    set +f
+    IFS=$OLD_IFS
+    # Transmission's watch folder, from the settings.json next to this script (if it's there).
+    SETTINGS="$(dirname "$0")/settings.json"
+    WATCH_DIR=""
+    WATCH_ON="null"
+    if [ -f "$SETTINGS" ]; then
+        WATCH_DIR=$(grep -o '"watch[-_]dir": *"[^"]*"' "$SETTINGS" | head -n1 | sed 's/.*: *"\(.*\)"/\1/')
+        case "$(grep -o '"watch[-_]dir[-_]enabled": *[a-z]*' "$SETTINGS" | head -n1 | sed 's/.*: *//')" in
+            true) WATCH_ON=true ;;
+            false) WATCH_ON=false ;;
+        esac
+        [ -n "$WATCH_DIR" ] && echo "  Transmission watches $WATCH_DIR for new .torrent files (enabled: $WATCH_ON)"
+    fi
+    REPORT="{{\"node\":\"$(escape_json "$CONDUIT_NODE_NAME")\",\"script_path\":\"$(escape_json "$0")\",\"user\":\"$(escape_json "$CHECK_USER")\",\"dirs\":[$RESULTS],\"watch_dir\":\"$(escape_json "$WATCH_DIR")\",\"watch_dir_enabled\":$WATCH_ON}}"
+    curl -fsS --proto =http,https $CURL_INSECURE_FLAG --max-time 10 -X POST "$CONDUIT_URL/api/sync/hook-check" \
+        -H "Content-Type: application/json" ${{CHECK_AUTH:+-H "$CHECK_AUTH"}} -d "$REPORT" >/dev/null \
+        || echo "  (couldn't send the results to Conduit)"
+    if [ "$FAILED" = "1" ]; then
+        echo "Some folders can't be written. They must exist inside this container (check its volumes)"
+        echo "and belong to the user Transmission runs as ($CHECK_USER here)."
+        exit 1
+    fi
+    echo "All good. Go back to Conduit and continue with the next step."
+    exit 0
+fi
+
 
 # Transmission Inbound Environment Variables
 NAME="${{TR_TORRENT_NAME:-$1}}"
@@ -1319,11 +1417,6 @@ if [ -z "$NAME" ]; then
 fi
 
 echo "[INFO] Processing torrent: '$NAME' (Node: $NODE, Hash: $HASH)"
-
-# POSIX escape helper for JSON strings (handles double quotes, backslashes, and multiline trackers)
-escape_json() {{
-    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\r\n\t' '   '
-}}
 
 NAME_ESC=$(escape_json "$NAME")
 HASH_ESC=$(escape_json "$HASH")
@@ -1383,8 +1476,8 @@ RESPONSE=$(curl -sS --proto =http,https $CURL_INSECURE_FLAG --max-time 10 -w "\n
     ${{API_KEY_HEADER:+-H "$API_KEY_HEADER"}} \
     -d "$JSON_PAYLOAD" 2>/dev/null || echo "000")
 
-HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
-RESPONSE_BODY=$(echo "$RESPONSE" | sed '$d')
+HTTP_CODE=$(printf '%s\n' "$RESPONSE" | tail -n1)
+RESPONSE_BODY=$(printf '%s\n' "$RESPONSE" | sed '$d')
 
 if [ "$CONDUIT_DEBUG" = "1" ] || [ "$CONDUIT_DEBUG" = "true" ]; then
     echo "[DEBUG] Classification HTTP Status: $HTTP_CODE" >&2
@@ -1399,22 +1492,22 @@ MEDIA_TYPE=""
 # Extract Target Dir, Post Cmd, Queue, and Media Type (using jq, python3, or grep fallback)
 if [ "$HTTP_CODE" = "200" ] && [ -n "$RESPONSE_BODY" ]; then
     if command -v jq >/dev/null 2>&1; then
-        TARGET_DIR=$(echo "$RESPONSE_BODY" | jq -r '.target_dir // empty')
-        POST_CMD=$(echo "$RESPONSE_BODY" | jq -r '.post_cmd // empty')
-        QUEUE=$(echo "$RESPONSE_BODY" | jq -r '.queue // empty')
-        MEDIA_TYPE=$(echo "$RESPONSE_BODY" | jq -r '.media_type // .media // empty')
+        TARGET_DIR=$(printf '%s\n' "$RESPONSE_BODY" | jq -r '.target_dir // empty' 2>/dev/null || true)
+        POST_CMD=$(printf '%s\n' "$RESPONSE_BODY" | jq -r '.post_cmd // empty' 2>/dev/null || true)
+        QUEUE=$(printf '%s\n' "$RESPONSE_BODY" | jq -r '.queue // empty' 2>/dev/null || true)
+        MEDIA_TYPE=$(printf '%s\n' "$RESPONSE_BODY" | jq -r '.media_type // .media // empty' 2>/dev/null || true)
     elif command -v python3 >/dev/null 2>&1; then
-        TARGET_DIR=$(echo "$RESPONSE_BODY" | python3 -c "import sys, json; d=json.load(sys.stdin); print(d.get('target_dir') or '')" 2>/dev/null || true)
-        POST_CMD=$(echo "$RESPONSE_BODY" | python3 -c "import sys, json; d=json.load(sys.stdin); print(d.get('post_cmd') or '')" 2>/dev/null || true)
-        QUEUE=$(echo "$RESPONSE_BODY" | python3 -c "import sys, json; d=json.load(sys.stdin); print(d.get('queue') or '')" 2>/dev/null || true)
-        MEDIA_TYPE=$(echo "$RESPONSE_BODY" | python3 -c "import sys, json; d=json.load(sys.stdin); print(d.get('media_type') or d.get('media') or '')" 2>/dev/null || true)
+        TARGET_DIR=$(printf '%s\n' "$RESPONSE_BODY" | python3 -c "import sys, json; d=json.load(sys.stdin); print(d.get('target_dir') or '')" 2>/dev/null || true)
+        POST_CMD=$(printf '%s\n' "$RESPONSE_BODY" | python3 -c "import sys, json; d=json.load(sys.stdin); print(d.get('post_cmd') or '')" 2>/dev/null || true)
+        QUEUE=$(printf '%s\n' "$RESPONSE_BODY" | python3 -c "import sys, json; d=json.load(sys.stdin); print(d.get('queue') or '')" 2>/dev/null || true)
+        MEDIA_TYPE=$(printf '%s\n' "$RESPONSE_BODY" | python3 -c "import sys, json; d=json.load(sys.stdin); print(d.get('media_type') or d.get('media') or '')" 2>/dev/null || true)
     else
-        TARGET_DIR=$(echo "$RESPONSE_BODY" | grep -o '"target_dir":"[^"]*' | cut -d'"' -f4)
-        POST_CMD=$(echo "$RESPONSE_BODY" | grep -o '"post_cmd":"[^"]*' | cut -d'"' -f4)
-        QUEUE=$(echo "$RESPONSE_BODY" | grep -o '"queue":"[^"]*' | cut -d'"' -f4)
-        MEDIA_TYPE=$(echo "$RESPONSE_BODY" | grep -o '"media_type":"[^"]*' | cut -d'"' -f4)
+        TARGET_DIR=$(printf '%s\n' "$RESPONSE_BODY" | grep -o '"target_dir":"[^"]*' | cut -d'"' -f4)
+        POST_CMD=$(printf '%s\n' "$RESPONSE_BODY" | grep -o '"post_cmd":"[^"]*' | cut -d'"' -f4)
+        QUEUE=$(printf '%s\n' "$RESPONSE_BODY" | grep -o '"queue":"[^"]*' | cut -d'"' -f4)
+        MEDIA_TYPE=$(printf '%s\n' "$RESPONSE_BODY" | grep -o '"media_type":"[^"]*' | cut -d'"' -f4)
         if [ -z "$MEDIA_TYPE" ]; then
-            MEDIA_TYPE=$(echo "$RESPONSE_BODY" | grep -o '"media":"[^"]*' | cut -d'"' -f4)
+            MEDIA_TYPE=$(printf '%s\n' "$RESPONSE_BODY" | grep -o '"media":"[^"]*' | cut -d'"' -f4)
         fi
     fi
 fi
@@ -1428,15 +1521,15 @@ if [ "$HTTP_CODE" != "200" ] || [ -z "$TARGET_DIR" ] || [ -z "$MEDIA_TYPE" ]; th
     if [ "$CONDUIT_DEBUG" = "1" ] || [ "$CONDUIT_DEBUG" = "true" ]; then
         echo "[DEBUG] Outbound Payload Sent: $JSON_PAYLOAD" >&2
     fi
-    if echo "$NAME" | grep -Ei '(\bS[0-9]{{1,2}}E[0-9]{{1,3}}\b|\b[0-9]{{1,2}}x[0-9]{{1,2}}\b|\bSeason\s*[0-9]+\b|\bS[0-9]{{1,2}}\b|\.S[0-9]{{2}}\.|\bE[0-9]{{2,3}}\b)' >/dev/null 2>&1; then
+    if printf '%s\n' "$NAME" | grep -Ei '(\bS[0-9]{{1,2}}E[0-9]{{1,3}}\b|\b[0-9]{{1,2}}x[0-9]{{1,2}}\b|\bSeason\s*[0-9]+\b|\bS[0-9]{{1,2}}\b|\.S[0-9]{{2}}\.|\bE[0-9]{{2,3}}\b)' >/dev/null 2>&1; then
         MEDIA_TYPE="tv"
         QUEUE="tv"
         TARGET_DIR="/media/queue/tvQueue/"
-    elif echo "$NAME" | grep -Ei '(\b(19[0-9]{{2}}|20[0-9]{{2}})\b.*(1080p|2160p|720p|bluray|web-dl|webrip|remux|dvdrip|x264|x265|hevc|ddp5\.1|ac3|atmos|dts)|(1080p|2160p|720p).*(bluray|web-dl|webrip|remux))' >/dev/null 2>&1; then
+    elif printf '%s\n' "$NAME" | grep -Ei '(\b(19[0-9]{{2}}|20[0-9]{{2}})\b.*(1080p|2160p|720p|bluray|web-dl|webrip|remux|dvdrip|x264|x265|hevc|ddp5\.1|ac3|atmos|dts)|(1080p|2160p|720p).*(bluray|web-dl|webrip|remux))' >/dev/null 2>&1; then
         MEDIA_TYPE="movie"
         QUEUE="movie"
         TARGET_DIR="/media/queue/movieQueue/"
-    elif echo "$NAME" | grep -Ei '\b(FLAC|MP3|320kbps|V0|ALAC|AAC|WAV|Lossless)\b' >/dev/null 2>&1; then
+    elif printf '%s\n' "$NAME" | grep -Ei '\b(FLAC|MP3|320kbps|V0|ALAC|AAC|WAV|Lossless)\b' >/dev/null 2>&1; then
         MEDIA_TYPE="music"
         QUEUE="music"
         TARGET_DIR="/media/queue/musicQueue/"
@@ -1489,7 +1582,8 @@ fi
 echo "[EXEC] $POST_CMD -- \"$SOURCE_PATH\" \"$TARGET_DIR/\""
 set -f
 # shellcheck disable=SC2086 # POST_CMD is split into program + options on purpose (checked above)
-$POST_CMD -- "$SOURCE_PATH" "$TARGET_DIR/" || echo "[WARN] Copy command failed" >&2
+COPY_OK=true
+$POST_CMD -- "$SOURCE_PATH" "$TARGET_DIR/" || {{ COPY_OK=false; echo "[WARN] Copy command failed" >&2; }}
 set +f
 
 # 3. Notify Conduit of Successful Staging
@@ -1505,6 +1599,7 @@ NOTIFY_PAYLOAD=$(cat <<EOF
   "path": "$SOURCE_PATH_ESC",
   "queue": "$QUEUE_ESC",
   "target_dir": "$TARGET_DIR_ESC",
+  "copy_ok": $COPY_OK,
   "id": "$ID_ESC",
   "labels": "$LABELS_ESC",
   "priority": $PRIORITY_VAL,
@@ -1526,8 +1621,8 @@ NOTIFY_RESP=$(curl -sS --proto =http,https $CURL_INSECURE_FLAG --max-time 5 -w "
     ${{API_KEY_HEADER:+-H "$API_KEY_HEADER"}} \
     -d "$NOTIFY_PAYLOAD" 2>/dev/null || echo "000")
 
-NOTIFY_CODE=$(echo "$NOTIFY_RESP" | tail -n1)
-NOTIFY_BODY=$(echo "$NOTIFY_RESP" | sed '$d')
+NOTIFY_CODE=$(printf '%s\n' "$NOTIFY_RESP" | tail -n1)
+NOTIFY_BODY=$(printf '%s\n' "$NOTIFY_RESP" | sed '$d')
 
 if [ "$CONDUIT_DEBUG" = "1" ] || [ "$CONDUIT_DEBUG" = "true" ]; then
     echo "[DEBUG] Notification HTTP Code: $NOTIFY_CODE" >&2

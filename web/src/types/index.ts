@@ -611,7 +611,12 @@ export interface AppConfig {
     digest_scrobbles?: boolean;
     client_identifier?: string;
     notify_on_import?: boolean;
+    webhook_secret?: string | null;
   };
+  ombi?: { enabled?: boolean; webhook_secret?: string | null };
+  overseerr?: { webhook_secret?: string | null };
+  jellyfin?: { webhook_secret?: string | null };
+  bazarr?: { webhook_secret?: string | null };
   trakt: {
     enabled: boolean;
     client_id: string;

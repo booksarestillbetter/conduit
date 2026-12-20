@@ -9,6 +9,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.1] - 2026-12-20
+
+### Fixed
+- The hook's `--check` no longer creates queue folders. On a fetcher that only handles some media (a 4K-only fetcher, say), it made an empty folder for every media type. A missing folder is now reported as "will be created when first needed" after testing that its parent folder is writable, which is what the script needs when it copies there for the first time.
+
+## [0.28.0] - 2026-12-20
+
+### Added
+- **Connect a fetcher, step by step**, at the top of Settings → Node Media Routing (and so in the setup guide's routing step). It is a numbered checklist for the done-hook that copies finished downloads into the folders Sonarr and Radarr import from. Each step checks itself and turns green when it works, so someone who has never set this up can follow it. It is written for Transmission in Docker (the linuxserver image):
+  1. Conduit can reach the fetcher.
+  2. **Make a key for this fetcher** creates a token that can only ask where downloads go and report back (sync scope), and puts it straight into the next step.
+  3. One command to paste on the Docker host: it downloads the script into Transmission's `/config` folder, so it survives image updates, and runs its self-check as Transmission's user.
+  4. The self-check result: which queue folders the script can write to from inside the container.
+  5. **Turn it on** sets Transmission's "run a script when a download finishes" option over its RPC. Nobody edits `settings.json`, which Transmission overwrites while it runs.
+  6. Conduit reads each Sonarr/Radarr/Lidarr **Torrent Blackhole** download client and compares its import folder with Conduit's queue folders, and its torrent folder with Transmission's watch folder, in plain words. It only checks the Arr apps that feed this fetcher: its zone's, or the global ones.
+  7. Pick a finished download to see where it would go. Nothing is copied or changed.
+  8. What the script did with the last finished download.
+- The shell hook has a `--check` mode (`conduit-fetch-hook.sh --check`) that tests every queue folder and reports to Conduit. Folders it can't write to, and copies that fail during a real run, are written to the System Log.
+- API: `GET /api/fetchers/{node}/setup`, `POST /api/fetchers/{node}/hook`, `GET`/`POST /api/sync/hook-check`, and `GET /api/sync/hook-script/install`. The last returns the shell hook with the calling token baked in, so a sync-only token is enough to install it and the token never goes in a URL. `POST /api/sync/classify` takes `dry_run: true`, which changes nothing.
+- The demo's fake Transmission keeps the done-script setting, and its fake Sonarr/Radarr have a Torrent Blackhole client, so the checklist can be tried in the demo.
+
+### Changed
+- The routing instructions and the Docs show the script in `/config/conduit-fetch-hook.sh` (where linuxserver's Transmission keeps its settings) instead of `/opt/transmission/`, and the setup guide's routing step points at the checklist.
+
+### Fixed
+- The shell hook stopped before copying when it ran under `dash` (the `sh` in Debian and Ubuntu images). It passed Conduit's answer through `echo`, which in `dash` turns the backslashes in Conduit's explanation into other characters, so `jq` couldn't read it. It now uses `printf`, and a reply it can't read falls back to the built-in rules instead of stopping. Alpine-based images such as linuxserver's use busybox `sh` and weren't affected.
+- The shell hook now tells Conduit when its copy command fails, instead of reporting every download as staged.
+
+## [0.27.2] - 2026-12-20
+
+### Added
+- Settings → Plex & Trakt → **Webhook Secrets**: one place to set the secret each app must send with its webhooks (global Sonarr, Radarr and Lidarr, Plex, Ombi, Overseerr/Jellyseerr, Jellyfin and Bazarr), with **Generate**, **Copy** and remove buttons and where to put the secret in each app. Before, only zone secrets had a field; the rest could be set only by editing `config.json`. Saved secrets are never shown again. Use a secret here, not an API token: an API token can change Conduit, a webhook secret can only deliver events. For Sonarr, Radarr and Lidarr, **Fix it** in Settings → Arr Stack then adds the secret to the app's webhook headers.
+
+### Fixed
+- Overseerr and Jellyseerr webhooks can use a secret. Their only way to send one is the webhook's **Authorization Header** field, which arrives as an `Authorization` header, and Conduit didn't look there, so setting an Overseerr secret rejected every webhook.
+
 ## [0.27.1] - 2026-12-20
 
 ### Changed

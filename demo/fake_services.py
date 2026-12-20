@@ -314,7 +314,12 @@ class Handler(BaseHTTPRequestHandler):
                 res = {"port-is-open": True}
             elif m == "blocklist-update":
                 res = {"blocklist-size": 412_337}
-            # torrent-set, session-set, verify, reannounce, queue moves: accept and ignore.
+            elif m == "session-set":
+                # Keep the done-script setting, so the setup checklist's "Turn it on" sticks.
+                for k in ("script-torrent-done-enabled", "script-torrent-done-filename"):
+                    if k in args:
+                        SESSION_SET.setdefault(node, {})[k] = args[k]
+            # torrent-set, verify, reannounce, queue moves: accept and ignore.
         self.send_json({"result": "success", "arguments": res, "tag": req.get("tag")},
                        headers={"X-Transmission-Session-Id": "demo-session"})
 
@@ -368,6 +373,15 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/rootfolder":
             root = "/media/Movies" if app == "radarr" else "/media/TV"
             return self.send_json([{"id": 1, "path": root, "accessible": True, "freeSpace": 21 * 1024 ** 4}])
+        if p == "/downloadclient":
+            # A Torrent Blackhole client, as in the setup checklist's folder check.
+            queue = {("sonarr", None): "tvQueue", ("radarr", None): "movieQueue",
+                     ("sonarr", "4k"): "tvUHDqueue", ("radarr", "4k"): "movieUHDqueue"}[(app, zone)]
+            fields = [{"name": "torrentFolder", "value": "/data/watch/"},
+                      {"name": "watchFolder", "value": f"/data/queue/{queue}/"},
+                      {"name": "saveMagnetFiles", "value": False}, {"name": "readOnly", "value": False}]
+            return self.send_json([{"id": 1, "name": "Blackhole", "implementation": "TorrentBlackhole",
+                                    "enable": True, "protocol": "torrent", "fields": fields}])
         if p == "/qualityprofile":
             names = ["HD-1080p", "Ultra-HD", "Any"] if zone is None else ["Ultra-HD", "Remux-2160p"]
             return self.send_json([{"id": n + 1, "name": name} for n, name in enumerate(names)])
@@ -443,8 +457,16 @@ def select(torrents, ids):
     return out
 
 
+SESSION_SET = {}
+
+
 def session(node):
+    return {**base_session(node), **SESSION_SET.get(node, {})}
+
+
+def base_session(node):
     return {
+        "script-torrent-done-enabled": False, "script-torrent-done-filename": "",
         "version": "4.1.5 (demo)", "rpc-version": 18, "rpc-version-semver": "6.0.0", "rpc-version-minimum": 14,
         "download-dir": "/downloads/complete", "incomplete-dir": "/downloads/incomplete", "incomplete-dir-enabled": True,
         "peer-port": 51413 if node == "kennel" else 51414, "peer-limit-global": 800, "peer-limit-per-torrent": 80,

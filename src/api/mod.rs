@@ -1,5 +1,6 @@
 // src/api/mod.rs
 pub mod arr_callback_routes;
+pub mod fetcher_setup_routes;
 pub mod arr_routes;
 pub mod auth_routes;
 pub mod integration_routes;
@@ -171,6 +172,10 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/api/sync/media-types", get(sync_routes::get_media_types).post(sync_routes::save_media_types))
         .route("/api/nodes/{name}/media-overrides", put(sync_routes::update_node_media_overrides))
         .route("/api/sync/hook-script", get(sync_routes::get_hook_script).post(sync_routes::post_hook_script))
+        .route("/api/sync/hook-script/install", get(fetcher_setup_routes::install_hook_script))
+        .route("/api/sync/hook-check", get(fetcher_setup_routes::get_hook_check).post(fetcher_setup_routes::post_hook_check))
+        .route("/api/fetchers/{node}/setup", get(fetcher_setup_routes::get_setup_status))
+        .route("/api/fetchers/{node}/hook", post(fetcher_setup_routes::set_hook))
 
         // Events & Health
         .route("/api/events", get(sync_routes::get_events))

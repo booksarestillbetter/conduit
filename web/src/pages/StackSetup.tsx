@@ -57,9 +57,10 @@ const STEPS: Step[] = [
     tab: 'sync',
     intro: (
       <>
-        When a download finishes, the daemon runs a small script that asks Conduit where it belongs (TV, movie, music, 4K…) and copies or
-        hard-links it into that queue folder, where Sonarr/Radarr import it. Set the queue folders and classification rules here, then use
-        the script generator further down to make the script for each daemon and follow the instructions shown with it to install it. The script needs an API token: create one under Settings → API Tokens and paste it into the generator.
+        When a download finishes, the fetcher runs a small script that asks Conduit where it belongs (TV, movie, music, 4K…) and copies it
+        into that queue folder, where Sonarr/Radarr import it. Follow <strong>Connect a fetcher, step by step</strong> at the top of this
+        page: it makes the script's key, gives you one command to paste, switches the script on in Transmission and checks that Sonarr and
+        Radarr use the same folders. The queue folders and classification rules below already have sensible defaults.
       </>
     ),
   },

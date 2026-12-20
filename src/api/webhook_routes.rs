@@ -811,7 +811,7 @@ pub async fn overseerr_inbound(
     body: String,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let config = state.config.get().await;
-    if !crate::api::arr_routes::verify_webhook_secret_headers(&headers, config.overseerr.webhook_secret.as_deref(), &["x-overseerr-secret", "x-webhook-secret"]) {
+    if !crate::api::arr_routes::verify_webhook_secret_headers(&headers, config.overseerr.webhook_secret.as_deref(), &["x-overseerr-secret", "x-webhook-secret", "authorization"]) {
         return Err((StatusCode::UNAUTHORIZED, Json(json!({"status": "error", "message": "Invalid Overseerr webhook secret"}))));
     }
 

@@ -341,6 +341,24 @@ export const Docs: React.FC = () => {
               </p>
             </div>
 
+            <div className="rounded-2xl border border-brand-500/30 bg-slate-900/60 p-6 space-y-3">
+              <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">The quick way: Connect a fetcher, step by step</h3>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                Settings → Node Media Routing starts with a checklist for each fetcher. Every step checks itself and turns green when it works:
+              </p>
+              <ol className="list-decimal list-inside space-y-1 text-xs text-slate-400">
+                <li>Conduit can reach the fetcher.</li>
+                <li><strong className="text-slate-200">Make a key for the script</strong>: a token that can only ask where downloads go and report back.</li>
+                <li>Copy one command and paste it on the computer that runs Docker. It puts the script in Transmission's <code>/config</code> folder and runs its self-check as Transmission's user (<code>abc</code> in the linuxserver image).</li>
+                <li>The self-check shows which queue folders the script can write to. A ✗ usually means the container is missing a volume.</li>
+                <li><strong className="text-slate-200">Turn it on</strong>: Conduit sets Transmission's "run a script when done" option over its RPC, so there's no settings.json to edit.</li>
+                <li>Conduit reads each Sonarr/Radarr Torrent Blackhole client and compares its folders with the queue folders and Transmission's watch folder.</li>
+                <li>Pick a finished download to see where it would go (nothing is copied).</li>
+                <li>After the next download finishes, the checklist shows what the script did. Copy failures also go to the System Log.</li>
+              </ol>
+              <p className="text-xs text-slate-500">You can run <code>conduit-fetch-hook.sh --check</code> inside the fetcher at any time to repeat the self-check.</p>
+            </div>
+
             <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-4">
               <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">Fetcher Post-Download Hook (`conduit-fetch-hook`)</h3>
               <p className="text-xs text-slate-300 leading-relaxed">
@@ -351,7 +369,7 @@ export const Docs: React.FC = () => {
                 <span className="font-semibold text-slate-200">Transmission settings.json Configuration Example:</span>
                 <pre className="p-3 rounded-lg bg-slate-900 text-slate-200 font-mono text-[11px] overflow-x-auto border border-slate-800">
 {`"script-torrent-done-enabled": true,
-"script-torrent-done-filename": "/opt/transmission/conduit-fetch-hook.sh"`}
+"script-torrent-done-filename": "/config/conduit-fetch-hook.sh"`}
                 </pre>
               </div>
 

@@ -73,6 +73,8 @@ import {
   deleteUserAccount,
   runOffsiteBackupNow,
 } from '../services/api';
+import WebhookSecrets from '../components/WebhookSecrets';
+import FetcherSetupGuide from '../components/FetcherSetupGuide';
 import { ArrInstances, ARR_APPS, arrSettingsKey, removeArrInstance, type AddArrRequest } from '../components/ArrInstances';
 import { useNodeCapabilities } from '../hooks/useNodeCapabilities';
 import { useServerVersion } from '../hooks/useServerVersion';
@@ -1477,6 +1479,7 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
       {/* Tab 3: File Sync & Media Routing Hub */}
       {tab === 'sync' && (
         <div className="space-y-8 max-w-5xl">
+          <FetcherSetupGuide nodes={config.nodes} />
           {/* Main Staging & Media Routing Card */}
           <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-6">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
@@ -2409,7 +2412,7 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
                 if (embedNode) body.node = embedNode;
                 if (embedInsecure) body.insecure = true;
                 const curlInsecureFlag = embedInsecure ? '-k ' : '';
-                const curlCmd = `curl -sS ${curlInsecureFlag}-X POST -H "Authorization: ${authHeader}" -H "Content-Type: application/json" -d '${JSON.stringify(body).replace(/'/g, "'\\''")}' "${host}/api/sync/hook-script" -o /opt/transmission/conduit-fetch-hook.${ext} && chmod +x /opt/transmission/conduit-fetch-hook.${ext}`;
+                const curlCmd = `curl -sS ${curlInsecureFlag}-X POST -H "Authorization: ${authHeader}" -H "Content-Type: application/json" -d '${JSON.stringify(body).replace(/'/g, "'\\''")}' "${host}/api/sync/hook-script" -o /config/conduit-fetch-hook.${ext} && chmod +x /config/conduit-fetch-hook.${ext}`;
 
                 return (
                   <div className="flex items-center space-x-2 rounded-xl border border-slate-800 bg-slate-950 p-2.5 font-mono text-xs text-sky-300">
@@ -2438,7 +2441,7 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
                 <span className="text-slate-500 font-normal">Reload transmission-daemon after saving</span>
               </div>
               <pre className="text-amber-300 overflow-x-auto">{`"script-torrent-done-enabled": true,
-"script-torrent-done-filename": "/opt/transmission/conduit-fetch-hook.${scriptFormat === 'py' ? 'py' : scriptFormat === 'pl' ? 'pl' : 'sh'}"`}</pre>
+"script-torrent-done-filename": "/config/conduit-fetch-hook.${scriptFormat === 'py' ? 'py' : scriptFormat === 'pl' ? 'pl' : 'sh'}"`}</pre>
             </div>
 
             {/* Live Script Source Code Preview */}
@@ -3064,6 +3067,8 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
               )}
             </div>
           </div>
+
+          <WebhookSecrets config={config} setConfig={setConfig} />
         </div>
       )}
 

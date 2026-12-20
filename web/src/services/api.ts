@@ -1220,3 +1220,97 @@ export async function runOffsiteBackupNow(): Promise<{
   if (!res.ok) return failWith(res, 'Off-site backup failed');
   return res.json();
 }
+
+// ── Connect a fetcher: media-routing setup checklist ─────────────────────────
+
+export interface HookDirResult { dir: string; writable: boolean; exists?: boolean }
+
+export interface HookCheckReport {
+  node: string;
+  script_path?: string | null;
+  user?: string | null;
+  dirs: HookDirResult[];
+  watch_dir?: string | null;
+  watch_dir_enabled?: boolean | null;
+  at?: string | null;
+}
+
+export interface HookRunInfo {
+  at: string;
+  name: string;
+  queue: string;
+  target_dir: string;
+  staged: boolean;
+  copy_ok: boolean;
+}
+
+export interface QueueDirInfo { media_type: string; kind: string; dir: string }
+
+export interface BlackholeCheck {
+  app: string;
+  instance: string;
+  zone_name?: string | null;
+  client: string;
+  torrent_folder?: string | null;
+  watch_folder?: string | null;
+  torrent_folder_ok?: boolean | null;
+  watch_folder_ok?: boolean | null;
+  notes: string[];
+  error?: string | null;
+}
+
+export interface FetcherSetupStatus {
+  node: string;
+  name: string;
+  client_type: string;
+  hook_switch_supported: boolean;
+  reachable: boolean;
+  error?: string | null;
+  version?: string | null;
+  config_dir?: string | null;
+  download_dir?: string | null;
+  hook_enabled?: boolean | null;
+  hook_filename?: string | null;
+  suggested_script_path: string;
+  queue_dirs: QueueDirInfo[];
+  last_check?: HookCheckReport | null;
+  last_run?: HookRunInfo | null;
+  blackhole: BlackholeCheck[];
+}
+
+/** Everything the "Connect a fetcher" checklist shows for one fetcher. */
+export async function fetchFetcherSetup(node: string): Promise<FetcherSetupStatus> {
+  const res = await apiFetch(`${API_BASE}/api/fetchers/${encodeURIComponent(node)}/setup`, { headers: getAuthHeaders() });
+  if (!res.ok) return failWith(res, 'Could not check this fetcher');
+  return res.json();
+}
+
+/** Turn Transmission's done-script on (pointing at `filename`) or off, over its RPC. */
+export async function setFetcherHook(node: string, enabled: boolean, filename?: string): Promise<{ ok: boolean; filename: string }> {
+  const res = await apiFetch(`${API_BASE}/api/fetchers/${encodeURIComponent(node)}/hook`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ enabled, filename }),
+  });
+  if (!res.ok) return failWith(res, 'Could not change the Transmission setting');
+  return res.json();
+}
+
+export interface ClassifyResult {
+  media_type: string;
+  queue: string;
+  target_dir: string;
+  match_source: string;
+  decision_trace: string[];
+}
+
+/** Where Conduit would send this download, without changing anything. */
+export async function classifyDryRun(body: { name: string; hash?: string; node: string; trackers?: string[] }): Promise<ClassifyResult> {
+  const res = await apiFetch(`${API_BASE}/api/sync/classify`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ ...body, dry_run: true }),
+  });
+  if (!res.ok) return failWith(res, 'Could not work out where it goes');
+  return res.json();
+}

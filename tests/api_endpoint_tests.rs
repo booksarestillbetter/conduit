@@ -541,6 +541,22 @@ async fn test_bazarr_overseerr_jellyfin_webhook_secret_enforcement() {
         let resp = ctx.router.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "{path} should accept the correct webhook secret");
     }
+
+    // Overseerr can only send its secret through its "Authorization Header" field, which it
+    // sends as a plain `Authorization` header. That must reach the webhook check, not be taken
+    // for a Conduit login.
+    let payload = json!({"notification_type": "MEDIA_PENDING", "subject": "Test Movie"});
+    for (value, want) in [("overseerr-secret", StatusCode::OK), ("wrong-secret", StatusCode::UNAUTHORIZED)] {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/overseerr/inbound")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, value)
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        let resp = ctx.router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), want, "Overseerr Authorization header '{value}'");
+    }
 }
 
 #[tokio::test]
@@ -1096,4 +1112,48 @@ async fn overview_needs_a_session_and_is_small() {
     }
     // No torrent list: the point of this endpoint is to stay small.
     assert!(body.get("torrents").is_none());
+}
+
+#[tokio::test]
+async fn fetcher_hook_install_and_self_check() {
+    let ctx = setup_test_context().await;
+
+    // A sync-only token: what the setup checklist makes for the hook.
+    let resp = send_request(&ctx.router, Method::POST, "/api/auth/tokens", Some(&ctx.admin_token), Some(json!({"name": "hook", "scopes": ["sync"]}))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let sync_token = response_json(resp).await["raw_token"].as_str().unwrap().to_string();
+
+    // The install download bakes in the caller's token, node and address.
+    let uri = "/api/sync/hook-script/install?node=Kennel%204K&url=http%3A%2F%2Fconduit.example.com%3A4242";
+    let resp = send_request(&ctx.router, Method::GET, uri, Some(&sync_token), None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let script = String::from_utf8(to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+    assert!(script.contains(&format!("CONDUIT_API_KEY=\"${{CONDUIT_API_KEY:-{sync_token}}}\"")));
+    assert!(script.contains("CONDUIT_NODE_NAME=\"${CONDUIT_NODE_NAME:-Kennel 4K}\""));
+    assert!(script.contains("CONDUIT_URL=\"${CONDUIT_URL:-http://conduit.example.com:4242}\""));
+    assert!(script.contains("--check) CONDUIT_CHECK=1"));
+    assert!(!script.contains("echo \"$RESPONSE_BODY\""), "server answers must go through printf, not echo");
+    let resp = send_request(&ctx.router, Method::GET, uri, None, None).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // The script's --check asks which folders to test...
+    let resp = send_request(&ctx.router, Method::GET, "/api/sync/hook-check?node=Kennel", Some(&sync_token), None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let dirs = String::from_utf8(to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+    assert!(dirs.lines().any(|l| l == "/media/queue/tvQueue/"), "{dirs}");
+
+    // ...and a folder it can't write to lands in the System Log.
+    let report = json!({"node": "Kennel", "user": "abc", "dirs": [{"dir": "/media/queue/tvQueue/", "writable": false}], "watch_dir": "/watch", "watch_dir_enabled": true});
+    let resp = send_request(&ctx.router, Method::POST, "/api/sync/hook-check", Some(&sync_token), Some(report)).await;
+    assert_eq!(response_json(resp).await["ok"], false);
+    let events = response_json(send_request(&ctx.router, Method::GET, "/api/events?limit=20", Some(&ctx.admin_token), None).await).await;
+    assert!(events.as_array().unwrap().iter().any(|e| e["message"].as_str().unwrap_or("").contains("can't write to /media/queue/tvQueue/")));
+
+    // The checklist and the hook switch are admin-only and need a real fetcher.
+    let resp = send_request(&ctx.router, Method::GET, "/api/fetchers/Kennel/setup", Some(&sync_token), None).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = send_request(&ctx.router, Method::GET, "/api/fetchers/no-such-node/setup", Some(&ctx.admin_token), None).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let resp = send_request(&ctx.router, Method::POST, "/api/fetchers/no-such-node/hook", Some(&ctx.admin_token), Some(json!({"enabled": true}))).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
