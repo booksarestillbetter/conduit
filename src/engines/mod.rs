@@ -13,6 +13,7 @@ pub mod pipeline;
 pub mod poller;
 pub mod registry;
 pub mod retention;
+pub mod sonarr_search;
 pub mod space_manager;
 pub mod stats_history;
 mod supervisor;

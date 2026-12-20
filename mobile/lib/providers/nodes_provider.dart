@@ -23,6 +23,7 @@ class NodesProvider extends ChangeNotifier {
   List<ZoneConfig> get zones => _zones;
   String? get activeZone => _activeZone;
   bool get isLoading => _isLoading;
+  bool get isRefreshing => _refreshTimer != null;
 
   void setActiveZone(String? zoneId) {
     _activeZone = zoneId;
@@ -33,7 +34,7 @@ class NodesProvider extends ChangeNotifier {
   void startRefreshing() {
     _refreshTimer?.cancel();
     fetchAll();
-    _refreshTimer = Timer.periodic(const Duration(seconds: 4), (_) {
+    _refreshTimer = Timer.periodic(const Duration(seconds: 15), (_) {
       fetchAll(silent: true);
     });
   }
@@ -47,7 +48,7 @@ class NodesProvider extends ChangeNotifier {
   bool _disposed = false;
 
   Future<void> fetchAll({bool silent = false}) async {
-    // A slow server could otherwise pile up a new round every 4 seconds.
+    // A slow server could otherwise pile up a new round on every tick.
     if (_fetching || _disposed) return;
     _fetching = true;
     if (!silent && _nodes.isEmpty && _mediaGrabs.isEmpty) {

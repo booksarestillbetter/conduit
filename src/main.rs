@@ -65,7 +65,16 @@ async fn main() -> anyhow::Result<()> {
 
     // Setup logging
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| format!("conduit={0},tower_http=info", args.log_level).into());
+        .unwrap_or_else(|_| {
+            // The fetcher drivers are their own crates: without them here, their warnings
+            // (e.g. why a Synapse node can't connect) never reached the log.
+            format!(
+                "conduit={0},fetcher_core={0},fetcher_synapse={0},fetcher_transmission={0},\
+                 fetcher_qbittorrent={0},fetcher_deluge={0},tower_http=info",
+                args.log_level
+            )
+            .into()
+        });
 
     tracing_subscriber::registry()
         .with(filter)

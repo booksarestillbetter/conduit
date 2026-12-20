@@ -7,12 +7,13 @@ class TorrentsProvider extends ChangeNotifier {
   List<Torrent> _torrents = [];
   bool _isLoading = false;
   String _selectedNode = 'all';
-  String _selectedStatus = 'all'; // all, downloading, seeding, paused, circuit_broken, error
+  String _selectedStatus = 'all'; // all, downloading, seeding, active, idle, queued, checking, paused, circuit_broken, error
   String _searchQuery = '';
   Timer? _pollTimer;
 
   List<Torrent> get rawTorrents => _torrents;
   bool get isLoading => _isLoading;
+  bool get isPolling => _pollTimer != null;
   String get selectedNode => _selectedNode;
   String get selectedStatus => _selectedStatus;
   String get searchQuery => _searchQuery;
@@ -28,6 +29,10 @@ class TorrentsProvider extends ChangeNotifier {
       if (_selectedStatus == 'downloading' && !t.isDownloading) return false;
       if (_selectedStatus == 'seeding' && !t.isSeeding) return false;
       if (_selectedStatus == 'paused' && !t.isPaused) return false;
+      if (_selectedStatus == 'active' && !t.isActive) return false;
+      if (_selectedStatus == 'idle' && !t.isIdle) return false;
+      if (_selectedStatus == 'queued' && !t.isQueued) return false;
+      if (_selectedStatus == 'checking' && !t.isChecking) return false;
       if (_selectedStatus == 'circuit_broken' && !t.isCircuitBroken) return false;
       if (_selectedStatus == 'error' && !t.hasError) return false;
 
@@ -62,7 +67,7 @@ class TorrentsProvider extends ChangeNotifier {
   void startPolling() {
     _pollTimer?.cancel();
     fetchTorrents();
-    _pollTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+    _pollTimer = Timer.periodic(const Duration(seconds: 10), (_) {
       fetchTorrents(silent: true);
     });
   }

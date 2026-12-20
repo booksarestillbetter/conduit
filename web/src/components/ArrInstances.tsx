@@ -1,8 +1,8 @@
 // web/src/components/ArrInstances.tsx
 import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Boxes, Check, Copy, Film, Globe, Music, Plus, RotateCcw, Trash2, Tv, X } from 'lucide-react';
-import { testArrConnection, triggerArrSyncNow } from '../services/api';
+import { AlertTriangle, Boxes, Check, CheckCircle2, Copy, Film, Globe, Music, Plug, Plus, RotateCcw, Trash2, Tv, X, XCircle } from 'lucide-react';
+import { ArrCallbackStatus, fetchArrCallbacks, setupArrCallback, testArrCallback, testArrConnection, triggerArrSyncNow } from '../services/api';
 import { AppConfig, ArrNodeConfig, ArrTestConnectionResponse, ZoneConfig } from '../types';
 
 export type ArrApp = 'sonarr' | 'radarr' | 'lidarr';
@@ -305,20 +305,162 @@ const ReplicaRow: React.FC<{
   );
 };
 
+const timeAgo = (iso: string) => {
+  const secs = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+  if (secs < 60) return 'just now';
+  if (secs < 3600) return `${Math.round(secs / 60)} min ago`;
+  if (secs < 86400) return `${Math.round(secs / 3600)} h ago`;
+  return `${Math.round(secs / 86400)} d ago`;
+};
+
+/** Callback status for one instance: is it sending its events to Conduit? With buttons to set it
+ * up or fix it through the instance's own API, and to send a test. */
+const CallbackPanel: React.FC<{
+  app: ArrApp;
+  scope: Scope;
+  status?: ArrCallbackStatus;
+  loading: boolean;
+  conduitUrl: string;
+  dirty: boolean;
+  onStatus: (s: ArrCallbackStatus) => void;
+  manualUrl: string;
+}> = ({ app, scope, status, loading, conduitUrl, dirty, onStatus, manualUrl }) => {
+  const info = APP_INFO[app];
+  const [busy, setBusy] = useState<'setup' | 'test' | null>(null);
+  const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [copied, setCopied] = useState(false);
+  const zoneId = scope === GLOBAL ? null : scope;
+
+  const run = async (kind: 'setup' | 'test') => {
+    setBusy(kind);
+    setResult(null);
+    try {
+      const r = kind === 'setup' ? await setupArrCallback(app, zoneId, conduitUrl) : await testArrCallback(app, zoneId);
+      setResult({ ok: r.success, text: r.message });
+      if (r.status) onStatus(r.status);
+    } catch (e) {
+      setResult({ ok: false, text: e instanceof Error ? e.message : String(e) });
+    }
+    setBusy(null);
+  };
+
+  const state = status?.state;
+  const badge =
+    state === 'connected'
+      ? { cls: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300', Icon: CheckCircle2, text: 'Sending events to Conduit' }
+      : state === 'needs_fix'
+        ? { cls: 'border-amber-500/30 bg-amber-500/10 text-amber-200', Icon: AlertTriangle, text: 'Needs fixing' }
+        : state === 'missing'
+          ? { cls: 'border-rose-500/30 bg-rose-500/10 text-rose-300', Icon: XCircle, text: 'Not set up' }
+          : state === 'unreachable'
+            ? { cls: 'border-rose-500/30 bg-rose-500/10 text-rose-300', Icon: XCircle, text: "Can't check" }
+            : { cls: 'border-slate-700 bg-slate-800 text-slate-400', Icon: Plug, text: loading ? 'Checking…' : dirty ? 'Save to check' : 'Not checked' };
+  const originOf = (u?: string | null) => {
+    try {
+      return u ? new URL(u).origin : null;
+    } catch {
+      return null;
+    }
+  };
+  // A working webhook only gets a button when the address above is a different one.
+  const target = originOf(conduitUrl);
+  const switching = state === 'connected' && target !== null && originOf(status?.webhook_url) !== target;
+  const showSetup = state === 'missing' || state === 'needs_fix' || switching;
+
+  return (
+    <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-900/40 p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center space-x-2">
+          <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">Callback to Conduit</span>
+          <span className={`flex items-center space-x-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${badge.cls}`}>
+            <badge.Icon className="h-3 w-3" />
+            <span>{badge.text}</span>
+          </span>
+        </div>
+        <div className="flex items-center space-x-2">
+          {showSetup && (
+            <button
+              type="button"
+              disabled={busy !== null || dirty}
+              onClick={() => run('setup')}
+              title={dirty ? 'Save your changes first' : `Write the webhook into ${info.label} for you`}
+              className="rounded-lg bg-brand-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-brand-500 disabled:opacity-50"
+            >
+              {busy === 'setup' ? `Saving in ${info.label}…` : switching ? `Switch to ${target}` : state === 'missing' ? 'Set it up' : 'Fix it'}
+            </button>
+          )}
+          {(state === 'connected' || state === 'needs_fix') && (
+            <button
+              type="button"
+              disabled={busy !== null || dirty}
+              onClick={() => run('test')}
+              className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+            >
+              {busy === 'test' ? 'Testing…' : 'Send a test'}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {status?.webhook_url && (
+        <p className="break-all font-mono text-[11px] text-slate-400">
+          {status.webhook_name ? `${status.webhook_name}: ` : ''}
+          {status.webhook_url}
+        </p>
+      )}
+      {status?.problems?.map((p) => (
+        <p key={p} className={`text-xs ${state === 'unreachable' || state === 'missing' ? 'text-rose-300' : 'text-amber-200'}`}>{p}</p>
+      ))}
+      <p className="text-[11px] text-slate-500">
+        {status?.last_received_at ? `Last event from ${info.label}: ${timeAgo(status.last_received_at)}.` : state ? `No events from ${info.label} since Conduit last started.` : ''}
+        {state && state !== 'connected' && state !== 'unreachable' && ` "${state === 'missing' ? 'Set it up' : 'Fix it'}" writes the webhook into ${info.label} using the address above, with every event on, and ${info.label} tests it before saving.`}
+      </p>
+      {result && <p className={`whitespace-pre-line text-xs ${result.ok ? 'text-emerald-400' : 'text-rose-400'}`}>{result.text}</p>}
+
+      <details>
+        <summary className="cursor-pointer text-[11px] text-slate-500 hover:text-slate-300">Set it up by hand</summary>
+        <div className="mt-2 flex space-x-2">
+          <input readOnly value={manualUrl} aria-label="Webhook URL for this instance" className={`${inputCls} font-mono text-xs`} />
+          <button
+            type="button"
+            onClick={() => {
+              navigator.clipboard.writeText(manualUrl);
+              setCopied(true);
+              setTimeout(() => setCopied(false), 2000);
+            }}
+            className="flex shrink-0 items-center space-x-1 rounded-lg border border-slate-700 bg-slate-800 px-3 text-xs font-semibold text-slate-200 hover:bg-slate-700"
+          >
+            {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+            <span>{copied ? 'Copied' : 'Copy'}</span>
+          </button>
+        </div>
+        <p className="mt-1 text-xs text-slate-400">
+          In {info.label}: Settings → Connect → Webhook. Tick {info.events}.
+          {scope !== GLOBAL && ' Use this exact address: it is how Conduit knows the events belong to this zone.'}
+        </p>
+      </details>
+    </div>
+  );
+};
+
 const InstanceCard: React.FC<{
   config: AppConfig;
   app: ArrApp;
   scope: Scope;
   node: ArrNodeConfig;
   setConfig: (c: AppConfig) => void;
-}> = ({ config, app, scope, node, setConfig }) => {
-  const [copied, setCopied] = useState(false);
+  callback?: ArrCallbackStatus;
+  callbacksLoading: boolean;
+  conduitUrl: string;
+  dirty: boolean;
+  onCallbackStatus: (s: ArrCallbackStatus) => void;
+}> = ({ config, app, scope, node, setConfig, callback, callbacksLoading, conduitUrl, dirty, onCallbackStatus }) => {
   const info = APP_INFO[app];
   const id = `${app}-${scope}`;
   const replicas = getReplicas(config, app, scope);
   const update = (patch: Partial<ArrNodeConfig>) => setConfig(setNode(config, app, scope, { ...node, ...patch }));
   const updateReplicas = (next: ArrNodeConfig[]) => setConfig(setReplicas(config, app, scope, next));
-  const webhook = `${window.location.origin}/api/${app}/inbound${scope === GLOBAL ? '' : `?zone=${encodeURIComponent(scope)}`}`;
+  const webhook = `${conduitUrl.replace(/\/+$/, '')}/api/${app}/inbound${scope === GLOBAL ? '' : `?zone=${encodeURIComponent(scope)}`}`;
   const linkable = scopesOf(config).filter(
     (s) => s !== scope && getNode(config, app, s) && !replicas.some((r) => r.instance === linkTo(s)),
   );
@@ -407,28 +549,16 @@ const InstanceCard: React.FC<{
         </details>
       )}
 
-      <div>
-        <label htmlFor={`${id}-hook`} className={labelCls}>Webhook URL for this instance</label>
-        <div className="flex space-x-2">
-          <input id={`${id}-hook`} readOnly value={webhook} className={`${inputCls} font-mono text-xs`} />
-          <button
-            type="button"
-            onClick={() => {
-              navigator.clipboard.writeText(webhook);
-              setCopied(true);
-              setTimeout(() => setCopied(false), 2000);
-            }}
-            className="flex shrink-0 items-center space-x-1 rounded-lg border border-slate-700 bg-slate-800 px-3 text-xs font-semibold text-slate-200 hover:bg-slate-700"
-          >
-            {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-            <span>{copied ? 'Copied' : 'Copy'}</span>
-          </button>
-        </div>
-        <p className="mt-1 text-xs text-slate-400">
-          In {info.label}: Settings → Connect → Webhook. Tick {info.events}.
-          {scope !== GLOBAL && ' Use this exact address: it is how Conduit knows the events belong to this zone.'}
-        </p>
-      </div>
+      <CallbackPanel
+        app={app}
+        scope={scope}
+        status={callback}
+        loading={callbacksLoading}
+        conduitUrl={conduitUrl}
+        dirty={dirty}
+        onStatus={onCallbackStatus}
+        manualUrl={webhook}
+      />
 
       <div className="space-y-3 border-t border-slate-800 pt-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -477,6 +607,42 @@ export const ArrInstances: React.FC<{
   setAdding: (r: AddArrRequest | null) => void;
 }> = ({ config, setConfig, onSave, saving, dirty, adding, setAdding }) => {
   const [copying, setCopying] = useState<ArrApp | null>(null);
+  // Conduit's address as the Arr apps reach it. Defaults to the address this page is open on.
+  const [conduitUrl, setConduitUrl] = useState(() => localStorage.getItem('conduit_callback_url') || window.location.origin);
+  const [callbacks, setCallbacks] = useState<ArrCallbackStatus[]>([]);
+  const [callbacksLoading, setCallbacksLoading] = useState(false);
+  const [callbacksError, setCallbacksError] = useState<string | null>(null);
+
+  const loadCallbacks = async () => {
+    setCallbacksLoading(true);
+    setCallbacksError(null);
+    try {
+      const list = await fetchArrCallbacks();
+      setCallbacks(list);
+      // Until the address is changed here, start from the one the existing webhooks use.
+      if (!localStorage.getItem('conduit_callback_url')) {
+        const existing = list.find((c) => c.webhook_url)?.webhook_url;
+        if (existing) {
+          try {
+            setConduitUrl(new URL(existing).origin);
+          } catch {
+            // Not a URL: keep the default.
+          }
+        }
+      }
+    } catch (e) {
+      setCallbacksError(e instanceof Error ? e.message : String(e));
+    }
+    setCallbacksLoading(false);
+  };
+  // Check once the saved settings match what's on screen (the check uses the saved ones).
+  useEffect(() => {
+    if (!dirty) loadCallbacks();
+  }, [dirty]);
+  const callbackFor = (app: ArrApp, scope: Scope) =>
+    callbacks.find((c) => c.app === app && (c.zone_id || GLOBAL) === scope);
+  const replaceCallback = (next: ArrCallbackStatus) =>
+    setCallbacks((list) => [...list.filter((c) => !(c.app === next.app && (c.zone_id || null) === (next.zone_id || null))), next]);
   const [copyResult, setCopyResult] = useState<Partial<Record<ArrApp, { ok: boolean; text: string }>>>({});
 
   const copyNow = async (app: ArrApp) => {
@@ -523,6 +689,37 @@ export const ArrInstances: React.FC<{
         </div>
       )}
 
+      <div className="space-y-2 rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
+        <div className="flex flex-wrap items-end gap-3">
+          <div className="min-w-[16rem] flex-1">
+            <label htmlFor="conduit-callback-url" className={labelCls}>Conduit's address, as Sonarr, Radarr and Lidarr reach it</label>
+            <input
+              id="conduit-callback-url"
+              value={conduitUrl}
+              onChange={(e) => {
+                setConduitUrl(e.target.value);
+                localStorage.setItem('conduit_callback_url', e.target.value);
+              }}
+              placeholder="https://conduit.example.com"
+              className={`${inputCls} font-mono`}
+            />
+          </div>
+          <button
+            type="button"
+            onClick={loadCallbacks}
+            disabled={callbacksLoading || dirty}
+            className="flex items-center space-x-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+          >
+            <RotateCcw className={`h-3.5 w-3.5 ${callbacksLoading ? 'animate-spin' : ''}`} />
+            <span>Check webhooks again</span>
+          </button>
+        </div>
+        <p className="text-xs text-slate-400">
+          Each instance below shows whether it sends its events to Conduit, and can set that up for you. An HTTPS address only works if the Arr app trusts Conduit's certificate; plain HTTP is fine on a private network or over a VPN.
+        </p>
+        {callbacksError && <p className="text-xs text-rose-400">{callbacksError}</p>}
+      </div>
+
       {ARR_APPS.map((app) => {
         const info = APP_INFO[app];
         const Icon = info.icon;
@@ -547,7 +744,19 @@ export const ArrInstances: React.FC<{
 
             {scopes.length === 0 && <p className="rounded-xl border border-dashed border-slate-700 p-6 text-center text-sm text-slate-500">No {info.label} added yet.</p>}
             {scopes.map((s) => (
-              <InstanceCard key={s} config={config} app={app} scope={s} node={getNode(config, app, s)!} setConfig={setConfig} />
+              <InstanceCard
+                key={s}
+                config={config}
+                app={app}
+                scope={s}
+                node={getNode(config, app, s)!}
+                setConfig={setConfig}
+                callback={callbackFor(app, s)}
+                callbacksLoading={callbacksLoading}
+                conduitUrl={conduitUrl}
+                dirty={dirty}
+                onCallbackStatus={replaceCallback}
+              />
             ))}
 
             {hasReplicas && (

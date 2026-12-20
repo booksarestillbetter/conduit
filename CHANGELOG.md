@@ -9,8 +9,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.1] - 2026-12-20
+
 ### Changed
+- Docs: the README and the in-app Docs (Security) explain HTTPS end to end: serving Conduit over HTTPS, importing your own certificate authority through `/data/ca-certificates/` (what to put there, how to check it worked, and that private keys are skipped), fetchers over HTTPS, and what Sonarr, Radarr and Lidarr need before they can send webhooks to an `https://` address. The Docs' webhook steps now point at **Set it up** in Settings → Arr Stack.
+
+## [0.27.0] - 2026-12-20
+
+### Added
+- Synapse nodes can use **Use HTTPS**: Conduit connects to Synapse's gRPC API over TLS (Synapse 2.3 or newer, with a certificate set). Like the other fetchers it trusts the system certificate store, including CAs added through `/data/ca-certificates/`, and **Check the certificate** can be turned off for a self-signed certificate on your own network. Before, Conduit refused to connect to a Synapse node with TLS on, because Synapse couldn't serve it. The node's token now travels encrypted when HTTPS is on.
+- Tests that each fetcher type really connects over HTTPS: a TLS server with a self-signed certificate is reached when certificate checks are off and refused when they are on (Synapse and Transmission drivers).
+- The Docker image trusts extra CA certificates put in `/data/ca-certificates/` (or `CONDUIT_EXTRA_CA_DIR`), so Conduit can reach Sonarr, Radarr, Plex and fetchers over HTTPS when their certificates come from a home or company CA. Files holding a private key are skipped.
+- Settings → Arr Stack shows, for every Sonarr, Radarr and Lidarr, whether it sends its events to Conduit: **Sending events to Conduit**, **Needs fixing** (with the reason: wrong or missing zone, events switched off, webhook secret missing or different, or more than one webhook), **Not set up**, or **Can't check**. It also shows when Conduit last heard from it. **Set it up** / **Fix it** writes the webhook into that app for you through its API (this Conduit address with the zone, every event on, the secret header when you use one) and updates an existing one rather than adding a second. The app tests the webhook before saving, so if it can't reach Conduit, its own error is shown and nothing changes. **Send a test** runs the app's test. A field at the top sets the address the Arr apps use to reach Conduit; it starts from the address your existing webhooks use. New endpoints: `GET /api/arr/callbacks`, `POST /api/arr/callbacks/setup`, `POST /api/arr/callbacks/test` (admins only).
+- `GET /api/system/overview`: a small health snapshot (torrent counts by state, speeds, each fetcher's status and free space, open circuit breakers, engine problems). The mobile app uses it instead of the live stream.
+- Mobile: a new first screen, **Health**, showing how the platform is doing at a glance: counts of downloading, seeding, active, idle, queued, checking, paused and errored torrents (tap one to see those torrents), a bandwidth chart that loads up to three days of history from the server, open circuit breakers, every fetcher with its free space, and any engine problems. Turtle mode is on its top bar, with a banner while it's on.
+- Mobile: **Search**, the same search as the web app. Shows and movies already in your library are marked; tapping one that isn't opens Sonarr's or Radarr's own add page, like the web app does.
+
+### Changed
+- Mobile: the app no longer uses the live stream, which sends every torrent every second (several megabytes a second on a large install, too much for a phone, so the app showed "offline"). It refreshes the overview every 5 seconds instead, only while it's open, and fetches the torrent list only while that tab is showing.
+- Mobile: after connecting, the app goes straight to the Health screen. The fetcher and Arr steps of the setup wizard are gone; set those up in the web app.
 - The mobile app now builds with Flutter 3.50. Flutter moved its Material widgets into a separate `material_ui` package, so the app depends on it and needs Flutter 3.47 or newer.
+
+### Fixed
+- Replacing an unregistered TV torrent no longer searches the whole show. When Conduit's record of the grab had no episode IDs, it asked Sonarr to search the entire series, and Sonarr grabbed every monitored episode the show was missing, often a dozen old season packs to replace one episode. Now Conduit searches only what the dead release covered: its episodes (from the grab record, or read from the release name and looked up in Sonarr), or its season for a season pack. If it can't tell, it doesn't search and says why in the log. The pipeline's **Search** button follows the same rule. Lidarr replacements likewise search the album only, never the artist's whole discography.
+- Warnings from the fetcher drivers (Synapse, Transmission, qBittorrent, Deluge) now reach the log. The default log filter only covered Conduit itself, so, for example, why a Synapse node couldn't connect (such as an untrusted certificate) was never shown.
+- Web: in the sidebar's Media Stack, the Media Portal link now sits at the top with Media Requests, above the Global and zone groups, instead of at the end under the last zone.
+- Mobile: pairing with a QR code now offers to trust a server's self-signed certificate (only password sign-in did), and no longer reports a certificate problem as "Cannot reach server". Android apps don't use certificate authorities you install yourself, so a home server's certificate needs this step even when the phone's browser trusts it.
+- Mobile: building for Android with Flutter 3.50 (Android Gradle plugin 9.1.1).
 
 ## [0.26.0] - 2026-12-18
 A full review of Conduit (`docs/AUDIT-2026-12-18.md`) turned up data-loss risks, security holes and many smaller bugs. This release fixes them; the audit's section 6 lists every item and what was done.

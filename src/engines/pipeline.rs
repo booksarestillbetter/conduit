@@ -102,20 +102,12 @@ impl<'a> ArrTarget<'a> {
             _ => return None,
         };
         let inst = config.arr_for_zone(app, grab.zone_id.as_deref())?;
+        // Never a whole-series or whole-discography search: a replacement covers only what the
+        // dead release covered. Sonarr's command is worked out in `search` (it may need the API).
         let command = match app {
-            ArrApp::Sonarr => {
-                let ep_ids: Vec<i64> = grab.episode_ids.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
-                if !ep_ids.is_empty() {
-                    Some(json!({ "name": "EpisodeSearch", "episodeIds": ep_ids }))
-                } else {
-                    grab.series_id.map(|id| json!({ "name": "SeriesSearch", "seriesId": id }))
-                }
-            }
+            ArrApp::Sonarr => None,
             ArrApp::Radarr => grab.movie_id.map(|id| json!({ "name": "MoviesSearch", "movieIds": [id] })),
-            ArrApp::Lidarr => grab
-                .album_id
-                .map(|id| json!({ "name": "AlbumSearch", "albumIds": [id] }))
-                .or_else(|| grab.artist_id.map(|id| json!({ "name": "ArtistSearch", "artistId": id }))),
+            ArrApp::Lidarr => grab.album_id.map(|id| json!({ "name": "AlbumSearch", "albumIds": [id] })),
         };
         Some(Self { app_name, base: inst.base_url.trim_end_matches('/').to_string(), api_key: &inst.api_key, api, command })
     }
@@ -148,10 +140,26 @@ impl<'a> ArrTarget<'a> {
         }
     }
 
-    async fn search(&self, client: &reqwest::Client, grab: &ArrGrabRecord) -> bool {
-        let Some(body) = &self.command else { return false };
+    async fn search(&self, client: &reqwest::Client, grab: &ArrGrabRecord, torrent_name: &str) -> bool {
+        let body = if self.app_name == "Sonarr" {
+            match crate::engines::sonarr_search::command_for_grab(client, &self.base, self.api_key, grab, torrent_name).await {
+                Ok(cmd) => cmd,
+                Err(why) => {
+                    info!("Not asking Sonarr to search for a replacement for '{}': {why}", grab.release_title);
+                    return false;
+                }
+            }
+        } else {
+            match &self.command {
+                Some(cmd) => cmd.clone(),
+                None => {
+                    info!("Not asking {} to search for a replacement for '{}': no album or movie is recorded", self.app_name, grab.release_title);
+                    return false;
+                }
+            }
+        };
         let url = format!("{}{}/command", self.base, self.api);
-        match client.post(&url).header("X-Api-Key", self.api_key).json(body).send().await {
+        match client.post(&url).header("X-Api-Key", self.api_key).json(&body).send().await {
             Ok(res) if res.status().is_success() => {
                 info!("Asked {} to search for a replacement for '{}'", self.app_name, grab.release_title);
                 true
@@ -364,7 +372,7 @@ pub async fn run_pipeline_loop(
             // 4. Then search for a replacement, once.
             let mut re_searched = false;
             if let (Some(arr), Some(grab)) = (&arr, &grab) {
-                re_searched = arr.search(&client, grab).await;
+                re_searched = arr.search(&client, grab, &t.name).await;
                 if re_searched {
                     let _ = db.mark_grab_status(&grab.id, "replaced", true);
                 }

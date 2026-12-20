@@ -65,6 +65,29 @@ impl SynapseClient {
         })
     }
 
+    /// Lazily connects to a Synapse daemon over TLS (`https://host:port`). The system CA store
+    /// is trusted; with `verify_certificate` off, any certificate is accepted (self-signed
+    /// certificates on your own network).
+    pub fn connect_lazy_tls(endpoint: impl Into<String>, verify_certificate: bool) -> Result<Self> {
+        let endpoint_str = endpoint.into();
+        let connector = crate::tls::connector(verify_certificate)
+            .map_err(|e| SynapseClientError::InvalidEndpoint(format!("TLS setup failed: {e}")))?;
+        let channel = Endpoint::from_shared(endpoint_str.clone())
+            .map_err(|e| SynapseClientError::InvalidEndpoint(e.to_string()))?
+            .connect_timeout(CONNECT_TIMEOUT)
+            .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
+            .keep_alive_timeout(KEEPALIVE_TIMEOUT)
+            .keep_alive_while_idle(true)
+            .connect_with_connector_lazy(connector);
+
+        let inner = SynapseControlClient::new(channel);
+        Ok(Self {
+            endpoint: endpoint_str,
+            auth_token: None,
+            inner,
+        })
+    }
+
     /// Constructs a SynapseClient from an existing Tonic Channel.
     pub fn from_channel(endpoint: impl Into<String>, channel: Channel) -> Self {
         let endpoint_str = endpoint.into();

@@ -1077,3 +1077,23 @@ async fn ui_bootstrap_needs_a_session_and_has_no_secrets() {
         assert!(!text.contains(secret), "{secret} must not be in the bootstrap: {text}");
     }
 }
+
+#[tokio::test]
+async fn overview_needs_a_session_and_is_small() {
+    let ctx = setup_test_context().await;
+
+    let anon = send_request(&ctx.router, Method::GET, "/api/system/overview", None, None).await;
+    assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
+
+    let resp = send_request(&ctx.router, Method::GET, "/api/system/overview", Some(&ctx.admin_token), None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = response_json(resp).await;
+    for key in ["overall_status", "counts", "nodes", "circuit_breakers", "engine_problems", "min_free_space_bytes"] {
+        assert!(body.get(key).is_some(), "missing {key}: {body}");
+    }
+    for key in ["total", "downloading", "seeding", "active", "idle", "queued", "checking", "paused", "errors"] {
+        assert!(body["counts"].get(key).is_some(), "missing counts.{key}: {body}");
+    }
+    // No torrent list: the point of this endpoint is to stay small.
+    assert!(body.get("torrents").is_none());
+}

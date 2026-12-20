@@ -1,4 +1,5 @@
 // src/api/mod.rs
+pub mod arr_callback_routes;
 pub mod arr_routes;
 pub mod auth_routes;
 pub mod integration_routes;
@@ -115,6 +116,9 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/api/webhooks/lidarr", post(arr_routes::lidarr_inbound))
         .route("/webhook/lidarr", post(arr_routes::lidarr_inbound))
         .route("/api/arr/test-connection", post(arr_routes::test_arr_connection))
+        .route("/api/arr/callbacks", get(arr_callback_routes::get_callbacks))
+        .route("/api/arr/callbacks/setup", post(arr_callback_routes::setup_callback))
+        .route("/api/arr/callbacks/test", post(arr_callback_routes::test_callback))
         .route("/api/arr/sync-now", post(arr_routes::trigger_arr_sync_now))
         .route("/api/arr/stats", get(arr_routes::get_arr_stats))
         .route("/api/arr/grabs", get(arr_routes::list_grabs))
@@ -185,6 +189,7 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/api/system/circuit-breakers/{host}/trip", post(metrics_routes::force_trip_circuit_breaker))
         .route("/api/system/circuit-breakers/{host}/reset", post(metrics_routes::force_reset_circuit_breaker))
         .route("/api/system/engines", get(metrics_routes::get_engine_health))
+        .route("/api/system/overview", get(metrics_routes::get_overview))
         .route("/api/system/crash-log", get(metrics_routes::get_crash_log))
         .route("/api/system/hardlinks", get(metrics_routes::get_hardlink_health))
         .route("/api/system/hardlinks/scan", post(metrics_routes::scan_hardlinks_now))

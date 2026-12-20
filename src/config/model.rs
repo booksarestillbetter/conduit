@@ -1289,11 +1289,6 @@ impl AppConfig {
         if let Err(e) = crate::engines::file_sync::validate_copy_command(&self.queue_routing.post_cmd, &["cp", "ln", "rsync", "mv"]) {
             problems.push(format!("Queue routing copy command: {e}"));
         }
-        for (name, node) in &self.nodes {
-            if node.enabled && node.use_ssl && matches!(node.client_type, crate::config::RetrieverClientType::Synapse) {
-                problems.push(format!("Node '{name}': Synapse doesn't support TLS yet, so turn TLS off for it."));
-            }
-        }
         let secret = self.system.jwt_secret.trim();
         if secret.is_empty() || secret == SECRET_MASK {
             problems.push("The sign-in secret (system.jwt_secret) is missing.".to_string());

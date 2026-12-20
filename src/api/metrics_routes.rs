@@ -436,3 +436,172 @@ pub async fn scan_hardlinks_now(
 fn prom_label(v: &str) -> String {
     v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }
+
+/// Torrent counts by what they are doing right now.
+#[derive(Debug, Default, Serialize, ToSchema)]
+pub struct OverviewCounts {
+    pub total: usize,
+    pub downloading: usize,
+    pub seeding: usize,
+    /// Moving data right now (download or upload above zero).
+    pub active: usize,
+    /// Downloading or seeding but with no data moving.
+    pub idle: usize,
+    pub queued: usize,
+    pub checking: usize,
+    pub paused: usize,
+    pub errors: usize,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct OverviewNode {
+    pub name: String,
+    pub client_type: String,
+    pub connected: bool,
+    pub latency_ms: u64,
+    pub free_space_bytes: i64,
+    /// Free space is below the space manager's minimum, so it will start purging.
+    pub low_space: bool,
+    pub torrents: usize,
+    pub errors: usize,
+    pub rate_download: i64,
+    pub rate_upload: i64,
+    pub alt_speed_enabled: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct OverviewTracker {
+    pub host: String,
+    /// `tripped`, `half_open_canary` or `recovering`.
+    pub state: String,
+    pub total_torrents: usize,
+    pub error_torrents: usize,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct OverviewEngine {
+    pub name: String,
+    pub state: crate::engines::registry::EngineState,
+    pub last_error: Option<String>,
+}
+
+/// One small snapshot of the platform's health, for the mobile app's first screen.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PlatformOverview {
+    /// From the cluster health check: `healthy`, `degraded` or `critical`.
+    pub overall_status: String,
+    pub counts: OverviewCounts,
+    pub total_download_speed: i64,
+    pub total_upload_speed: i64,
+    pub total_size_bytes: i64,
+    pub alt_speed_enabled: bool,
+    /// The space manager's minimum free space per fetcher, in bytes.
+    pub min_free_space_bytes: i64,
+    pub nodes: Vec<OverviewNode>,
+    pub total_trackers: usize,
+    /// Trackers whose circuit breaker is open or testing recovery.
+    pub circuit_breakers: Vec<OverviewTracker>,
+    pub engines_total: usize,
+    /// Engines that are not running normally (degraded or crashed).
+    pub engine_problems: Vec<OverviewEngine>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/system/overview",
+    tag = "Metrics",
+    summary = "Small platform health snapshot",
+    description = "Torrent counts by state, speeds, fetcher status and free space, open circuit breakers and engine problems, in one small response. Made for the mobile app, which can't take the full live torrent stream.",
+    responses(
+        (status = 200, description = "Platform health snapshot", body = PlatformOverview)
+    )
+)]
+pub async fn get_overview(_auth: RequireRead, State(state): State<AppState>) -> Result<Json<PlatformOverview>, StatusCode> {
+    use fetcher_core::models::TorrentStatus as S;
+
+    let stats = state.fetcher_pool.get_aggregate_stats();
+    let health = state.fetcher_pool.get_system_health();
+    let config = state.config.get().await;
+    let min_free_space_bytes = (config.space_manager.global_min_space_gb as i64).saturating_mul(1024 * 1024 * 1024);
+
+    let mut counts = OverviewCounts::default();
+    for t in state.fetcher_pool.get_torrents(None, None, None) {
+        counts.total += 1;
+        let moving = t.rate_download > 0 || t.rate_upload > 0;
+        if moving {
+            counts.active += 1;
+        }
+        if t.status == S::Error || t.error > 0 {
+            counts.errors += 1;
+        }
+        match t.status {
+            S::Downloading => {
+                counts.downloading += 1;
+                if !moving { counts.idle += 1; }
+            }
+            S::Seeding | S::Idle => {
+                counts.seeding += 1;
+                if !moving { counts.idle += 1; }
+            }
+            S::Queued | S::QueuedSeed | S::CheckWait => counts.queued += 1,
+            S::Checking => counts.checking += 1,
+            S::Stopped => counts.paused += 1,
+            _ => {}
+        }
+    }
+
+    let nodes = stats
+        .nodes
+        .iter()
+        .map(|n| OverviewNode {
+            name: n.node.clone(),
+            client_type: serde_json::to_value(n.client_type)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default(),
+            connected: n.connected,
+            latency_ms: n.latency_ms,
+            free_space_bytes: n.free_space_bytes,
+            low_space: n.connected && min_free_space_bytes > 0 && n.free_space_bytes < min_free_space_bytes,
+            torrents: n.total_torrents,
+            errors: n.error_torrents,
+            rate_download: n.rate_download,
+            rate_upload: n.rate_upload,
+            alt_speed_enabled: n.alt_speed_enabled,
+        })
+        .collect::<Vec<_>>();
+
+    let circuit_breakers = health
+        .trackers
+        .iter()
+        .filter(|t| t.is_circuit_broken)
+        .map(|t| OverviewTracker {
+            host: t.host.clone(),
+            state: t.cb_state.clone().unwrap_or_else(|| "tripped".to_string()),
+            total_torrents: t.total_torrents,
+            error_torrents: t.error_torrents,
+        })
+        .collect();
+
+    let engines = crate::engines::registry::snapshot(&state.engine_registry);
+    let engine_problems = engines
+        .iter()
+        .filter(|e| matches!(e.state, crate::engines::registry::EngineState::Degraded | crate::engines::registry::EngineState::Crashed))
+        .map(|e| OverviewEngine { name: e.name.clone(), state: e.state, last_error: e.last_error.clone() })
+        .collect();
+
+    Ok(Json(PlatformOverview {
+        overall_status: health.overall_status,
+        counts,
+        total_download_speed: stats.total_download_speed,
+        total_upload_speed: stats.total_upload_speed,
+        total_size_bytes: stats.total_size_bytes,
+        alt_speed_enabled: nodes.iter().any(|n| n.alt_speed_enabled),
+        min_free_space_bytes,
+        nodes,
+        total_trackers: health.total_trackers,
+        circuit_breakers,
+        engines_total: engines.len(),
+        engine_problems,
+    }))
+}

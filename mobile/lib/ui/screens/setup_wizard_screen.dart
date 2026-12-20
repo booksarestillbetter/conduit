@@ -1,10 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 import '../../core/constants/app_colors.dart';
-import '../../core/models/node.dart';
-import '../../core/network/api_client.dart';
 import '../../core/network/cert_pins.dart';
-import '../../core/utils/formatters.dart';
+import '../widgets/trust_certificate_dialog.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/nodes_provider.dart';
 import '../../providers/torrents_provider.dart';
@@ -23,7 +21,7 @@ class SetupWizardScreen extends StatefulWidget {
 class _SetupWizardScreenState extends State<SetupWizardScreen> {
   final PageController _pageController = PageController();
   int _currentStep = 0;
-  final int _totalSteps = 5;
+  final int _totalSteps = 2;
 
   // Step 1: Connect form controllers
   final _serverController = TextEditingController(text: 'https://conduit.example.com');
@@ -33,26 +31,6 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
   bool _showManualForm = false;
   bool _isConnecting = false;
   String? _connectError;
-
-  // Step 2: Discovered nodes
-  List<TransmissionNode> _discoveredNodes = [];
-  bool _isLoadingNodes = false;
-
-  // Step 3: Discovered settings / Arr services
-  Map<String, dynamic> _discoveredSettings = {};
-  bool _isLoadingSettings = false;
-
-  @override
-  void initState() {
-    super.initState();
-    // If already authenticated (e.g. re-running wizard), prefetch nodes & settings
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      final auth = context.read<AuthProvider>();
-      if (auth.isAuthenticated) {
-        _fetchDiscoveryData();
-      }
-    });
-  }
 
   @override
   void dispose() {
@@ -82,30 +60,6 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
     }
   }
 
-  Future<void> _fetchDiscoveryData() async {
-    setState(() {
-      _isLoadingNodes = true;
-      _isLoadingSettings = true;
-    });
-
-    try {
-      final nodes = await ApiClient.getNodes();
-      if (mounted) setState(() => _discoveredNodes = nodes);
-    } catch (_) {}
-
-    try {
-      final settings = await ApiClient.getSettings();
-      if (mounted) setState(() => _discoveredSettings = settings);
-    } catch (_) {}
-
-    if (mounted) {
-      setState(() {
-        _isLoadingNodes = false;
-        _isLoadingSettings = false;
-      });
-    }
-  }
-
   Future<void> _startQrPairing() async {
     final result = await Navigator.push<Map<String, String>>(
       context,
@@ -127,21 +81,31 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
         _connectError = null;
       });
 
-      final auth = context.read<AuthProvider>();
-      final success = await auth.pairWithQr(
-        serverUrl: serverUrl,
-        pairCode: pairCode,
-      );
+      await _pair(serverUrl, pairCode);
+    }
+  }
 
-      if (mounted) {
-        setState(() => _isConnecting = false);
-        if (success) {
-          await _fetchDiscoveryData();
-          _nextPage();
-        } else {
-          setState(() => _connectError = auth.errorMessage ?? 'Pairing failed. Please check QR code.');
-        }
-      }
+  Future<void> _pair(String serverUrl, String pairCode, {bool askedToTrust = false}) async {
+    final auth = context.read<AuthProvider>();
+    final success = await auth.pairWithQr(
+      serverUrl: serverUrl,
+      pairCode: pairCode,
+    );
+
+    if (!mounted) return;
+    if (success) {
+      setState(() => _isConnecting = false);
+      await _finishSetup();
+    } else if (!askedToTrust &&
+        CertPins.looksLikeCertError(auth.errorMessage ?? '') &&
+        await _offerToTrust(serverUrl)) {
+      // The TLS handshake failed before the request was sent, so the pairing code is still unused.
+      await _pair(serverUrl, pairCode, askedToTrust: true);
+    } else {
+      setState(() {
+        _isConnecting = false;
+        _connectError = auth.errorMessage ?? 'Pairing failed. Please check QR code.';
+      });
     }
   }
 
@@ -172,8 +136,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
     if (mounted) {
       setState(() => _isConnecting = false);
       if (success) {
-        await _fetchDiscoveryData();
-        _nextPage();
+        await _finishSetup();
       } else if (CertPins.looksLikeCertError(auth.errorMessage ?? '') && await _offerToTrust(server)) {
         await _submitManualLogin();
       } else {
@@ -182,37 +145,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
     }
   }
 
-  /// The server's certificate isn't one the phone trusts (usually a home server's self-signed
-  /// one). Show its fingerprint and let the user decide whether to trust it for this server.
-  Future<bool> _offerToTrust(String server) async {
-    final uri = Uri.tryParse(server);
-    if (uri == null || uri.scheme != 'https' || uri.host.isEmpty) return false;
-    final port = uri.hasPort ? uri.port : 443;
-    final cert = await CertPins.fetchUntrusted(uri.host, port);
-    if (cert == null || !mounted) return false;
-    final fp = CertPins.fingerprint(cert);
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Trust this certificate?'),
-        content: SingleChildScrollView(
-          child: Text(
-            '${uri.host}:$port uses a certificate this phone doesn\'t recognise, which is normal '
-            'for a self-signed home server.\n\nOnly trust it if this fingerprint matches the one '
-            'of your server\'s certificate (openssl x509 -noout -fingerprint -sha256 -in cert.pem):\n\nSHA-256\n$fp\n\n'
-            'Issued to: ${cert.subject}',
-          ),
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-          TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Trust')),
-        ],
-      ),
-    );
-    if (ok != true) return false;
-    await CertPins.trust(uri.host, port, fp);
-    return true;
-  }
+  Future<bool> _offerToTrust(String server) => offerToTrustCertificate(context, server);
 
   Future<void> _finishSetup() async {
     final auth = context.read<AuthProvider>();
@@ -255,7 +188,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                   )
                 : null),
         title: Text(
-          'Setup Wizard (${_currentStep + 1}/$_totalSteps)',
+          'Connect to Conduit (${_currentStep + 1}/$_totalSteps)',
           style: const TextStyle(fontSize: 14, color: ConduitColors.textMuted),
         ),
         actions: [
@@ -298,9 +231,6 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                 children: [
                   _buildStep0Welcome(),
                   _buildStep1Connect(auth),
-                  _buildStep2Nodes(),
-                  _buildStep3Pipeline(),
-                  _buildStep4Finished(auth),
                 ],
               ),
             ),
@@ -446,11 +376,8 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
               width: double.infinity,
               height: 48,
               child: ElevatedButton(
-                onPressed: () {
-                  _fetchDiscoveryData();
-                  _nextPage();
-                },
-                child: const Text('Continue to Nodes Setup'),
+                onPressed: _finishSetup,
+                child: const Text('Continue'),
               ),
             ),
             const SizedBox(height: 12),
@@ -600,317 +527,6 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
           ),
         ],
       ],
-    );
-  }
-
-  // --- Step 2: Fetchers (Skippable) ---
-  Widget _buildStep2Nodes() {
-    return Padding(
-      padding: const EdgeInsets.all(24),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Text(
-            'Fetchers',
-            style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: ConduitColors.textPrimary),
-          ),
-          const SizedBox(height: 6),
-          const Text(
-            'Conduit pools multiple retriever daemons (Transmission, qBittorrent, Deluge) into a unified cluster. Review your discovered nodes below.',
-            style: TextStyle(color: ConduitColors.textSecondary, fontSize: 13, height: 1.4),
-          ),
-          const SizedBox(height: 16),
-
-          Expanded(
-            child: _isLoadingNodes
-                ? const Center(child: CircularProgressIndicator(color: ConduitColors.brandLight))
-                : _discoveredNodes.isEmpty
-                    ? Center(
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            const Icon(Icons.dns_outlined, size: 48, color: ConduitColors.textMuted),
-                            const SizedBox(height: 12),
-                            const Text('No fetchers found yet', style: TextStyle(color: ConduitColors.textSecondary)),
-                            const SizedBox(height: 6),
-                            const Padding(
-                              padding: EdgeInsets.symmetric(horizontal: 24),
-                              child: Text(
-                                'You can add Transmission, qBittorrent, or Deluge nodes anytime via the Web UI Settings panel.',
-                                textAlign: TextAlign.center,
-                                style: TextStyle(color: ConduitColors.textMuted, fontSize: 12),
-                              ),
-                            ),
-                            const SizedBox(height: 16),
-                            ElevatedButton.icon(
-                              onPressed: _fetchDiscoveryData,
-                              icon: const Icon(Icons.refresh, size: 16),
-                              label: const Text('Re-check Nodes'),
-                            ),
-                          ],
-                        ),
-                      )
-                    : ListView.builder(
-                        itemCount: _discoveredNodes.length,
-                        itemBuilder: (context, index) {
-                          final n = _discoveredNodes[index];
-                          return Card(
-                            margin: const EdgeInsets.only(bottom: 10),
-                            color: ConduitColors.card,
-                            child: ListTile(
-                              leading: Container(
-                                width: 10,
-                                height: 10,
-                                decoration: BoxDecoration(
-                                  color: n.online ? ConduitColors.success : ConduitColors.error,
-                                  shape: BoxShape.circle,
-                                ),
-                              ),
-                              title: Row(
-                                children: [
-                                  Text(n.name, style: const TextStyle(fontWeight: FontWeight.bold, color: ConduitColors.textPrimary)),
-                                  const SizedBox(width: 8),
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
-                                    decoration: BoxDecoration(
-                                      color: ConduitColors.brandLight.withValues(alpha: 0.15),
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    child: Text(
-                                      n.clientDisplayName,
-                                      style: const TextStyle(color: ConduitColors.brandLight, fontSize: 9.5, fontWeight: FontWeight.bold),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              subtitle: Text(
-                                'Free: ${Formatters.formatBytes(n.freeSpaceBytes)} • Swarms: ${n.torrentCount}',
-                                style: const TextStyle(fontSize: 11, color: ConduitColors.textMuted),
-                              ),
-                              trailing: Text(
-                                '${n.rpcLatencyMs}ms',
-                                style: const TextStyle(fontFamily: 'monospace', fontSize: 11, color: ConduitColors.textMuted),
-                              ),
-                            ),
-                          );
-                        },
-                      ),
-          ),
-
-          const SizedBox(height: 16),
-          Row(
-            children: [
-              Expanded(
-                child: OutlinedButton(
-                  onPressed: _nextPage,
-                  child: const Text('Skip for Now'),
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: ElevatedButton(
-                  onPressed: _nextPage,
-                  child: const Text('Continue'),
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  // --- Step 3: Media Pipeline & Arr Stack (Skippable) ---
-  Widget _buildStep3Pipeline() {
-    final hasSonarr = _discoveredSettings['sonarr']?['enabled'] == true;
-    final hasRadarr = _discoveredSettings['radarr']?['enabled'] == true;
-    final hasLidarr = _discoveredSettings['lidarr']?['enabled'] == true;
-
-    return Padding(
-      padding: const EdgeInsets.all(24),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Text(
-            'Media Pipeline & Arr Stack',
-            style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: ConduitColors.textPrimary),
-          ),
-          const SizedBox(height: 6),
-          const Text(
-            'Conduit listens for Sonarr, Radarr, and Lidarr media grabs, tracks download progression, and archives deletion events.',
-            style: TextStyle(color: ConduitColors.textSecondary, fontSize: 13, height: 1.4),
-          ),
-          const SizedBox(height: 20),
-
-          Expanded(
-            child: _isLoadingSettings
-                ? const Center(child: CircularProgressIndicator(color: ConduitColors.brandLight))
-                : ListView(
-                    children: [
-                      _buildServiceCard('Sonarr (TV)', hasSonarr, Icons.tv, ConduitColors.brandSecondary),
-                      const SizedBox(height: 10),
-                      _buildServiceCard('Radarr (Movies)', hasRadarr, Icons.movie, ConduitColors.brandLight),
-                      const SizedBox(height: 10),
-                      _buildServiceCard('Lidarr (Music)', hasLidarr, Icons.music_note, ConduitColors.purpleLight),
-                      const SizedBox(height: 20),
-                Container(
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: ConduitColors.card,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: ConduitColors.border),
-                  ),
-                  child: const Row(
-                    children: [
-                      Icon(Icons.info_outline, color: ConduitColors.brandLight, size: 20),
-                      SizedBox(width: 12),
-                      Expanded(
-                        child: Text(
-                          'Webhooks configured in your Arr apps will feed into Conduit\'s Living Pipeline & Ghost Archive automatically.',
-                          style: TextStyle(fontSize: 12, color: ConduitColors.textSecondary),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-
-          const SizedBox(height: 16),
-          Row(
-            children: [
-              Expanded(
-                child: OutlinedButton(
-                  onPressed: _nextPage,
-                  child: const Text('Skip for Now'),
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: ElevatedButton(
-                  onPressed: _nextPage,
-                  child: const Text('Continue'),
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildServiceCard(String title, bool enabled, IconData icon, Color color) {
-    return Card(
-      color: ConduitColors.card,
-      child: ListTile(
-        leading: Container(
-          padding: const EdgeInsets.all(8),
-          decoration: BoxDecoration(
-            color: color.withValues(alpha: 0.15),
-            borderRadius: BorderRadius.circular(8),
-          ),
-          child: Icon(icon, color: color, size: 20),
-        ),
-        title: Text(title, style: const TextStyle(fontWeight: FontWeight.bold, color: ConduitColors.textPrimary, fontSize: 14)),
-        trailing: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-          decoration: BoxDecoration(
-            color: enabled ? ConduitColors.successBg : ConduitColors.surface,
-            borderRadius: BorderRadius.circular(6),
-            border: Border.all(color: enabled ? ConduitColors.success : ConduitColors.border),
-          ),
-          child: Text(
-            enabled ? 'CONNECTED' : 'STANDBY',
-            style: TextStyle(
-              fontSize: 10,
-              fontWeight: FontWeight.bold,
-              color: enabled ? ConduitColors.successLight : ConduitColors.textMuted,
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  // --- Step 4: Finished ---
-  Widget _buildStep4Finished(AuthProvider auth) {
-    return Padding(
-      padding: const EdgeInsets.all(28),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          const Spacer(),
-          Container(
-            padding: const EdgeInsets.all(20),
-            decoration: BoxDecoration(
-              color: ConduitColors.success.withValues(alpha: 0.15),
-              shape: BoxShape.circle,
-            ),
-            child: const Icon(Icons.rocket_launch, size: 56, color: ConduitColors.brandLight),
-          ),
-          const SizedBox(height: 20),
-          const Text(
-            'You\'re All Set!',
-            style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold, color: ConduitColors.textPrimary),
-          ),
-          const SizedBox(height: 8),
-          const Text(
-            'Conduit Mobile is configured and ready to monitor your cluster swarms.',
-            textAlign: TextAlign.center,
-            style: TextStyle(color: ConduitColors.textSecondary, fontSize: 13),
-          ),
-          const SizedBox(height: 24),
-
-          // Summary Card
-          Container(
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              color: ConduitColors.card,
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(color: ConduitColors.border),
-            ),
-            child: Column(
-              children: [
-                _buildSummaryRow('Server', auth.serverUrl ?? 'Connected'),
-                _buildSummaryRow('User', auth.username ?? 'Default'),
-                _buildSummaryRow('Nodes', '${_discoveredNodes.length} Detected'),
-              ],
-            ),
-          ),
-
-          const Spacer(),
-          SizedBox(
-            width: double.infinity,
-            height: 50,
-            child: ElevatedButton(
-              onPressed: _finishSetup,
-              style: ElevatedButton.styleFrom(
-                backgroundColor: ConduitColors.brandLight,
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-              ),
-              child: const Text(
-                'Launch Conduit',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-              ),
-            ),
-          ),
-          const SizedBox(height: 16),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildSummaryRow(String label, String value) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Text(label, style: const TextStyle(color: ConduitColors.textMuted, fontSize: 12)),
-          Text(value, style: const TextStyle(color: ConduitColors.textPrimary, fontSize: 12, fontWeight: FontWeight.bold)),
-        ],
-      ),
     );
   }
 }

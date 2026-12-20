@@ -247,7 +247,13 @@ class Torrent {
   }
 
   bool get isDownloading => status == 'downloading' || status == 'download_wait';
-  bool get isSeeding => status == 'seeding' || status == 'seed_wait';
+  bool get isSeeding => status == 'seeding' || status == 'seed_wait' || status == 'idle';
+  bool get isQueued => status == 'queued' || status == 'queuedseed' || status == 'checkwait';
+  bool get isChecking => status == 'checking';
+  /// Moving data right now.
+  bool get isActive => rateDownload > 0 || rateUpload > 0;
+  /// Downloading or seeding, but nothing is moving.
+  bool get isIdle => (isDownloading || isSeeding) && !isActive;
   bool get isPaused => status == 'stopped' || status == 'paused';
   bool get hasError => (errorString != null && errorString!.isNotEmpty) || status == 'error';
   // A magnet link with no metadata yet has size 0; that isn't "complete".

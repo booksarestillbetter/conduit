@@ -3,6 +3,7 @@ pub mod client;
 pub mod error;
 pub mod live_cache;
 pub mod proto;
+pub mod tls;
 pub mod tracker_cache;
 
 pub use client::SynapseClient as SdkClient;
@@ -35,34 +36,28 @@ pub struct SynapseClient {
 
 impl SynapseClient {
     pub fn new(config: FetcherNodeConfig) -> Self {
-        // Synapse's gRPC server has no TLS yet. Connecting in the clear when TLS was asked for
-        // would send the node's token unprotected, so the node stays offline instead.
-        if config.use_ssl {
+        // With "Use HTTPS" on, connect over TLS (Synapse 2.3+ serves gRPC over TLS when given a
+        // certificate). The system store is trusted, so a home CA added to it works.
+        let scheme = if config.use_ssl { "https" } else { "http" };
+        let uri = format!("{scheme}://{}:{}", fetcher_core::url_host(&config.host), config.port);
+        let connected = if config.use_ssl {
+            SdkClient::connect_lazy_tls(&uri, config.verify_tls)
+        } else {
+            SdkClient::connect_lazy(&uri)
+        };
+        let mut client = connected.unwrap_or_else(|e| {
             tracing::error!(
-                "Synapse node '{}' has TLS turned on, but Synapse doesn't support TLS yet. Conduit \
-                 won't connect (that would send its token unencrypted). Turn TLS off for this node, \
-                 or put it behind a TLS proxy on a trusted network.",
-                config.name
-            );
-        }
-
-        let uri = format!("http://{}:{}", fetcher_core::url_host(&config.host), config.port);
-        let target = if config.use_ssl { "http://127.0.0.1:1".to_string() } else { uri.clone() };
-        let mut client = SdkClient::connect_lazy(&target).unwrap_or_else(|e| {
-            tracing::error!(
-                "Synapse node '{}' has an invalid host/port ({}: {}); this node will fail to \
-                 connect until its config is fixed: {e}",
+                "Synapse node '{}' can't be set up for {} ({}); this node will fail to connect \
+                 until its config is fixed: {e}",
                 config.name,
                 uri,
-                e
+                if config.use_ssl { "check the host, port and TLS settings" } else { "check the host and port" },
             );
             SdkClient::connect_lazy("http://127.0.0.1:1").expect("fallback endpoint is valid")
         });
 
-        if !config.use_ssl {
-            if let Some(token) = config.password.as_deref().filter(|p| !p.is_empty()) {
-                client = client.with_auth_token(token);
-            }
+        if let Some(token) = config.password.as_deref().filter(|p| !p.is_empty()) {
+            client = client.with_auth_token(token);
         }
 
         let cache = SynapseLiveCache::spawn(client.clone());

@@ -1,6 +1,7 @@
 import 'dart:math';
 import 'package:material_ui/material_ui.dart';
 import 'package:fl_chart/fl_chart.dart';
+import 'package:intl/intl.dart';
 import '../../core/constants/app_colors.dart';
 import '../../core/models/cluster_stats.dart';
 import '../../core/utils/formatters.dart';
@@ -22,7 +23,7 @@ class BandwidthChart extends StatelessWidget {
         height: height,
         alignment: Alignment.center,
         child: const Text(
-          'Waiting for live bandwidth telemetry...',
+          'No bandwidth readings yet',
           style: TextStyle(color: ConduitColors.textMuted, fontSize: 12),
         ),
       );
@@ -31,13 +32,20 @@ class BandwidthChart extends StatelessWidget {
     final dlSpots = <FlSpot>[];
     final ulSpots = <FlSpot>[];
 
+    // X is minutes since the first reading, so server history (one point a minute) and live
+    // readings (every few seconds) sit at their real times.
+    final start = points.first.timestamp;
+    double xOf(DateTime t) => t.difference(start).inMilliseconds / 60000.0;
     var maxSpeed = 1024.0 * 1024.0; // Min 1 MB/s ceiling
-    for (int i = 0; i < points.length; i++) {
-      final p = points[i];
-      dlSpots.add(FlSpot(i.toDouble(), p.downloadSpeed.toDouble()));
-      ulSpots.add(FlSpot(i.toDouble(), p.uploadSpeed.toDouble()));
+    for (final p in points) {
+      final x = xOf(p.timestamp);
+      dlSpots.add(FlSpot(x, p.downloadSpeed.toDouble()));
+      ulSpots.add(FlSpot(x, p.uploadSpeed.toDouble()));
       maxSpeed = max(maxSpeed, max(p.downloadSpeed.toDouble(), p.uploadSpeed.toDouble()));
     }
+    final maxX = max(xOf(points.last.timestamp), 1.0);
+    final spanMinutes = maxX;
+    final timeFormat = spanMinutes > 24 * 60 ? DateFormat('EEE HH:mm') : DateFormat('HH:mm');
 
     // Add 15% headroom
     final maxY = maxSpeed * 1.15;
@@ -47,7 +55,7 @@ class BandwidthChart extends StatelessWidget {
       child: LineChart(
         LineChartData(
           minX: 0,
-          maxX: max((points.length - 1).toDouble(), 1.0),
+          maxX: maxX,
           minY: 0,
           maxY: maxY,
           gridData: FlGridData(
@@ -83,28 +91,33 @@ class BandwidthChart extends StatelessWidget {
                 },
               ),
             ),
-            bottomTitles: const AxisTitles(sideTitles: SideTitles(showTitles: false)),
+            bottomTitles: AxisTitles(
+              sideTitles: SideTitles(
+                showTitles: true,
+                reservedSize: 18,
+                interval: maxX / 3,
+                getTitlesWidget: (value, meta) {
+                  if (value == meta.max && value != 0) return const SizedBox.shrink();
+                  final t = start.add(Duration(milliseconds: (value * 60000).round()));
+                  return Text(
+                    timeFormat.format(t),
+                    style: const TextStyle(color: ConduitColors.textMuted, fontSize: 9, fontFamily: 'monospace'),
+                  );
+                },
+              ),
+            ),
           ),
           borderData: FlBorderData(show: false),
           lineTouchData: LineTouchData(
             touchTooltipData: LineTouchTooltipData(
               getTooltipItems: (touchedSpots) {
                 if (touchedSpots.isEmpty) return [];
-                final spotIdx = touchedSpots.first.spotIndex;
-                final point = spotIdx >= 0 && spotIdx < points.length ? points[spotIdx] : null;
+                final when = start.add(Duration(milliseconds: (touchedSpots.first.x * 60000).round()));
 
                 return touchedSpots.map((spot) {
                   final isDl = spot.barIndex == 0;
-                  var text = '${isDl ? "DL: " : "UL: "}${Formatters.formatSpeed(spot.y.toInt())}';
-
-                  // If this is the last spot line and we have top contributors, append them
-                  if (spot.barIndex == 1 && point != null && point.topTorrents.isNotEmpty) {
-                    final top = point.topTorrents.take(3).map((t) {
-                      final speedStr = t.downloadSpeed > 0 ? "↓${Formatters.formatSpeed(t.downloadSpeed)}" : "↑${Formatters.formatSpeed(t.uploadSpeed)}";
-                      return '\n• ${t.name.length > 18 ? "${t.name.substring(0, 16)}..." : t.name} ($speedStr)';
-                    }).join();
-                    text += '\nActive Swarms:$top';
-                  }
+                  var text = '${isDl ? "↓ " : "↑ "}${Formatters.formatSpeed(spot.y.toInt())}';
+                  if (isDl) text = '${timeFormat.format(when)}\n$text';
 
                   return LineTooltipItem(
                     text,

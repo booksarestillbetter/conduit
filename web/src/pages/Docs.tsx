@@ -184,6 +184,9 @@ export const Docs: React.FC = () => {
 
             <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-4">
               <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">Step 2: Add Webhook in Sonarr / Radarr</h3>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                Quickest way: add the instance (Step 3), then click <strong className="text-brand-400">Set it up</strong> next to it in <strong className="text-brand-400">Settings &rarr; Arr Stack</strong>. Conduit writes the webhook into the app for you and shows whether events are arriving. To do it by hand:
+              </p>
               <ol className="list-decimal list-inside space-y-2 text-xs text-slate-300 leading-relaxed">
                 <li>In Sonarr or Radarr, go to <strong className="text-slate-100">Settings &rarr; Connect</strong>.</li>
                 <li>Click the <strong className="text-slate-100">+ (Add)</strong> button and select <strong className="text-slate-100">Webhook</strong>.</li>
@@ -415,6 +418,17 @@ export const Docs: React.FC = () => {
                 <li><strong className="text-emerald-400">Encrypted Vault Exports:</strong> Configuration backups are encrypted using Argon2id key derivation + AES-256-GCM.</li>
                 <li><strong className="text-emerald-400">Live Database Rekeying:</strong> Rotate your database passphrase at any time from <strong className="text-brand-400">Conduit Settings &rarr; Vault & Backup</strong>.</li>
                 <li><strong className="text-emerald-400">Scoped API Tokens:</strong> Generate granular tokens (<code className="text-slate-200">cnd_...</code>) with specific permissions for automation.</li>
+              </ul>
+            </div>
+
+            <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-4">
+              <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">HTTPS &amp; Your Own Certificate Authority</h3>
+              <ul className="list-disc list-inside space-y-2 text-xs text-slate-300 leading-relaxed">
+                <li><strong className="text-emerald-400">Serving Conduit over HTTPS:</strong> put a certificate and its key in <code className="text-slate-200">/data/ssl/</code> (e.g. <code className="text-slate-200">fullchain.pem</code> and <code className="text-slate-200">privkey.pem</code>) or set <code className="text-slate-200">CONDUIT_SSL_CERT</code> / <code className="text-slate-200">CONDUIT_SSL_KEY</code>. The container serves HTTPS on port 443 (<code className="text-slate-200">CONDUIT_HTTPS_PORT</code>).</li>
+                <li><strong className="text-emerald-400">Importing a home or company CA:</strong> if an Arr app, Plex or a fetcher uses a certificate from your own CA, Conduit refuses it (<code className="text-slate-200">UnknownIssuer</code>) until it trusts that CA. Copy the CA's <em>public</em> certificate (PEM) into <code className="text-slate-200">/data/ca-certificates/</code> and restart the container. The log then says <code className="text-slate-200">[CONDUIT-CA] Trusting 1 extra CA certificate file(s)</code>, and every outbound connection accepts certificates from that CA. Change the folder with <code className="text-slate-200">CONDUIT_EXTRA_CA_DIR</code>.</li>
+                <li><strong className="text-emerald-400">Never the private key:</strong> files that contain a private key are skipped. The trusted set is rebuilt on every start, so removing a file and restarting stops trusting it.</li>
+                <li><strong className="text-emerald-400">Fetchers over HTTPS:</strong> each fetcher has <strong className="text-brand-400">Use HTTPS</strong> and <strong className="text-brand-400">Check the certificate</strong> in Settings &rarr; Fetchers. Keep the check on for certificates from a public or imported CA. Synapse needs version 2.3 or newer with a certificate set.</li>
+                <li><strong className="text-emerald-400">Webhooks to Conduit over HTTPS:</strong> Sonarr, Radarr and Lidarr must trust your CA too before they can call an <code className="text-slate-200">https://</code> webhook address. Add the CA to their containers, then use <strong className="text-brand-400">Switch to https://…</strong> in Settings &rarr; Arr Stack; each app tests the address before saving.</li>
               </ul>
             </div>
           </section>

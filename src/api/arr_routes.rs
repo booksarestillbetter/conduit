@@ -1332,6 +1332,7 @@ pub async fn sonarr_inbound(
     if !verify_webhook_secret_headers(&headers, expected_secret.as_deref(), &["x-sonarr-secret", "x-webhook-secret"]) {
         return Err((StatusCode::UNAUTHORIZED, Json(json!({"status": "error", "message": "Invalid Sonarr webhook secret"}))));
     }
+    crate::api::arr_callback_routes::record_webhook(ArrApp::Sonarr, zone_id.as_deref());
 
     debug!("Sonarr inbound webhook payload (zone={:?}): {:?}", zone_id, payload);
 
@@ -1741,6 +1742,7 @@ pub async fn radarr_inbound(
     if !verify_webhook_secret_headers(&headers, expected_secret.as_deref(), &["x-radarr-secret", "x-webhook-secret"]) {
         return Err((StatusCode::UNAUTHORIZED, Json(json!({"status": "error", "message": "Invalid Radarr webhook secret"}))));
     }
+    crate::api::arr_callback_routes::record_webhook(ArrApp::Radarr, zone_id.as_deref());
 
     debug!("Radarr inbound webhook payload (zone={:?}): {:?}", zone_id, payload);
 
@@ -2111,6 +2113,7 @@ pub async fn lidarr_inbound(
     if !verify_webhook_secret_headers(&headers, expected_secret.as_deref(), &["x-lidarr-secret", "x-webhook-secret"]) {
         return Err((StatusCode::UNAUTHORIZED, Json(json!({"status": "error", "message": "Invalid Lidarr webhook secret"}))));
     }
+    crate::api::arr_callback_routes::record_webhook(ArrApp::Lidarr, zone_id.as_deref());
 
     debug!("Lidarr inbound webhook payload (zone={:?}): {:?}", zone_id, payload);
 
@@ -3325,12 +3328,15 @@ pub async fn re_search_pipeline_item(
             }
         }
     } else if grab.item_type == "series" {
-        if let (Some(primary), Some(series_id)) = (config.arr_for_zone(ArrApp::Sonarr, grab.zone_id.as_deref()), grab.series_id) {
-            let cmd_url = format!("{}/api/v3/command", primary.base_url.trim_end_matches('/'));
-            let cmd_body = json!({
-                "name": "SeriesSearch",
-                "seriesId": series_id
-            });
+        if let Some(primary) = config.arr_for_zone(ArrApp::Sonarr, grab.zone_id.as_deref()) {
+            // Only what this grab covered (episodes, or its season for a pack). A whole-series
+            // search would grab every monitored episode the show is missing.
+            let base = primary.base_url.trim_end_matches('/');
+            match crate::engines::sonarr_search::command_for_grab(&client, base, &primary.api_key, &grab, "").await {
+            Err(why) => details = format!("Didn't search: {why}"),
+            Ok(cmd_body) => {
+            let cmd_url = format!("{base}/api/v3/command");
+            let cmd_name = cmd_body["name"].as_str().unwrap_or("Search").to_string();
             match client.post(&cmd_url)
                 .header("X-Api-Key", &primary.api_key)
                 .json(&cmd_body)
@@ -3339,7 +3345,7 @@ pub async fn re_search_pipeline_item(
             {
                 Ok(res) if res.status().is_success() => {
                     executed = true;
-                    details = format!("Dispatched SeriesSearch to Sonarr ({})", primary.name);
+                    details = format!("Dispatched {cmd_name} to Sonarr ({})", primary.name);
                 }
                 Ok(res) => {
                     details = format!("Sonarr returned HTTP {}", res.status());
@@ -3347,6 +3353,8 @@ pub async fn re_search_pipeline_item(
                 Err(e) => {
                     details = format!("Failed to contact Sonarr: {}", e);
                 }
+            }
+            }
             }
         }
     } else if grab.item_type == "music" {

@@ -3,11 +3,15 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:http/http.dart' as http;
 import '../storage/session_manager.dart';
+import 'cert_pins.dart';
 import '../models/torrent.dart';
 import '../models/node.dart';
 import '../models/media_grab.dart';
 import '../models/circuit_breaker.dart';
 import '../models/peer.dart';
+import '../models/overview.dart';
+import '../models/search_result.dart';
+import '../models/cluster_stats.dart';
 
 class ReleaseCandidate {
   final String guid;
@@ -145,6 +149,9 @@ class ApiClient {
     } on TimeoutException {
       rethrow;
     } catch (e) {
+      // A certificate the phone doesn't trust also mentions "OS Error". Keep it as it is so the
+      // caller can offer to trust the certificate instead of saying the server is unreachable.
+      if (CertPins.looksLikeCertError(e)) rethrow;
       if (e.toString().contains('Failed host lookup') ||
           e.toString().contains('Connection refused') ||
           e.toString().contains('Network is unreachable') ||
@@ -193,24 +200,6 @@ class ApiClient {
       throw Exception(error['error'] ?? error['message'] ?? 'Login failed (${response.statusCode})');
     }
   }
-
-  static Future<String> issueWsTicket() async {
-    final baseUrl = await SessionManager.getServerUrl();
-    if (baseUrl == null) throw Exception('No server configured');
-
-    final uri = Uri.parse('$baseUrl/api/auth/ws-ticket');
-    final headers = await _getHeaders();
-    final response = await _http.post(uri, headers: headers).timeout(_timeout);
-
-    if (response.statusCode == 200) {
-      final data = jsonDecode(response.body) as Map<String, dynamic>;
-      return data['ticket'] as String;
-    } else {
-      throw Exception('Failed to issue WebSocket ticket (${response.statusCode})');
-    }
-  }
-
-  // --- Torrents ---
 
   static Future<List<Torrent>> getTorrents({String? node, String? zone}) async {
     final baseUrl = await SessionManager.getServerUrl();
@@ -541,5 +530,53 @@ class ApiClient {
     ).timeout(const Duration(seconds: 25));
 
     return response.statusCode == 200;
+  }
+
+  // --- Health overview, bandwidth history, search ---
+
+  /// The platform's health in one small response. Throws on failure so the caller can show
+  /// that the server isn't answering.
+  static Future<PlatformOverview> getOverview() async {
+    final baseUrl = await SessionManager.getServerUrl();
+    if (baseUrl == null) throw Exception('No server configured');
+    final response = await _http.get(
+      Uri.parse('$baseUrl/api/system/overview'),
+      headers: await _getHeaders(),
+    ).timeout(_timeout);
+    if (response.statusCode != 200) throw Exception('Overview failed (${response.statusCode})');
+    return PlatformOverview.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+  }
+
+  /// One-minute bandwidth averages the server has kept, up to 72 hours back.
+  static Future<List<BandwidthPoint>> getBandwidthHistory(int hours) async {
+    final baseUrl = await SessionManager.getServerUrl();
+    if (baseUrl == null) return [];
+    final response = await _http.get(
+      Uri.parse('$baseUrl/api/torrents/bandwidth-history').replace(queryParameters: {'hours': '$hours'}),
+      headers: await _getHeaders(),
+    ).timeout(_timeout);
+    if (response.statusCode != 200) throw Exception('Bandwidth history failed (${response.statusCode})');
+    final data = jsonDecode(response.body);
+    if (data is! List) return [];
+    return data.whereType<Map<String, dynamic>>().map(BandwidthPoint.fromJson).toList();
+  }
+
+  /// Search the fetchers, Sonarr, Radarr and history at once, like the web app's search.
+  static Future<UniversalSearchResult> universalSearch(String query) async {
+    final baseUrl = await SessionManager.getServerUrl();
+    if (baseUrl == null) throw Exception('No server configured');
+    final response = await _http.get(
+      Uri.parse('$baseUrl/api/search').replace(queryParameters: {'q': query}),
+      headers: await _getHeaders(),
+    ).timeout(const Duration(seconds: 45));
+    if (response.statusCode != 200) {
+      String message = 'Search failed (${response.statusCode})';
+      try {
+        final err = jsonDecode(response.body);
+        if (err is Map && err['error'] != null) message = err['error'].toString();
+      } catch (_) {}
+      throw Exception(message);
+    }
+    return UniversalSearchResult.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
   }
 }

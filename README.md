@@ -154,7 +154,7 @@ Problems also land in the **System Log**: when an engine starts reporting an err
 Per-node free-space thresholds trigger automatic cleanup that keeps torrents seeding for as long as possible. When space runs low, Conduit removes the torrents with both the longest seed time and the highest ratio, and only as many as it takes to get back above the minimum. Torrents that have seeded for less than the minimum seed time (14 days by default) are never removed, and an optional minimum ratio protects the rest. Fetchers that report the same storage are recognised as sharing a drive and purged together, once. Auto-purge only ever removes torrents and their data from the fetcher, never files in your media library.
 
 ### 🔒 11. Enterprise Security
-2FA (TOTP/RFC 6238) with QR setup, Argon2id password hashing, JWT sessions, SQLCipher 256-bit AES-GCM full-database encryption with live passphrase rekeying, scoped API tokens, and encrypted AES-256-GCM configuration backups.
+2FA (TOTP/RFC 6238) with QR setup, Argon2id password hashing, JWT sessions, SQLCipher 256-bit AES-GCM full-database encryption with live passphrase rekeying, scoped API tokens, and encrypted AES-256-GCM configuration backups. HTTPS for the web UI, HTTPS to every app and fetcher, and your own certificate authority imported from `/data/ca-certificates/` ([details](#-https-and-your-own-certificate-authority)).
 
 ---
 
@@ -221,6 +221,22 @@ Open the web UI at `http://<host>:4242`. The first visit asks you to create the 
 7. **Connect apps** — every webhook address to paste into Sonarr, Radarr, Lidarr, Plex, Ombi, Overseerr/Jellyseerr, Jellyfin and Bazarr, with where to find the setting and the header to add if you set a webhook secret.
 
 Every step can be skipped. Reopen the guide any time with **Setup guide** at the top of Settings. Open Conduit by its network name or IP address (not `localhost`) before the last step, so the addresses it lists work from your other machines.
+
+### 🔐 HTTPS and your own certificate authority
+
+**Serving Conduit over HTTPS.** Put a certificate and its key in `/data/ssl/` (for example `fullchain.pem` and `privkey.pem`), or point `CONDUIT_SSL_CERT` and `CONDUIT_SSL_KEY` at them. The container finds them on start and serves the web UI and API over HTTPS on port 443 (change it with `CONDUIT_HTTPS_PORT`, and publish it, e.g. `"443:443"`). `CONDUIT_SSL_REDIRECT=true` sends plain-HTTP visitors to HTTPS.
+
+**Trusting a home or company CA.** If Sonarr, Radarr, Lidarr, Plex or a fetcher uses a certificate signed by your own CA, Conduit refuses it until it trusts that CA (the error says `invalid peer certificate: UnknownIssuer`). To import the CA:
+
+1. Copy the CA's **public certificate** (PEM, the file that starts with `-----BEGIN CERTIFICATE-----`) into `/data/ca-certificates/`, e.g. `./data/ca-certificates/home-ca.crt`. Several files are fine, and one file may hold several certificates.
+2. Restart the container. The log shows `[CONDUIT-CA] Trusting 1 extra CA certificate file(s) from /data/ca-certificates.`
+3. Change the app's address in Conduit to `https://…`. Every outbound connection (Arr apps, Plex, Trakt, notifications and every fetcher, Synapse included) now accepts certificates from that CA.
+
+Never put the CA's private key there. Any file that contains a private key is skipped, with a warning in the log. The trusted set is rebuilt on every start, so deleting a file and restarting stops trusting it. Use `CONDUIT_EXTRA_CA_DIR` to read the certificates from another folder.
+
+**Fetchers over HTTPS.** Each fetcher node has **Use HTTPS** and **Check the certificate** switches (Settings → Fetchers). Leave the check on when the fetcher's certificate comes from a public or imported CA; turn it off only for a self-signed certificate on your own network. Synapse nodes need Synapse 2.3 or newer with a certificate set.
+
+**The other direction: webhooks to Conduit over HTTPS.** Sonarr, Radarr and Lidarr call Conduit's webhook address, so when Conduit uses a certificate from your own CA, those apps must trust it too. Add the CA to their containers (most images trust PEM files in `/usr/local/share/ca-certificates/` after `update-ca-certificates`), then use **Switch to https://…** in Settings → Arr Stack. Each app tests the new address before saving, so nothing changes if it still can't connect.
 
 ---
 

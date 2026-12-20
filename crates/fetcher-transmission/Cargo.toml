@@ -17,3 +17,6 @@ tokio = { version = "1.43", features = ["sync"] }
 
 [dev-dependencies]
 tokio = { version = "1.43", features = ["full"] }
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "logging"] }

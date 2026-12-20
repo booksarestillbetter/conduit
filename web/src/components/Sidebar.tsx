@@ -185,7 +185,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           })}
         </div>
 
-        {/* Media Stack External Quick Links — global apps first, then one group per zone
+        {/* Media Stack External Quick Links — the request and media portals, then global apps, then one group per zone
             that has its own Sonarr/Radarr/Lidarr. Collapsible; the state is remembered. */}
         {(requestPortalUrl || mediaPortalUrl || sonarrUrl || radarrUrl || lidarrUrl || zoneLinks.length > 0) && (
         <div className="space-y-1 border-t border-slate-800/80 pt-4">
@@ -218,6 +218,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </a>
             )}
 
+            {mediaPortalUrl && (
+              <a
+                href={mediaPortalUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center justify-between rounded-lg px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800 hover:text-white border border-slate-800/60 transition-all group"
+                title={`Open ${mediaPortalLabel} (${mediaPortalUrl})`}
+              >
+                <div className="flex items-center space-x-2">
+                  <Globe className="h-3.5 w-3.5 text-brand-400 group-hover:scale-110 transition-transform" />
+                  <span className="font-medium">{mediaPortalLabel}</span>
+                </div>
+                <ExternalLink className="h-3 w-3 text-slate-500 group-hover:text-brand-400" />
+              </a>
+            )}
+
             {zoneLinks.length > 0 && (sonarrUrl || radarrUrl || lidarrUrl) && (
               <p className="px-3 pt-1 text-[10px] font-semibold text-slate-500 uppercase tracking-wider">Global</p>
             )}
@@ -237,21 +253,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </div>
             ))}
 
-            {mediaPortalUrl && (
-              <a
-                href={mediaPortalUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="flex items-center justify-between rounded-lg px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800 hover:text-white border border-slate-800/60 transition-all group"
-                title={`Open ${mediaPortalLabel} (${mediaPortalUrl})`}
-              >
-                <div className="flex items-center space-x-2">
-                  <Globe className="h-3.5 w-3.5 text-brand-400 group-hover:scale-110 transition-transform" />
-                  <span className="font-medium">{mediaPortalLabel}</span>
-                </div>
-                <ExternalLink className="h-3 w-3 text-slate-500 group-hover:text-brand-400" />
-              </a>
-            )}
           </div>
           )}
         </div>

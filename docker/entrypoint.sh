@@ -24,6 +24,40 @@ echo "========================================================"
 echo "Starting Conduit"
 echo "========================================================"
 
+# 1b. Extra CA certificates to trust for outbound connections (a home or company CA), so
+# Conduit can reach Sonarr, Radarr, Plex and the rest over HTTPS when their certificates come
+# from that CA. Put the CA's public certificate (PEM) in /data/ca-certificates/. Files holding
+# a private key are skipped: only certificates belong there.
+CONDUIT_EXTRA_CA_DIR="${CONDUIT_EXTRA_CA_DIR:-/data/ca-certificates}"
+# Rebuilt on every start, so a certificate removed from the folder stops being trusted after a
+# restart (a restarted container keeps its files).
+TRUST_DIR=/usr/local/share/ca-certificates/conduit-extra
+HAD_EXTRA=false
+[ -d "$TRUST_DIR" ] && HAD_EXTRA=true
+rm -rf "$TRUST_DIR"
+COUNT=0
+if [ -d "$CONDUIT_EXTRA_CA_DIR" ]; then
+    mkdir -p "$TRUST_DIR"
+    for f in "$CONDUIT_EXTRA_CA_DIR"/*; do
+        [ -f "$f" ] || continue
+        if grep -q -- "PRIVATE KEY" "$f" 2>/dev/null; then
+            echo "[CONDUIT-CA] Skipping ${f}: it contains a private key. Only put CA certificates here." >&2
+            continue
+        fi
+        grep -q "BEGIN CERTIFICATE" "$f" 2>/dev/null || continue
+        name="$(basename "$f")"
+        cp "$f" "$TRUST_DIR/${name%.*}.crt"
+        COUNT=$((COUNT + 1))
+    done
+fi
+if [ "$COUNT" -gt 0 ] || [ "$HAD_EXTRA" = "true" ]; then
+    if update-ca-certificates --fresh >/dev/null 2>&1; then
+        [ "$COUNT" -gt 0 ] && echo "[CONDUIT-CA] Trusting ${COUNT} extra CA certificate file(s) from ${CONDUIT_EXTRA_CA_DIR}."
+    else
+        echo "[CONDUIT-CA] Warning: could not update the trusted CA certificates (is the container running as root?)." >&2
+    fi
+fi
+
 # 2. Check for Direct Binary Mode (Bypass Nginx)
 if [ "$CONDUIT_NGINX_ENABLED" = "false" ] || [ "$CONDUIT_NGINX_ENABLED" = "0" ]; then
     echo "[CONDUIT-START] Nginx bypassed via CONDUIT_NGINX_ENABLED=false. Running backend directly on ${CONDUIT_BIND}:${CONDUIT_PORT}."

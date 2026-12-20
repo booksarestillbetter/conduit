@@ -1,10 +1,11 @@
 import 'package:material_ui/material_ui.dart';
+import '../../core/network/cert_pins.dart';
+import '../widgets/trust_certificate_dialog.dart';
 import 'package:provider/provider.dart';
 import '../../core/constants/app_colors.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/telemetry_provider.dart';
 import 'qr_scanner_screen.dart';
-import 'setup_wizard_screen.dart';
 import '../../core/app_version.dart';
 
 class SettingsScreen extends StatelessWidget {
@@ -65,7 +66,7 @@ class SettingsScreen extends StatelessWidget {
                       ),
                       const SizedBox(width: 6),
                       Text(
-                        telemetry.isConnected ? 'WebSocket Stream Online' : 'WebSocket Disconnected',
+                        telemetry.isConnected ? 'Connected to Conduit' : 'Not connected',
                         style: TextStyle(
                           color: telemetry.isConnected ? ConduitColors.successLight : ConduitColors.errorLight,
                           fontSize: 11,
@@ -87,24 +88,6 @@ class SettingsScreen extends StatelessWidget {
 
           const SizedBox(height: 16),
 
-          // Re-run Setup Wizard Button
-          Card(
-            child: ListTile(
-              leading: const Icon(Icons.auto_awesome, color: ConduitColors.brandLight),
-              title: const Text('Setup Wizard', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
-              subtitle: const Text('Re-run onboarding and discovery walkthrough', style: TextStyle(fontSize: 11, color: ConduitColors.textMuted)),
-              trailing: const Icon(Icons.chevron_right, color: ConduitColors.textMuted),
-              onTap: () {
-                Navigator.push(
-                  context,
-                  MaterialPageRoute(builder: (_) => const SetupWizardScreen(isModalRerun: true)),
-                );
-              },
-            ),
-          ),
-
-          const SizedBox(height: 12),
-
           // Re-Pair QR Code Button
           Card(
             child: ListTile(
@@ -118,13 +101,21 @@ class SettingsScreen extends StatelessWidget {
                   MaterialPageRoute(builder: (_) => const QrScannerScreen()),
                 );
                 if (result != null && context.mounted) {
-                  final ok = await context.read<AuthProvider>().pairWithQr(
-                        serverUrl: result['server_url']!,
-                        pairCode: result['pair_code']!,
-                      );
-                  if (ok && context.mounted) {
+                  final auth = context.read<AuthProvider>();
+                  final server = result['server_url']!;
+                  final code = result['pair_code']!;
+                  var ok = await auth.pairWithQr(serverUrl: server, pairCode: code);
+                  if (!ok &&
+                      context.mounted &&
+                      CertPins.looksLikeCertError(auth.errorMessage ?? '') &&
+                      await offerToTrustCertificate(context, server)) {
+                    ok = await auth.pairWithQr(serverUrl: server, pairCode: code);
+                  }
+                  if (context.mounted) {
                     ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('Device paired successfully!')),
+                      SnackBar(content: Text(ok
+                          ? 'Device paired successfully!'
+                          : (auth.errorMessage ?? 'Pairing failed. Please check the QR code.'))),
                     );
                   }
                 }

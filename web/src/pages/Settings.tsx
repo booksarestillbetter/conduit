@@ -971,37 +971,38 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
                   </div>
                 </div>
 
-                {node.client_type !== 'synapse' && (
-                  <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-slate-300">
-                    <label className="flex items-center space-x-2 cursor-pointer">
+                <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-slate-300">
+                  <label className="flex items-center space-x-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={!!node.use_ssl}
+                      onChange={(e) =>
+                        setConfig({ ...config, nodes: { ...config.nodes, [name]: { ...node, use_ssl: e.target.checked } } })
+                      }
+                      className="rounded border-slate-600 bg-slate-800"
+                    />
+                    <span>Use HTTPS</span>
+                  </label>
+                  {node.use_ssl && (
+                    <label
+                      className="flex items-center space-x-2 cursor-pointer"
+                      title="Turn off only for a self-signed certificate on your own network"
+                    >
                       <input
                         type="checkbox"
-                        checked={!!node.use_ssl}
+                        checked={node.verify_tls !== false}
                         onChange={(e) =>
-                          setConfig({ ...config, nodes: { ...config.nodes, [name]: { ...node, use_ssl: e.target.checked } } })
+                          setConfig({ ...config, nodes: { ...config.nodes, [name]: { ...node, verify_tls: e.target.checked } } })
                         }
                         className="rounded border-slate-600 bg-slate-800"
                       />
-                      <span>Use HTTPS</span>
+                      <span>Check the certificate</span>
                     </label>
-                    {node.use_ssl && (
-                      <label
-                        className="flex items-center space-x-2 cursor-pointer"
-                        title="Turn off only for a self-signed certificate on your own network"
-                      >
-                        <input
-                          type="checkbox"
-                          checked={node.verify_tls !== false}
-                          onChange={(e) =>
-                            setConfig({ ...config, nodes: { ...config.nodes, [name]: { ...node, verify_tls: e.target.checked } } })
-                          }
-                          className="rounded border-slate-600 bg-slate-800"
-                        />
-                        <span>Check the certificate</span>
-                      </label>
-                    )}
-                  </div>
-                )}
+                  )}
+                  {node.use_ssl && node.client_type === 'synapse' && (
+                    <span className="text-slate-500">Needs Synapse 2.3 or newer with a TLS certificate set.</span>
+                  )}
+                </div>
 
                 <div className="rounded-xl border border-slate-800/80 bg-slate-800/30 px-3.5 py-2.5 flex items-center justify-between text-xs text-slate-400">
                   <div className="flex items-center space-x-2">

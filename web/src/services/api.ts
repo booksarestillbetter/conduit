@@ -626,6 +626,54 @@ export async function testArrConnection(appType: string, baseUrl: string, apiKey
   return res.json();
 }
 
+export interface ArrCallbackStatus {
+  app: 'sonarr' | 'radarr' | 'lidarr';
+  zone_id?: string | null;
+  zone_name?: string | null;
+  instance_name: string;
+  /** connected | needs_fix | missing | unreachable */
+  state: 'connected' | 'needs_fix' | 'missing' | 'unreachable';
+  problems: string[];
+  webhook_name?: string | null;
+  webhook_url?: string | null;
+  last_received_at?: string | null;
+}
+
+export interface ArrCallbackActionResult {
+  success: boolean;
+  message: string;
+  status?: ArrCallbackStatus | null;
+}
+
+/** Whether each Sonarr/Radarr/Lidarr sends its webhooks to Conduit. */
+export async function fetchArrCallbacks(): Promise<ArrCallbackStatus[]> {
+  const res = await apiFetch(`${API_BASE}/api/arr/callbacks`, { headers: getAuthHeaders() });
+  if (!res.ok) return failWith(res, 'Could not check the Arr webhooks');
+  return res.json();
+}
+
+/** Create or fix the instance's webhook to Conduit (the Arr app tests it before saving). */
+export async function setupArrCallback(app: string, zoneId: string | null, conduitUrl: string): Promise<ArrCallbackActionResult> {
+  const res = await apiFetch(`${API_BASE}/api/arr/callbacks/setup`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ app, zone_id: zoneId, conduit_url: conduitUrl }),
+  });
+  if (!res.ok) return failWith(res, 'Could not set up the webhook');
+  return res.json();
+}
+
+/** Have the instance send Conduit a test webhook. */
+export async function testArrCallback(app: string, zoneId: string | null): Promise<ArrCallbackActionResult> {
+  const res = await apiFetch(`${API_BASE}/api/arr/callbacks/test`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ app, zone_id: zoneId }),
+  });
+  if (!res.ok) return failWith(res, 'Could not test the webhook');
+  return res.json();
+}
+
 export async function triggerArrSyncNow(appType: string): Promise<any> {
   const res = await apiFetch(`${API_BASE}/api/arr/sync-now`, {
     method: 'POST',

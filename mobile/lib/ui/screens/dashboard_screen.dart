@@ -1,12 +1,10 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 import '../../core/constants/app_colors.dart';
-import '../../core/utils/formatters.dart';
 import '../../core/models/zone.dart';
 import '../../providers/telemetry_provider.dart';
 import '../../providers/torrents_provider.dart';
 import '../../providers/nodes_provider.dart';
-import '../widgets/bandwidth_chart.dart';
 import '../widgets/torrent_card.dart';
 import '../widgets/turtle_mode_button.dart';
 import 'torrent_detail_screen.dart';
@@ -33,7 +31,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     final torrentsProv = context.watch<TorrentsProvider>();
     final nodesProv = context.watch<NodesProvider>();
 
-    final stats = telemetry.stats;
+    final counts = telemetry.overview?.counts;
     final filtered = torrentsProv.filteredTorrents;
     final nodes = nodesProv.nodes;
     final zones = nodesProv.zones;
@@ -41,50 +39,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: Row(
-          children: [
-            const Text('🐕', style: TextStyle(fontSize: 20)),
-            const SizedBox(width: 8),
-            const Text(
-              'Conduit',
-              style: TextStyle(
-                fontWeight: FontWeight.w800,
-                color: ConduitColors.brandLight,
-                letterSpacing: -0.5,
-              ),
-            ),
-            const SizedBox(width: 8),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-              decoration: BoxDecoration(
-                color: ConduitColors.surface,
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: ConduitColors.border),
-              ),
-              child: Row(
-                children: [
-                  Container(
-                    width: 6,
-                    height: 6,
-                    decoration: BoxDecoration(
-                      color: telemetry.isConnected ? ConduitColors.success : ConduitColors.error,
-                      shape: BoxShape.circle,
-                    ),
-                  ),
-                  const SizedBox(width: 4),
-                  Text(
-                    telemetry.isConnected ? 'LIVE' : 'OFFLINE',
-                    style: const TextStyle(
-                      color: ConduitColors.textSecondary,
-                      fontSize: 9,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
+        title: const Text('Torrents', style: TextStyle(fontWeight: FontWeight.w800)),
         actions: [
           if (zones.isNotEmpty)
             PopupMenuButton<String?>(
@@ -128,81 +83,13 @@ class _DashboardScreenState extends State<DashboardScreen> {
           await Future.wait([
             torrentsProv.fetchTorrents(),
             nodesProv.fetchAll(),
+            telemetry.refresh(),
           ]);
         },
         child: ListView(
           padding: const EdgeInsets.only(bottom: 24),
           children: [
-            // Top Bandwidth Banner Card
-            Container(
-              margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-              padding: const EdgeInsets.all(16),
-              decoration: BoxDecoration(
-                color: ConduitColors.surface,
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: ConduitColors.border),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // Title & Live Rates
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      const Text(
-                        'Cluster Bandwidth (5m Live)',
-                        style: TextStyle(
-                          color: ConduitColors.textSecondary,
-                          fontSize: 12,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                      Row(
-                        children: [
-                          Row(
-                            children: [
-                              const Icon(Icons.arrow_downward, size: 13, color: ConduitColors.brandLight),
-                              const SizedBox(width: 2),
-                              Text(
-                                Formatters.formatSpeed(stats.totalDownloadRate),
-                                style: const TextStyle(
-                                  color: ConduitColors.brandLight,
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.bold,
-                                  fontFamily: 'monospace',
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(width: 12),
-                          Row(
-                            children: [
-                              const Icon(Icons.arrow_upward, size: 13, color: ConduitColors.successLight),
-                              const SizedBox(width: 2),
-                              Text(
-                                Formatters.formatSpeed(stats.totalUploadRate),
-                                style: const TextStyle(
-                                  color: ConduitColors.successLight,
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.bold,
-                                  fontFamily: 'monospace',
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  // Rolling 5m Chart
-                  BandwidthChart(
-                    points: telemetry.rollingHistory,
-                    height: 110,
-                  ),
-                ],
-              ),
-            ),
+            const SizedBox(height: 8),
 
             // Node Selector & Search Bar
             Padding(
@@ -275,12 +162,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
               padding: const EdgeInsets.symmetric(horizontal: 16),
               child: Row(
                 children: [
-                  _buildFilterChip('All', 'all', torrentsProv),
-                  _buildFilterChip('Downloading (${stats.downloadingCount})', 'downloading', torrentsProv),
-                  _buildFilterChip('Seeding (${stats.seedingCount})', 'seeding', torrentsProv),
-                  _buildFilterChip('Paused (${stats.pausedCount})', 'paused', torrentsProv),
-                  _buildFilterChip('Circuit Broken', 'circuit_broken', torrentsProv),
-                  _buildFilterChip('Errors (${stats.errorCount})', 'error', torrentsProv),
+                  _buildFilterChip('All (${counts?.total ?? 0})', 'all', torrentsProv),
+                  _buildFilterChip('Downloading (${counts?.downloading ?? 0})', 'downloading', torrentsProv),
+                  _buildFilterChip('Seeding (${counts?.seeding ?? 0})', 'seeding', torrentsProv),
+                  _buildFilterChip('Active (${counts?.active ?? 0})', 'active', torrentsProv),
+                  _buildFilterChip('Idle (${counts?.idle ?? 0})', 'idle', torrentsProv),
+                  _buildFilterChip('Queued (${counts?.queued ?? 0})', 'queued', torrentsProv),
+                  _buildFilterChip('Checking (${counts?.checking ?? 0})', 'checking', torrentsProv),
+                  _buildFilterChip('Paused (${counts?.paused ?? 0})', 'paused', torrentsProv),
+                  _buildFilterChip('Circuit broken', 'circuit_broken', torrentsProv),
+                  _buildFilterChip('Errors (${counts?.errors ?? 0})', 'error', torrentsProv),
                 ],
               ),
             ),

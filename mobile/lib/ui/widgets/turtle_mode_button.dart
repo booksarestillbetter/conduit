@@ -9,12 +9,21 @@ class TurtleModeButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final telemetry = context.watch<TelemetryProvider>();
-    final isTurtle = telemetry.stats.altSpeedEnabled;
+    final isTurtle = telemetry.turtleMode;
 
     return IconButton(
-      tooltip: isTurtle ? 'Turtle Mode Active (Throttled)' : 'Enable Turtle Mode',
-      onPressed: () {
-        context.read<TelemetryProvider>().toggleTurtleMode();
+      tooltip: isTurtle ? 'Turtle mode is on: tap to turn it off' : 'Turn on turtle mode',
+      onPressed: () async {
+        final messenger = ScaffoldMessenger.of(context);
+        final next = !isTurtle;
+        final ok = await context.read<TelemetryProvider>().setTurtleMode(next);
+        messenger.showSnackBar(SnackBar(
+          content: Text(!ok
+              ? 'Couldn\'t change turtle mode. Check that you\'re allowed to control torrents.'
+              : next
+                  ? 'Turtle mode on: every fetcher uses its slower speed limits.'
+                  : 'Turtle mode off: normal speeds.'),
+        ));
       },
       icon: Container(
         padding: const EdgeInsets.all(6),
