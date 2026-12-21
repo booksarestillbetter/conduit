@@ -19,11 +19,13 @@ import {
   Sliders,
   Database,
   Radio,
+  PackageCheck,
 } from 'lucide-react';
 import { ArrGrabRecord } from '../types';
-import { fetchPipelineItems, deletePipelineItem, purgePipelineArchive, reSearchPipelineItem } from '../services/api';
+import { fetchPipelineItems, deletePipelineItem, importGrab, purgePipelineArchive, reSearchPipelineItem } from '../services/api';
 import { getEffectivePoster, getPosterPlaceholder } from '../utils/mediaParser';
 import { MediaDetailModal } from '../components/MediaDetailModal';
+import { OpenNotices, useNotices } from '../components/Notices';
 import { notify } from '../context/ToastContext';
 
 export interface PipelineBrowserProps {
@@ -44,9 +46,15 @@ export const PipelineBrowser: React.FC<PipelineBrowserProps> = ({ onViewTorrent,
 
   // Filters
   const [appFilter, setAppFilter] = useState<'all' | 'radarr' | 'sonarr' | 'lidarr'>('all');
-  const [statusFilter, setStatusFilter] = useState<string>('all');
+  // The dashboard's "See all" asks for the attention view.
+  const [statusFilter, setStatusFilter] = useState<string>(() => sessionStorage.getItem('pipeline_show') ?? 'all');
+  useEffect(() => sessionStorage.removeItem('pipeline_show'), []);
   const [searchQuery, setSearchQuery] = useState('');
   const [activeItemDetails, setActiveItemDetails] = useState<ArrGrabRecord | null>(null);
+
+  // What needs someone. "attention" is a view of these, not a status of the records below.
+  const attention = useNotices().data.open.filter((n) => n.kind !== 'service' && (!zone || !n.zone_id || n.zone_id === zone) && (appFilter === 'all' || n.app === appFilter));
+  const showAttention = statusFilter === 'attention';
 
   // Action status
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
@@ -70,7 +78,7 @@ export const PipelineBrowser: React.FC<PipelineBrowserProps> = ({ onViewTorrent,
       setError(null);
       const data = await fetchPipelineItems({
         app: appFilter !== 'all' ? appFilter : undefined,
-        status: statusFilter !== 'all' ? statusFilter : undefined,
+        status: statusFilter !== 'all' && statusFilter !== 'attention' ? statusFilter : undefined,
         q: debouncedQuery || undefined,
         limit: 150,
         zone,
@@ -124,6 +132,20 @@ export const PipelineBrowser: React.FC<PipelineBrowserProps> = ({ onViewTorrent,
         text: err.message || 'Failed to trigger re-search',
         success: false,
       });
+    } finally {
+      setActionLoadingId(null);
+    }
+  };
+
+  /** For a download Conduit's download client handled: import it as the item it was grabbed for. */
+  const handleImport = async (item: ArrGrabRecord) => {
+    try {
+      setActionLoadingId(item.id);
+      const res = await importGrab(item.id);
+      setActionMessage({ id: item.id, text: res.message, success: res.success });
+      loadData();
+    } catch (err) {
+      setActionMessage({ id: item.id, text: err instanceof Error ? err.message : 'Failed to import', success: false });
     } finally {
       setActionLoadingId(null);
     }
@@ -215,14 +237,14 @@ export const PipelineBrowser: React.FC<PipelineBrowserProps> = ({ onViewTorrent,
         </div>
 
         <div className="flex items-center space-x-3">
-          <button
+          {!showAttention && <button
             onClick={handlePurgeArchive}
             className="flex items-center space-x-2 px-3.5 py-2.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/30 text-sm font-medium transition-all shadow-sm active:scale-95"
             title="Purge pipeline history"
           >
             <Trash2 className="w-4 h-4 text-rose-400" />
             <span>Purge Archive</span>
-          </button>
+          </button>}
           <button
             onClick={() => loadData()}
             className="flex items-center space-x-2 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700/80 text-sm font-medium transition-all shadow-sm active:scale-95"
@@ -342,6 +364,7 @@ export const PipelineBrowser: React.FC<PipelineBrowserProps> = ({ onViewTorrent,
             { id: 'fetched', label: '🦴 Sniffed' },
             { id: 'imported', label: '🏆 Retrieved' },
             { id: 're-searched', label: '🔄 Re-searched' },
+            { id: 'attention', label: `Needs attention (${attention.length})` },
           ].map((st) => (
             <button
               key={st.id}
@@ -371,7 +394,11 @@ export const PipelineBrowser: React.FC<PipelineBrowserProps> = ({ onViewTorrent,
       </div>
 
       {/* Items List */}
-      {loading && items.length === 0 ? (
+      {showAttention ? (
+        attention.length > 0 ? <OpenNotices items={attention} /> : (
+          <p className="rounded-2xl border border-slate-800/60 bg-slate-900/30 p-16 text-center text-sm text-slate-300">Nothing needs you right now.</p>
+        )
+      ) : loading && items.length === 0 ? (
         <div className="p-16 text-center text-slate-500 bg-slate-900/30 border border-slate-800/60 rounded-2xl flex flex-col items-center">
           <RefreshCw className="w-8 h-8 animate-spin text-amber-400 mb-3" />
           <span className="text-sm font-medium">Conduit is sniffing out intake history...</span>
@@ -527,6 +554,16 @@ export const PipelineBrowser: React.FC<PipelineBrowserProps> = ({ onViewTorrent,
 
                 {/* Right: Actions */}
                 <div className="flex items-center space-x-2 flex-shrink-0" onClick={(e) => e.stopPropagation()}>
+                  {item.status === 'staged' && (item.download_id || '').length === 40 && (
+                    <button
+                      onClick={() => handleImport(item)}
+                      disabled={isActing}
+                      title="Import it as the item it was grabbed for (when the Arr app couldn't match the files itself)"
+                      className="p-2 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-emerald-400 border border-slate-700/80 text-xs font-medium transition-all active:scale-95 disabled:opacity-50"
+                    >
+                      <PackageCheck className="w-4 h-4" />
+                    </button>
+                  )}
                   <button
                     onClick={() => handleReSearch(item)}
                     disabled={isActing}

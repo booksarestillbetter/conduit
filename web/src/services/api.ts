@@ -1,5 +1,5 @@
 // web/src/services/api.ts
-import {
+import { Catalog, IntakeConfig, LibraryItem, NoticeList,
   AggregateStats,
   AppConfig,
   ApiTokenRecord,
@@ -686,6 +686,119 @@ export async function setupArrCallback(app: string, zoneId: string | null, condu
   return res.json();
 }
 
+/** One Arr instance's use of Conduit as its download client. */
+export interface DownloadClientConfig {
+  app: string;
+  zone?: string | null;
+  fetchers: string[];
+  fallback: boolean;
+  category: string;
+  path_from: string;
+  path_to: string;
+  token_id?: string | null;
+  arr_client_id?: number | null;
+  /** Blackhole clients Conduit turns off once the downloads they started are imported. */
+  blackhole_handover?: number[];
+}
+
+export interface DownloadClientInstance {
+  app: 'sonarr' | 'radarr' | 'lidarr';
+  zone_id?: string | null;
+  zone_name?: string | null;
+  name: string;
+  url_base: string;
+  config: DownloadClientConfig;
+  fetcher_options: string[];
+  routes_to: string[];
+  route_problem?: string | null;
+  connected: boolean;
+  last_call?: string | null;
+  counts: Record<string, number>;
+}
+
+export interface ArrDownloadClient {
+  id: number;
+  name: string;
+  implementation: string;
+  enable: boolean;
+  priority: number;
+  watch_folder?: string | null;
+  url_base?: string | null;
+  is_conduit: boolean;
+}
+
+export interface DownloadClientInspect {
+  clients: ArrDownloadClient[];
+  completed_download_handling?: boolean | null;
+  suggested_path_from?: string | null;
+  suggested_path_to?: string | null;
+  folder_checks: { path: string; visible: boolean }[];
+}
+
+export interface DownloadClientActionResult {
+  success: boolean;
+  message: string;
+  steps: string[];
+  warnings: string[];
+}
+
+export async function fetchDownloadClients(): Promise<DownloadClientInstance[]> {
+  const res = await apiFetch(`${API_BASE}/api/dlclient/instances`, { headers: getAuthHeaders() });
+  if (!res.ok) return failWith(res, 'Could not load the download client settings');
+  return res.json();
+}
+
+export async function inspectDownloadClients(app: string, zoneId: string | null): Promise<DownloadClientInspect> {
+  const res = await apiFetch(`${API_BASE}/api/dlclient/instances/inspect`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ app, zone_id: zoneId }),
+  });
+  if (!res.ok) return failWith(res, 'Could not read its download clients');
+  return res.json();
+}
+
+export async function saveDownloadClientRouting(
+  app: string,
+  zoneId: string | null,
+  routing: { fetchers: string[]; fallback: boolean; category: string; path_from: string; path_to: string },
+): Promise<DownloadClientInstance> {
+  const res = await apiFetch(`${API_BASE}/api/dlclient/instances/routing`, {
+    method: 'PUT',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ app, zone_id: zoneId, ...routing }),
+  });
+  if (!res.ok) return failWith(res, 'Could not save the download client settings');
+  return res.json();
+}
+
+export async function connectDownloadClient(app: string, zoneId: string | null, conduitUrl: string, blackhole: 'handover' | 'keep' | 'disable' | 'leave'): Promise<DownloadClientActionResult> {
+  const res = await apiFetch(`${API_BASE}/api/dlclient/instances/connect`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ app, zone_id: zoneId, conduit_url: conduitUrl, blackhole }),
+  });
+  if (!res.ok) return failWith(res, 'Could not set up the download client');
+  return res.json();
+}
+
+export async function disconnectDownloadClient(app: string, zoneId: string | null, restoreBlackhole: boolean): Promise<DownloadClientActionResult> {
+  const res = await apiFetch(`${API_BASE}/api/dlclient/instances/disconnect`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ app, zone_id: zoneId, restore_blackhole: restoreBlackhole }),
+  });
+  if (!res.ok) return failWith(res, 'Could not remove the download client');
+  return res.json();
+}
+
+/** Has the Arr app import a download as the item Conduit recorded for its infohash. */
+export async function importGrab(id: string): Promise<DownloadClientActionResult> {
+  const res = await apiFetch(`${API_BASE}/api/arr/pipeline/${encodeURIComponent(id)}/import`, { method: 'POST', headers: getAuthHeaders() });
+  if (!res.ok) return failWith(res, 'Could not import it');
+  return res.json();
+}
+
 /** Have the instance send Conduit a test webhook. */
 export async function testArrCallback(app: string, zoneId: string | null): Promise<ArrCallbackActionResult> {
   const res = await apiFetch(`${API_BASE}/api/arr/callbacks/test`, {
@@ -1352,5 +1465,61 @@ export async function classifyDryRun(body: { name: string; hash?: string; node: 
     body: JSON.stringify({ ...body, dry_run: true }),
   });
   if (!res.ok) return failWith(res, 'Could not work out where it goes');
+  return res.json();
+}
+
+// ── Notices (the bell) and watch folders ──
+
+export async function fetchNotices(): Promise<NoticeList> {
+  const res = await apiFetch(`${API_BASE}/api/notices`, { headers: getAuthHeaders() });
+  if (!res.ok) return failWith(res, 'Could not load notifications');
+  return res.json();
+}
+
+export async function markNoticesRead(): Promise<DownloadClientActionResult> {
+  const res = await apiFetch(`${API_BASE}/api/notices/read`, { method: 'POST', headers: getAuthHeaders() });
+  if (!res.ok) return failWith(res, 'Could not mark them as seen');
+  return res.json();
+}
+
+export async function dismissNotice(id: number): Promise<DownloadClientActionResult> {
+  const res = await apiFetch(`${API_BASE}/api/notices/${id}/dismiss`, { method: 'POST', headers: getAuthHeaders() });
+  if (!res.ok) return failWith(res, 'Could not dismiss it');
+  return res.json();
+}
+
+export async function retryNoticeImport(id: number): Promise<DownloadClientActionResult> {
+  const res = await apiFetch(`${API_BASE}/api/notices/${id}/import`, { method: 'POST', headers: getAuthHeaders() });
+  if (!res.ok) return failWith(res, 'Could not import it');
+  return res.json();
+}
+
+export async function matchNotice(id: number, pick: { app: string; zone_id: string | null; id?: number; add?: { catalog_id: number; quality_profile_id: number; root_folder: string }; season: number | null; episodes: number[] }): Promise<DownloadClientActionResult> {
+  const res = await apiFetch(`${API_BASE}/api/notices/${id}/match`, { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify(pick) });
+  if (!res.ok) return failWith(res, 'Could not match it');
+  return res.json();
+}
+
+export async function searchArrLibrary(app: string, zone: string | null, q: string): Promise<LibraryItem[]> {
+  const res = await apiFetch(`${API_BASE}/api/dlclient/library?${new URLSearchParams({ app, zone: zone ?? '', q })}`, { headers: getAuthHeaders() });
+  if (!res.ok) return failWith(res, 'Could not search the library');
+  return res.json();
+}
+
+export async function searchArrCatalog(app: string, zone: string | null, q: string): Promise<Catalog> {
+  const res = await apiFetch(`${API_BASE}/api/dlclient/catalog?${new URLSearchParams({ app, zone: zone ?? '', q })}`, { headers: getAuthHeaders() });
+  if (!res.ok) return failWith(res, 'Could not search for new titles');
+  return res.json();
+}
+
+export async function fetchIntake(): Promise<{ config: IntakeConfig; problems: string[] }> {
+  const res = await apiFetch(`${API_BASE}/api/dlclient/intake`, { headers: getAuthHeaders() });
+  if (!res.ok) return failWith(res, 'Could not load the watch folders');
+  return res.json();
+}
+
+export async function saveIntake(config: IntakeConfig): Promise<{ config: IntakeConfig; problems: string[] }> {
+  const res = await apiFetch(`${API_BASE}/api/dlclient/intake`, { method: 'PUT', headers: getAuthHeaders(), body: JSON.stringify(config) });
+  if (!res.ok) return failWith(res, 'Could not save the watch folders');
   return res.json();
 }

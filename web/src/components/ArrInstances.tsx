@@ -2,7 +2,8 @@
 import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AlertTriangle, Boxes, Check, CheckCircle2, Copy, Film, Globe, Music, Plug, Plus, RotateCcw, Trash2, Tv, X, XCircle } from 'lucide-react';
-import { ArrCallbackStatus, fetchArrCallbacks, setupArrCallback, testArrCallback, testArrConnection, triggerArrSyncNow } from '../services/api';
+import { ArrCallbackStatus, DownloadClientInstance, fetchArrCallbacks, fetchDownloadClients, setupArrCallback, testArrCallback, testArrConnection, triggerArrSyncNow } from '../services/api';
+import { DownloadClientPanel } from './DownloadClientPanel';
 import { AppConfig, ArrNodeConfig, ArrTestConnectionResponse, ZoneConfig } from '../types';
 
 export type ArrApp = 'sonarr' | 'radarr' | 'lidarr';
@@ -454,7 +455,10 @@ const InstanceCard: React.FC<{
   conduitUrl: string;
   dirty: boolean;
   onCallbackStatus: (s: ArrCallbackStatus) => void;
-}> = ({ config, app, scope, node, setConfig, callback, callbacksLoading, conduitUrl, dirty, onCallbackStatus }) => {
+  dlClient?: DownloadClientInstance;
+  onDlClient: (next: DownloadClientInstance) => void;
+  reloadDlClients: () => void;
+}> = ({ config, app, scope, node, setConfig, callback, callbacksLoading, conduitUrl, dirty, onCallbackStatus, dlClient, onDlClient, reloadDlClients }) => {
   const info = APP_INFO[app];
   const id = `${app}-${scope}`;
   const replicas = getReplicas(config, app, scope);
@@ -560,6 +564,16 @@ const InstanceCard: React.FC<{
         manualUrl={webhook}
       />
 
+      <DownloadClientPanel
+        label={node.name || info.label}
+        zoneId={scope === GLOBAL ? null : scope}
+        instance={dlClient}
+        conduitUrl={conduitUrl}
+        dirty={dirty}
+        onChange={onDlClient}
+        onReload={reloadDlClients}
+      />
+
       <div className="space-y-3 border-t border-slate-800 pt-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -635,9 +649,23 @@ export const ArrInstances: React.FC<{
     }
     setCallbacksLoading(false);
   };
+  const [dlClients, setDlClients] = useState<DownloadClientInstance[]>([]);
+  const loadDlClients = async () => {
+    try {
+      setDlClients(await fetchDownloadClients());
+    } catch {
+      // Shown per instance as "loading"; the webhook check above reports connection problems.
+    }
+  };
+  const dlClientFor = (app: ArrApp, scope: Scope) => dlClients.find((d) => d.app === app && (d.zone_id || GLOBAL) === scope);
+  const replaceDlClient = (next: DownloadClientInstance) =>
+    setDlClients((list) => [...list.filter((d) => !(d.app === next.app && (d.zone_id || null) === (next.zone_id || null))), next]);
   // Check once the saved settings match what's on screen (the check uses the saved ones).
   useEffect(() => {
-    if (!dirty) loadCallbacks();
+    if (!dirty) {
+      loadCallbacks();
+      loadDlClients();
+    }
   }, [dirty]);
   const callbackFor = (app: ArrApp, scope: Scope) =>
     callbacks.find((c) => c.app === app && (c.zone_id || GLOBAL) === scope);
@@ -756,6 +784,9 @@ export const ArrInstances: React.FC<{
                 conduitUrl={conduitUrl}
                 dirty={dirty}
                 onCallbackStatus={replaceCallback}
+                dlClient={dlClientFor(app, s)}
+                onDlClient={replaceDlClient}
+                reloadDlClients={loadDlClients}
               />
             ))}
 

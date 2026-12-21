@@ -10,6 +10,7 @@ import {
 import { AggregateStats, UserRecord } from '../types';
 import { useServerVersion } from '../hooks/useServerVersion';
 import { enrichAllTorrents, toggleTurtleModeAll } from '../services/api';
+import { NotificationBell } from './Notices';
 import { useToast } from '../context/ToastContext';
 
 interface NavbarProps {
@@ -156,6 +157,7 @@ export const Navbar: React.FC<NavbarProps> = ({
 
         {/* Theme & User Profile */}
         <div className="flex items-center space-x-3 border-l border-slate-800 pl-4">
+          <NotificationBell />
           {onNavigateToLogs && (
             <button
               onClick={onNavigateToLogs}

@@ -7,6 +7,7 @@ pub mod integration_routes;
 pub mod metrics_routes;
 pub mod node_routes;
 pub mod op_error;
+pub mod notice_routes;
 pub mod openapi;
 pub mod poster_routes;
 pub mod search_routes;
@@ -129,6 +130,23 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/api/arr/pipeline/{id}/re-search", post(arr_routes::re_search_pipeline_item))
         .route("/api/arr/search/releases", get(arr_routes::search_releases))
         .route("/api/arr/search/grab", post(arr_routes::grab_release))
+        .route("/api/arr/pipeline/{id}/import", post(crate::dlclient::setup::import_grab))
+
+        // Conduit as a download client (qBittorrent Web API for Sonarr/Radarr/Lidarr) and its setup
+        .route("/api/dlclient/instances", get(crate::dlclient::setup::list_instances))
+        .route("/api/dlclient/instances/inspect", post(crate::dlclient::setup::inspect))
+        .route("/api/dlclient/instances/routing", put(crate::dlclient::setup::save_routing))
+        .route("/api/dlclient/instances/connect", post(crate::dlclient::setup::connect))
+        .route("/api/dlclient/instances/disconnect", post(crate::dlclient::setup::disconnect))
+        .route("/api/dlclient/library", get(notice_routes::library))
+        .route("/api/dlclient/catalog", get(notice_routes::catalog))
+        .route("/api/dlclient/intake", get(notice_routes::get_intake).put(notice_routes::put_intake))
+        .route("/api/notices", get(notice_routes::list))
+        .route("/api/notices/read", post(notice_routes::mark_read))
+        .route("/api/notices/{id}/dismiss", post(notice_routes::dismiss))
+        .route("/api/notices/{id}/import", post(notice_routes::retry_import))
+        .route("/api/notices/{id}/match", post(notice_routes::match_notice))
+        .route("/api/dlclient/{zone}/api/v2/{*call}", axum::routing::any(crate::dlclient::qbit::api))
 
         // Integrations (Plex, Trakt, Notifications, Pipeline Regex, Webhooks)
         .route("/api/plex/inbound", post(webhook_routes::plex_inbound))

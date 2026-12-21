@@ -1,6 +1,7 @@
 // src/engines/mod.rs
 pub mod arr_stats_poller;
 pub mod arr_sync;
+pub mod attention;
 pub mod backup;
 pub mod circuit_breaker;
 pub mod file_sync;
@@ -48,6 +49,22 @@ pub fn start_all_engines(
         let (config_mgr, pool, db, registry) = (config_mgr.clone(), pool.clone(), db.clone(), registry.clone());
         spawn_supervised("poller", registry.clone(), shutdown_rx.clone(), move || {
             poller::run_poller_loop(config_mgr.clone(), pool.clone(), db.clone(), TaskHandle::new(registry.clone(), "poller"))
+        });
+    }
+
+    // Download client (Conduit as Sonarr/Radarr/Lidarr's qBittorrent)
+    {
+        let (config_mgr, pool, db, registry) = (config_mgr.clone(), pool.clone(), db.clone(), registry.clone());
+        spawn_supervised("download_client", registry.clone(), shutdown_rx.clone(), move || {
+            crate::dlclient::engine::run_loop(config_mgr.clone(), pool.clone(), db.clone(), TaskHandle::new(registry.clone(), "download_client"))
+        });
+    }
+
+    // What needs a person (the bell)
+    {
+        let (config_mgr, db, registry) = (config_mgr.clone(), db.clone(), registry.clone());
+        spawn_supervised("attention", registry.clone(), shutdown_rx.clone(), move || {
+            attention::run_attention_loop(config_mgr.clone(), db.clone(), TaskHandle::new(registry.clone(), "attention"))
         });
     }
 

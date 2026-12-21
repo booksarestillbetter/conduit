@@ -71,7 +71,7 @@ pub async fn ws_handler(
 
 /// Topics a client may subscribe to. `events` carries the audit and sign-in log, so it's for
 /// admins only.
-const OPEN_TOPICS: &[&str] = &["pipeline", "arr_stats", "platform_health"];
+const OPEN_TOPICS: &[&str] = &["pipeline", "arr_stats", "platform_health", "notices"];
 const ADMIN_TOPICS: &[&str] = &["events"];
 
 fn topic_allowed(topic: &str, grant: &crate::auth::WsGrant) -> bool {

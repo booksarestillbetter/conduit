@@ -40,6 +40,7 @@ pub async fn run_health_monitor_loop(
     // Last state seen for every engine, and when a problem with it was last logged.
     let mut engine_seen: HashMap<String, (EngineState, Option<String>)> = HashMap::new();
     let mut engine_logged: HashMap<String, Instant> = HashMap::new();
+    let mut rounds: u32 = 0;
 
     loop {
         heartbeat_sleep(&handle, Duration::from_secs(30)).await;
@@ -93,6 +94,27 @@ pub async fn run_health_monitor_loop(
                     current_checks.push((key, format!("{} \"{}\" ({})", app.label(), instance.node.name, scope), status));
                 }
             }
+        }
+
+        // What the bell lists. After a start, wait until a service had time to fail twice, so
+        // a notice from before the restart isn't closed and opened again.
+        rounds = rounds.saturating_add(1);
+        if rounds > 3 {
+            let down: Vec<crate::db::NewNotice> = current_checks
+                .iter()
+                .filter_map(|(key, name, status)| match status {
+                    ServiceStatus::Offline(err) if failure_counts.get(key).is_some_and(|c| *c >= 1) => Some(crate::db::NewNotice {
+                        key: format!("service:{key}"),
+                        kind: "service".into(),
+                        title: format!("{name} can't be reached"),
+                        message: err.clone(),
+                        ..Default::default()
+                    }),
+                    _ => None,
+                })
+                .collect();
+            // Not announced from here: the alert below is.
+            let _ = db.notices_sync("service:", &down);
         }
 
         // 5. Evaluate state transitions and dispatch alerts

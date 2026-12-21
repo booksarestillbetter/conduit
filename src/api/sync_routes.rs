@@ -19,10 +19,10 @@ use utoipa::{IntoParams, ToSchema};
 // text can change at runtime.
 static TIER1_MUSIC_CORRECTION_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(FLAC|MP3|320kbps|V0|ALAC|AAC|WAV|Lossless|24bit)\b").unwrap());
 static TIER1_TV_CORRECTION_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(\bS\d{1,2}E\d{1,3}\b|\b\d{1,2}x\d{1,2}\b|\bSeason\s*\d+\b|\bS\d{1,2}\b)").unwrap());
-static BUILTIN_TV_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(\bS\d{1,2}E\d{1,3}\b|\b\d{1,2}x\d{1,2}\b|\bSeason\s*\d+\b|\bS\d{1,2}\b|\b\d{4}\.\d{2}\.\d{2}\b|\.S\d{2}\.|\bE\d{2,3}\b)").unwrap());
-static BUILTIN_MUSIC_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(FLAC|MP3|320kbps|V0|ALAC|AAC|WAV|Lossless)\b").unwrap());
+pub(crate) static BUILTIN_TV_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(\bS\d{1,2}E\d{1,3}\b|\b\d{1,2}x\d{1,2}\b|\bSeason\s*\d+\b|\bS\d{1,2}\b|\b\d{4}\.\d{2}\.\d{2}\b|\.S\d{2}\.|\bE\d{2,3}\b)").unwrap());
+pub(crate) static BUILTIN_MUSIC_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(FLAC|MP3|320kbps|V0|ALAC|AAC|WAV|Lossless)\b").unwrap());
 static BUILTIN_ANIME_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\[[a-zA-Z0-9_\-]+\]").unwrap());
-static BUILTIN_MOVIE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(\b(19\d\d|20\d\d)\b.*(1080p|2160p|720p|bluray|web-dl|webrip|remux|dvdrip|x264|x265|hevc|ddp5\.1|ac3|atmos|dts)|(1080p|2160p|720p).*(bluray|web-dl|webrip|remux))").unwrap());
+pub(crate) static BUILTIN_MOVIE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(\b(19\d\d|20\d\d)\b.*(1080p|2160p|720p|bluray|web-dl|webrip|remux|dvdrip|x264|x265|hevc|ddp5\.1|ac3|atmos|dts)|(1080p|2160p|720p).*(bluray|web-dl|webrip|remux))").unwrap());
 
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct EventQueryParams {
@@ -602,6 +602,7 @@ pub async fn notify_download(
     let _ = db.log_event("file_sync", "info", &log_msg, None);
     let copy_ok = payload.copy_ok.unwrap_or(true);
     crate::api::fetcher_setup_routes::record_staged(&node_str, &name_str, copy_ok);
+    crate::dlclient::on_staged(&db, &*config_mgr.get().await, payload.hash.as_deref(), &name_str, &node_str, &target_str, copy_ok);
     if !copy_ok {
         let _ = db.log_event(
             "fetcher_hook",

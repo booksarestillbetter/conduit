@@ -1,6 +1,7 @@
 // web/src/App.tsx
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { Navbar } from './components/Navbar';
+import { NoticesProvider } from './components/Notices';
 import { Sidebar } from './components/Sidebar';
 import { TorrentTable } from './components/TorrentTable';
 import { BulkActionBar } from './components/BulkActionBar';
@@ -123,7 +124,7 @@ export const App: React.FC = () => {
   }, [activeZone, zones]);
 
   // Telemetry & WebSocket Hook
-  const { stats, torrents, statusCounts, pendingFetches, trackerCounts, isConnected, pipelineItems, recentEvents, arrStats, engines } = useTelemetry(activeNode, search, statusFilter, trackerFilter, activeZoneNodeNames, !!user);
+  const { stats, torrents, statusCounts, pendingFetches, trackerCounts, isConnected, pipelineItems, recentEvents, arrStats, engines, noticesTick } = useTelemetry(activeNode, search, statusFilter, trackerFilter, activeZoneNodeNames, !!user);
 
   useEffect(() => {
     checkInitialState();
@@ -397,6 +398,11 @@ export const App: React.FC = () => {
   const isSetupView = currentRoute.startsWith('/setup');
 
   return (
+    <NoticesProvider
+      enabled={!!user && (user.is_admin || ['admin', 'operator'].includes(user.role ?? ''))}
+      isAdmin={!!user && (user.is_admin || user.role === 'admin')}
+      tick={noticesTick}
+    >
     <div className="dark flex flex-col h-screen overflow-hidden bg-slate-950 text-slate-100">
       <Navbar
         stats={stats}
@@ -557,5 +563,6 @@ export const App: React.FC = () => {
         onConfirm={handleConfirmDelete}
       />
     </div>
+    </NoticesProvider>
   );
 };

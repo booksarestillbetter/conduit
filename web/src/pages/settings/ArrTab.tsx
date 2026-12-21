@@ -1,4 +1,5 @@
 import { ArrInstances, arrSettingsKey } from '../../components/ArrInstances';
+import { WatchFolders } from '../../components/WatchFolders';
 import type { AppConfig } from '../../types';
 import type { SettingsState } from './state';
 
@@ -23,6 +24,7 @@ export default function ArrTab({ s, config }: { s: SettingsState; config: AppCon
         adding={addingArr}
         setAdding={setAddingArr}
       />
+      <div className="mt-6"><WatchFolders config={config} /></div>
     </>
   );
 }

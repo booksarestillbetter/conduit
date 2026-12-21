@@ -291,7 +291,7 @@ where
 
                 // Try API Token hash lookup in DB
                 let token_hash = hash_api_token(token);
-                if let Ok(Some(tok_rec)) = db.verify_and_touch_token_async(&token_hash).await {
+                if let Ok(Some(tok_rec)) = db.verify_and_touch_token_async(&token_hash).await.map(|t| t.filter(|t| !crate::dlclient::is_download_client_token(&t.scopes))) {
                     let tok_is_admin = tok_rec.scopes.contains(&"admin".to_string()) || tok_rec.scopes.contains(&"*".to_string());
                     return Ok(RequireAuth(AuthContext {
                         user_id: tok_rec.id,
@@ -367,7 +367,7 @@ where
             .and_then(|h| h.to_str().ok())
         {
             let token_hash = hash_api_token(api_key_header.trim());
-            if let Ok(Some(tok_rec)) = db.verify_and_touch_token_async(&token_hash).await {
+            if let Ok(Some(tok_rec)) = db.verify_and_touch_token_async(&token_hash).await.map(|t| t.filter(|t| !crate::dlclient::is_download_client_token(&t.scopes))) {
                 let tok_is_admin = tok_rec.scopes.contains(&"admin".to_string()) || tok_rec.scopes.contains(&"*".to_string());
                 return Ok(RequireAuth(AuthContext {
                     user_id: tok_rec.id,

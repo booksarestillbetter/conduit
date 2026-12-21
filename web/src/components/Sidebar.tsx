@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { AggregateStats, AppConfig, ZoneConfig } from '../types';
 import { fetchUiConfig } from '../services/api';
+import { useNotices } from './Notices';
 import { safeHttpUrl } from '../utils/safeUrl';
 
 interface SidebarProps {
@@ -131,6 +132,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const mediaPortalUrl = safeHttpUrl(config?.system?.media_portal_url);
   const mediaPortalLabel = config?.system?.media_portal_label || 'Media Portal';
 
+  const attention = useNotices().data.open.filter((n) => n.kind !== 'service').length;
   const mainNav = [
     { path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { path: '/fetchers', label: 'Fetchers', icon: Layers },
@@ -180,6 +182,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
               >
                 <Icon className="h-4 w-4" />
                 <span>{item.label}</span>
+                {item.path === '/pipeline' && attention > 0 && (
+                  <span className="ml-auto rounded-full bg-amber-500 px-1.5 text-[10px] font-bold leading-4 text-slate-950" title={`${attention} need attention`}>{attention}</span>
+                )}
               </button>
             );
           })}

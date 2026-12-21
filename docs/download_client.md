@@ -1,0 +1,168 @@
+# Conduit as the download client for Sonarr, Radarr and Lidarr
+
+Conduit can stand in for qBittorrent in Sonarr, Radarr and Lidarr. The Arr app hands each release
+to Conduit, Conduit sends it to the fetcher you chose for that instance, and tells the Arr app when
+the files are ready to import. No Arr fork or plugin is needed: the Arr apps' own qBittorrent client
+talks to Conduit.
+
+Why bother, when the Torrent Blackhole client already works? Blackhole hands over a `.torrent` file
+and later finds "a file in a folder". It never learns which download is which, so it matches
+finished files by name. A release whose files are named differently from the release ends up as
+"Unknown Movie" or "Unable to parse file" and waits for a person. With Conduit as the client, every
+download is tracked by its **infohash** from grab to import, so the Arr app always knows what each
+one is for.
+
+## Setting it up
+
+Settings → Arr Stack → each instance has a **Download client** panel.
+
+1. **Send downloads to**: the fetcher for this instance. A zone with a single fetcher uses it
+   without asking; otherwise pick one. Conduit never guesses between fetchers.
+2. **If it's offline**: wait for it (the download is held and added when it's back) or use a
+   second fetcher.
+3. **Queue folder as the fetcher sees it / as the Arr app sees it**: the path mapping between where
+   the fetcher's done-hook copies finished downloads and where the Arr app reads the same folder.
+   **Check** fills these in from the instance's Blackhole settings.
+4. **Use Conduit as …'s download client** shows what will change, then:
+   - makes a key that only works for this instance's download client (it can't call anything else
+     in Conduit, and Conduit's other keys can't call the download client);
+   - adds a qBittorrent client named "Conduit" in the Arr app (URL base
+     `/api/dlclient/<zone>`, the key in its API Key field, priority 1). The Arr app tests it before
+     saving;
+   - deals with the existing Torrent Blackhole clients. The default, **turn off once the downloads it
+     started are imported**, drops them to the lowest priority now, and Conduit turns them off when
+     nothing they started is still on a fetcher or in the Arr app's queue. (Both read the same queue
+     folder, so while a Blackhole client is on, the Arr app lists each finished download twice.)
+
+The Arr app still chooses the release. If the quality isn't what you expected, look at the item's quality
+profile in the Arr app: Conduit downloads whatever it's sent.
+
+The handover waits for everything Blackhole started, including downloads stuck in the Arr app's queue
+waiting for a manual import. Import or remove those and Conduit turns Blackhole off within a few minutes. Hidden
+folders in the queue folder (a sync tool's, say) don't count, though Blackhole lists them as downloads.
+
+**Stop using Conduit** removes the client from the Arr app, can turn its Blackhole clients back on,
+and revokes the key. Downloads already on the fetchers carry on.
+
+Use the **Callback to Conduit** panel too: with the Arr app's webhook pointed at Conduit, Conduit hears
+about grabs and imports straight away instead of from the next poll.
+
+## What happens to a download
+
+| Step | Conduit | The Arr app sees |
+|---|---|---|
+| Grab | Reads the infohash from the `.torrent` or magnet, sends it to the fetcher (or holds it), and files a grab record under the hash. The Arr app's Grab webhook fills in the movie/episodes. | `downloading`, `queuedDL` while held |
+| Downloading | Follows the torrent on its fetcher. | progress, speed, ETA |
+| Finished | The fetcher's done-hook copies it to the queue folder and tells Conduit. | `moving` |
+| Ready | The Arr app's filesystem API shows the files (within 2 % of the size). | `stoppedUP`, path in the Arr app's terms |
+| Imported | The Arr app imports and removes it from the client. The torrent keeps seeding on the fetcher. | gone from the queue |
+
+Conduit reports the **release title the Arr app grabbed** as the download's name, not the torrent's own
+name. Sonarr and Radarr parse that name, so a file called `movie-final-cut.mkv` still imports as the
+right movie or episode.
+
+## Which queue folder a download goes to
+
+The done-hook asks Conduit where a finished download goes, and Conduit decides by the kind of media and the
+release name, not by which fetcher ran it. A name with a 4K marker (`2160p`, `4K`, `UHD`; the list is in
+Settings → Node Media Routing) goes to the 4K folder (`movieUHDqueue`, `tvUHDqueue`), anything else to the
+normal one. So a 2160p release grabbed by your main Radarr lands in `movieUHDqueue`, and that Radarr needs to
+see that folder too.
+
+**Check** lists the folders an instance's downloads can land in, going by its fetchers. (When a zone has its own
+instance of the app, the global one's 4K folder isn't listed.) On an instance that only grabs 4K, a ✗
+on the normal folder (`movieQueue`) matters only for a release whose name has no 4K marker. To rule that out,
+set **Per-Node Media Folder Overrides** for the 4K fetcher (Settings → Node Media Routing): Movies →
+`/media/queue/movieUHDqueue/`, TV → `/media/queue/tvUHDqueue/`. Everything from that fetcher then goes to the
+4K folders, and Check lists only those.
+
+## Torrents you add yourself
+
+Settings → Arr Stack → **Torrents you add yourself** covers what didn't come from an Arr app. Both parts are
+off until you turn them on, and only work for instances that use Conduit as their download client.
+
+**Watch folders.** Choose a main folder as Conduit sees it (say `/queue/watch`) and one or more folders in it,
+each for the global stack or a zone (`general`, `4k`), and for one app if you like. Drop a `.torrent` file, or a
+`.magnet` file holding a magnet link, in one of them. Conduit makes missing folders, looks every 30 seconds,
+sends the torrent to that instance's fetcher, and moves the file to `added`. A file it can't read goes to
+`failed` with a notice. If the Arr app or the routing isn't there, the file stays put, Conduit keeps trying, and
+a notice says why. Don't use a folder a fetcher already watches, or both will take the file.
+
+**Torrents added straight on a fetcher** (or with Conduit's Add Torrent). When this is on, Conduit picks up
+torrents added from then on, on fetchers an instance sends its downloads to. Ones already there, ones an Arr app
+sent some other way, complete torrents that downloaded nothing (moved or cross-seeded), and names that don't
+look like a movie, show or album are left alone.
+
+Either way Conduit works out the app from the name, then asks that app what the release is. If it's in the app's
+library, the download joins its queue and imports like any other. If not, it still downloads, and a notice asks
+you to **pick what it is**; dismiss it to leave the torrent alone.
+
+The picker searches the Arr app's library, and below that titles that aren't in it yet. When the release name
+clearly means one of them, it's already selected. For a new title, choose the quality profile and library folder
+(filled in with what most of that library uses), and **Add to Radarr and use it** adds it and matches the download
+in one step. The Arr app isn't asked to search, since the download is already here, and a new show only watches for
+future episodes. Conduit never adds a title without being told to. Music has to be added and matched in Lidarr.
+
+Removing one of these from the Arr app's queue never takes the torrent off the fetcher.
+
+With this on, you don't need Blackhole for hand-added torrents. (A disabled Blackhole client scans nothing.)
+
+## What needs attention
+
+The bell at the top right lists what needs a person, until it's fixed or you dismiss it, with a history of what
+happened below. The same list is on the dashboard and under **Needs attention** on the Pipeline page. Admins and
+operators see it.
+
+| It says | What to do |
+|---|---|
+| The app doesn't recognise it | Pick the movie or episodes (it can add a new title), or dismiss it. |
+| A download waits for its fetcher, wasn't copied to the queue folder, or the Arr app can't see it | The notice says why. It clears itself once that's fixed. |
+| The Arr app won't import it | Try importing again, or pick what it is. A real rejection is never forced. |
+| Stuck in an Arr app's queue (not sent through Conduit) | Finish it in that app; the notice links to its queue. |
+| A file in a queue folder that nothing is tracking (after about two hours) | Import it as something, or dismiss it. Conduit never deletes it. When a zone has its own Radarr or Sonarr, the 4K folders are checked only for that zone's instance. |
+| A fetcher or app can't be reached | It clears itself when it's back. |
+
+A dismissed problem comes back only if it goes away and happens again. New problems with downloads are also sent
+to your notification channels once, together in one message.
+
+When a leftover file's name says nothing at all, Radarr and Sonarr can't run their checks on it. Conduit then
+imports it only if the library has no file yet for what you picked.
+
+## When an import doesn't happen by itself
+
+If the Arr app still hasn't imported a ready download after 20 minutes and its queue says it needs
+help (`importBlocked`, `importPending`), Conduit does what a person would do in the Arr app's Manual
+Import screen: it lists the download's files, fills in the movie (or series and episodes) from the grab
+record, lets the Arr app check them again with that, and imports only the files that then pass every
+check. A real rejection (not an upgrade, a sample, missing audio) is never forced. It tries up to three
+times. The Pipeline page has an **Import** button for the same thing on demand.
+
+Lidarr imports that need help have to be finished in Lidarr (Activity → Queue).
+
+## Unregistered torrents
+
+Unchanged: when a tracker says a torrent is unregistered, the pipeline blocklists the release in the
+Arr app (found by infohash), removes the torrent from the fetcher, and searches for a replacement for
+just that movie, episode or season. Conduit never deletes library files.
+
+## What Conduit doesn't do
+
+Seeding limits, pausing, queue order, tags and "force start" from the Arr app are accepted and ignored:
+seeding is Conduit's to manage (the space manager keeps seeding as long as it can). When the Arr app
+removes a download that has finished, the torrent stays on the fetcher; only a download that hasn't
+finished is taken off the fetcher (with its data, if the Arr app asks).
+
+## The API
+
+The qBittorrent Web API v2 subset the Arr apps use is served at `/api/dlclient/<zone>/api/v2/…`
+(`<zone>` is `global` or the zone id): `auth/login`, `app/version`, `app/webapiVersion`,
+`app/preferences`, `torrents/categories`, `torrents/createCategory`, `torrents/add`, `torrents/info`,
+`torrents/properties`, `torrents/files`, `torrents/delete`, `torrents/setCategory`, and no-ops for the
+rest. It signs in with the instance's key as a Bearer token (the API Key field), or as the password
+on `auth/login`.
+
+Settings: `GET /api/dlclient/instances`, `POST /api/dlclient/instances/inspect`,
+`PUT /api/dlclient/instances/routing`, `POST /api/dlclient/instances/connect`,
+`POST /api/dlclient/instances/disconnect`, and `POST /api/arr/pipeline/{id}/import`. Watch folders: `GET`/`PUT /api/dlclient/intake`. The picker: `GET /api/dlclient/library` and `/catalog`. Notices:
+`GET /api/notices`, `POST /api/notices/read`, and `POST /api/notices/{id}/dismiss`, `/import` and `/match`. See
+`/swagger-ui`.

@@ -1389,6 +1389,7 @@ pub async fn process_sonarr_inbound_direct(
         let _ = state.db.log_event("sonarr", "info", "Sonarr test webhook connection received & verified", None);
         return Ok(Json(json!({"status": "ok", "message": "Sonarr test connection verified"})));
     }
+    crate::dlclient::on_arr_event(&state, event_type, &payload);
     schedule_plex_update(&state, crate::config::ArrApp::Sonarr, event_type, &payload, zone_id.as_deref()).await;
     if event_type.eq_ignore_ascii_case("Health") || event_type.eq_ignore_ascii_case("HealthRestored") {
         return handle_arr_health_event(&state, "sonarr", &payload, zone_id.as_deref()).await;
@@ -1799,6 +1800,7 @@ pub async fn process_radarr_inbound_direct(
         let _ = state.db.log_event("radarr", "info", "Radarr test webhook connection received & verified", None);
         return Ok(Json(json!({"status": "ok", "message": "Radarr test connection verified"})));
     }
+    crate::dlclient::on_arr_event(&state, event_type, &payload);
     schedule_plex_update(&state, crate::config::ArrApp::Radarr, event_type, &payload, zone_id.as_deref()).await;
     if event_type.eq_ignore_ascii_case("Health") || event_type.eq_ignore_ascii_case("HealthRestored") {
         return handle_arr_health_event(&state, "radarr", &payload, zone_id.as_deref()).await;
@@ -2163,6 +2165,7 @@ pub async fn process_lidarr_inbound_direct(
         let _ = state.db.log_event("lidarr", "info", "Lidarr test webhook connection received & verified", None);
         return Ok(Json(json!({"status": "ok", "message": "Lidarr test connection verified"})));
     }
+    crate::dlclient::on_arr_event(&state, event_type, &payload);
     if event_type.eq_ignore_ascii_case("Health") || event_type.eq_ignore_ascii_case("HealthRestored") {
         return handle_arr_health_event(&state, "lidarr", &payload, zone_id.as_deref()).await;
     }

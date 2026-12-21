@@ -45,6 +45,9 @@ pub async fn update_settings(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let prev = config_mgr.get().await;
     new_config.restore_redacted_secrets(&prev);
+    // Download-client routing has its own endpoints; a settings page opened earlier must not undo them.
+    new_config.download_clients = prev.download_clients.clone();
+    new_config.intake = prev.intake.clone();
     if let Err(problems) = new_config.validate() {
         return Err((StatusCode::BAD_REQUEST, Json(json!({"error": problems.join(" "), "problems": problems}))));
     }

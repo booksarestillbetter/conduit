@@ -993,3 +993,66 @@ export interface TopTorrentEntry {
   rate_download: number;
   media_type: 'tv' | 'movie' | 'music' | 'unknown';
 }
+
+/** Something behind the bell: a problem that needs someone, or something that happened. */
+export interface Notice {
+  id: number;
+  key: string;
+  kind: string;
+  status: 'open' | 'resolved' | 'dismissed' | 'info';
+  title: string;
+  message: string;
+  target: string | null;
+  app: string | null;
+  zone_id: string | null;
+  opened_at: string;
+  closed_at: string | null;
+  read: boolean;
+  /** Open ones only. */
+  instance?: string | null;
+  link?: string | null;
+}
+
+export interface NoticeList {
+  open: Notice[];
+  history: Notice[];
+  unread: number;
+}
+
+export interface LibraryItem {
+  id: number;
+  title: string;
+  year: number | null;
+}
+
+/** A title an Arr app could add. */
+export interface CatalogItem {
+  /** TMDB id for a movie, TVDB id for a show. */
+  catalog_id: number;
+  title: string;
+  year: number | null;
+  overview: string | null;
+  poster_url: string | null;
+}
+
+export interface Catalog {
+  items: CatalogItem[];
+  profiles: Array<{ id: number; name: string }>;
+  root_folders: string[];
+  default_profile: number | null;
+  default_root: string | null;
+}
+
+export interface WatchFolder {
+  path: string;
+  zone: string | null;
+  app: string | null;
+}
+
+export interface IntakeConfig {
+  watch_enabled: boolean;
+  root: string;
+  folders: WatchFolder[];
+  adopt: boolean;
+  adopt_since: number;
+}

@@ -398,6 +398,12 @@ pub async fn run_pipeline_loop(
                     &format!("Handled unregistered torrent '{}' on '{}' (reason: {}; removed: {removed}; searched: {re_searched})", t.name, t.node, error_reason),
                     None,
                 );
+                let what = match (removed, re_searched) {
+                    (true, true) => "Its tracker no longer has it. Removed it from the fetcher and searched for a replacement.",
+                    (true, false) => "Its tracker no longer has it. Removed it from the fetcher.",
+                    _ => "Its tracker no longer has it. Searched for a replacement.",
+                };
+                db.notice_info(&format!("Unregistered: {}", t.name), what, Some(&t.hash_string));
             }
         }
 

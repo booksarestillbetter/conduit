@@ -62,6 +62,11 @@ impl ReadPool {
 /// Runs blocking database work without holding up the async runtime: on a multi-threaded Tokio
 /// runtime the worker hands its other tasks to the rest of the pool first (`block_in_place`),
 /// which does for every database call what `spawn_blocking` would, without changing callers.
+mod dlclient;
+mod notices;
+pub use dlclient::DlItem;
+pub use notices::{NewNotice, Notice};
+
 fn blocking<R>(f: impl FnOnce() -> R) -> R {
     match tokio::runtime::Handle::try_current() {
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
@@ -410,6 +415,55 @@ impl Database {
                 last_used_at TEXT
             );
 
+            CREATE TABLE IF NOT EXISTS dlclient_items (
+                hash TEXT PRIMARY KEY,
+                app TEXT NOT NULL,
+                zone_id TEXT,
+                category TEXT NOT NULL DEFAULT '',
+                name TEXT NOT NULL,
+                node TEXT,
+                status TEXT NOT NULL,
+                size INTEGER NOT NULL DEFAULT 0,
+                fetcher_path TEXT,
+                content_path TEXT,
+                content_is_dir INTEGER NOT NULL DEFAULT 0,
+                torrent_b64 TEXT,
+                magnet TEXT,
+                paused INTEGER NOT NULL DEFAULT 0,
+                message TEXT,
+                import_attempts INTEGER NOT NULL DEFAULT 0,
+                added_at TEXT NOT NULL,
+                last_seen_at TEXT,
+                completed_at TEXT,
+                staged_at TEXT,
+                ready_at TEXT,
+                imported_at TEXT,
+                removed_at TEXT,
+                updated_at TEXT NOT NULL,
+                release_title TEXT,
+                origin TEXT,
+                needs_match INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_dlclient_items_status ON dlclient_items(status);
+
+            CREATE TABLE IF NOT EXISTS notices (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                key TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 0,
+                title TEXT NOT NULL,
+                message TEXT NOT NULL,
+                target TEXT,
+                app TEXT,
+                zone_id TEXT,
+                opened_at TEXT NOT NULL,
+                closed_at TEXT,
+                read INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_notices_active ON notices(active, key);
+            CREATE INDEX IF NOT EXISTS idx_notices_status ON notices(status);
+
             CREATE TABLE IF NOT EXISTS pipeline_rules (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -649,6 +703,9 @@ impl Database {
         let _ = conn.execute("ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0", []);
         // The busiest torrents of each stored minute (JSON), so the 72h chart can say who caused a spike.
         let _ = conn.execute("ALTER TABLE bandwidth_history_downsampled ADD COLUMN top_torrents TEXT", []);
+        let _ = conn.execute("ALTER TABLE dlclient_items ADD COLUMN release_title TEXT", []);
+        let _ = conn.execute("ALTER TABLE dlclient_items ADD COLUMN origin TEXT", []);
+        let _ = conn.execute("ALTER TABLE dlclient_items ADD COLUMN needs_match INTEGER NOT NULL DEFAULT 0", []);
         let _ = conn.execute("ALTER TABLE arr_grabs ADD COLUMN title TEXT", []);
         let _ = conn.execute("ALTER TABLE arr_grabs ADD COLUMN year INTEGER", []);
         let _ = conn.execute("ALTER TABLE arr_grabs ADD COLUMN overview TEXT", []);
@@ -1544,6 +1601,8 @@ impl Database {
                     download_id = COALESCE(excluded.download_id, arr_grabs.download_id),
                     download_client = COALESCE(excluded.download_client, arr_grabs.download_client),
                     indexer = COALESCE(excluded.indexer, arr_grabs.indexer),
+                    movie_id = COALESCE(arr_grabs.movie_id, excluded.movie_id),
+                    series_id = COALESCE(arr_grabs.series_id, excluded.series_id),
                     season_number = COALESCE(excluded.season_number, arr_grabs.season_number),
                     episode_numbers = COALESCE(excluded.episode_numbers, arr_grabs.episode_numbers),
                     episode_ids = COALESCE(excluded.episode_ids, arr_grabs.episode_ids),
@@ -1603,6 +1662,21 @@ impl Database {
                     record.zone_id
                 ],
             )?;
+            // Conduit's download client files a placeholder row under the infohash when an Arr app
+            // hands it a release (the Arr app hasn't said which item it is yet). When the Arr app's
+            // own Grab lands on the item's real row, fold the placeholder into it.
+            if let Some(did) = record.download_id.as_deref().map(str::trim).filter(|d| d.len() == 40 && d.chars().all(|c| c.is_ascii_hexdigit())) {
+                let stub = did.to_ascii_lowercase();
+                if target_id != stub {
+                    let n = conn.execute(
+                        "DELETE FROM arr_grabs WHERE id = ?1 AND movie_id IS NULL AND series_id IS NULL AND artist_id IS NULL AND album_id IS NULL",
+                        params![stub],
+                    )?;
+                    if n > 0 {
+                        conn.execute("UPDATE arr_grab_history SET grab_id = ?1 WHERE grab_id = ?2", params![target_id, stub])?;
+                    }
+                }
+            }
             // Append to the permanent per-item timeline — see arr_grab_history's schema comment for
             // why this exists alongside the collapsing upsert above rather than instead of it.
             // Skip it when it would repeat the item's latest entry from the last minute: handlers save

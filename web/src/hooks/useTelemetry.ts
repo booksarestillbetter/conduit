@@ -8,7 +8,7 @@ import { useToast } from '../context/ToastContext';
 // Topics pushed over the same WebSocket connection as telemetry, opted into once on connect —
 // see src/api/ws.rs and src/events.rs on the backend. `telemetry` itself (stats + torrents)
 // stays unconditional/un-gated for backward compatibility, so it's not in this list.
-const CHANNEL_TOPICS = ['pipeline', 'events', 'arr_stats', 'platform_health'];
+const CHANNEL_TOPICS = ['pipeline', 'events', 'arr_stats', 'platform_health', 'notices'];
 const RECENT_EVENTS_CAP = 300;
 const PIPELINE_ITEMS_CAP = 150;
 
@@ -134,6 +134,8 @@ export function useTelemetry(
   const [recentEvents, setRecentEvents] = useState<EventLogRecord[]>([]);
   const [arrStats, setArrStats] = useState<ArrStats | null>(null);
   const [engines, setEngines] = useState<EngineStatus[] | null>(null);
+  // Goes up each time the server says the notices changed.
+  const [noticesTick, setNoticesTick] = useState(0);
   const [isConnected, setIsConnected] = useState(false);
   const isConnectedRef = useRef(false);
   const wsRef = useRef<WebSocket | null>(null);
@@ -204,6 +206,7 @@ export function useTelemetry(
     };
 
     const refreshChannelData = () => {
+      setNoticesTick((t) => t + 1);
       Promise.allSettled([
         fetchPipelineItems({ limit: PIPELINE_ITEMS_CAP }).then((items) => { if (!unmounted && Array.isArray(items)) setPipelineItems(items); }),
         fetchEvents({ limit: RECENT_EVENTS_CAP }).then((items) => { if (!unmounted && Array.isArray(items)) setRecentEvents(items); }),
@@ -259,6 +262,8 @@ export function useTelemetry(
                 setArrStats(data.data as ArrStats);
               } else if (data.topic === 'platform_health' && Array.isArray(data.data)) {
                 setEngines(data.data as EngineStatus[]);
+              } else if (data.topic === 'notices') {
+                setNoticesTick((t) => t + 1);
               }
             } else if (data.type === 'resync') {
               // This connection fell behind and missed some updates: reload the lists.
@@ -486,5 +491,6 @@ export function useTelemetry(
     return list;
   }, [allTorrents, activeNode, search, statusFilter, trackerFilter, activeZoneNodeNames]);
 
-  return { stats, torrents, allTorrents, statusCounts, pendingFetches, trackerCounts, isConnected, pipelineItems, recentEvents, arrStats, engines };
+  return {
+    noticesTick, stats, torrents, allTorrents, statusCounts, pendingFetches, trackerCounts, isConnected, pipelineItems, recentEvents, arrStats, engines };
 }

@@ -23,6 +23,7 @@ import {
 import { AggregateStats, ArrStats, EventLogRecord, AppConfig, ArrGrabRecord, SystemHealthOverview, EngineStatus } from '../types';
 import { fetchEvents, fetchArrStats, triggerArrSyncNow, fetchUiConfig, fetchPipelineItems, fetchSystemHealth, fetchEngineHealth, fetchBandwidthHistory } from '../services/api';
 import { BandwidthChart, BandwidthDataPoint } from '../components/BandwidthChart';
+import { OpenNotices, useNotices } from '../components/Notices';
 import { useToast } from '../context/ToastContext';
 
 // The health tab's panel is large and not the first tab: load it when that tab opens.
@@ -85,6 +86,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   pendingFetches,
   onViewPending,
 }) => {
+  const attention = useNotices().data.open.filter((n) => !zone || !n.zone_id || n.zone_id === zone);
   const [events, setEvents] = useState<EventLogRecord[]>([]);
   const [pipelineItems, setPipelineItems] = useState<ArrGrabRecord[]>([]);
   const [arrStats, setArrStats] = useState<ArrStats | null>(null);
@@ -337,6 +339,22 @@ export const Dashboard: React.FC<DashboardProps> = ({
           <div className="mt-2 text-xs text-slate-400">Active fetcher payload size</div>
         </div>
       </div>
+
+      {/* Needs attention: only there when something does */}
+      {attention.length > 0 && (
+        <section className="rounded-2xl border border-amber-500/40 bg-amber-500/5 p-5 shadow-lg">
+          <div className="mb-3 flex items-center justify-between">
+            <h2 className="flex items-center space-x-2 text-sm font-bold text-amber-300">
+              <AlertCircle className="h-5 w-5" />
+              <span>{attention.length === 1 ? '1 thing needs attention' : `${attention.length} things need attention`}</span>
+            </h2>
+            {attention.length > 3 && (
+              <button type="button" onClick={() => { sessionStorage.setItem('pipeline_show', 'attention'); onNavigate('/pipeline'); }} className="text-xs font-semibold text-amber-300 hover:underline">See all</button>
+            )}
+          </div>
+          <OpenNotices items={attention.slice(0, 3)} />
+        </section>
+      )}
 
       {/* Pending Fetches */}
       <button

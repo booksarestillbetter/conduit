@@ -253,6 +253,11 @@ async fn check_storage(group: &[NodeSpace], config: &AppConfig, pool: &FetcherPo
         &format!("Auto-purged {} torrents on {}", purged.len(), label),
         Some(&serde_json::to_string(&purged).unwrap_or_default()),
     );
+    db.notice_info(
+        &format!("Made room on {label}"),
+        &format!("Removed the {} most-seeded torrents to free {:.1} GB.", purged.len(), freed as f64 / GIB),
+        None,
+    );
     let summary = format!(
         "Free space was {:.1} GB, below the {} GB minimum. Removed the {} most-seeded torrents to free {:.1} GB:\n- {}",
         free as f64 / GIB, min_space_gb, purged.len(), freed as f64 / GIB, purged.join("\n- ")

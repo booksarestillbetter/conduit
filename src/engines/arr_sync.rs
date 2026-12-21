@@ -195,7 +195,7 @@ fn map_profile(chosen: Option<&str>, source_name: Option<&String>, target: &Hash
 
 /// Turn a source library entry into an "add" request for the target: everything that only
 /// means something on the source (IDs, paths, files, tags) is dropped.
-fn prepare_item(app: ArrApp, mut item: Value, root_folder: &str, profile: i64, metadata_profile: Option<i64>) -> Value {
+pub(crate) fn prepare_item(app: ArrApp, mut item: Value, root_folder: &str, profile: i64, metadata_profile: Option<i64>) -> Value {
     if let Some(obj) = item.as_object_mut() {
         for key in [
             "id", "path", "folder", "folderName", "rootFolderPath", "movieFile", "movieFileId", "hasFile",
@@ -224,7 +224,7 @@ fn prepare_item(app: ArrApp, mut item: Value, root_folder: &str, profile: i64, m
 }
 
 /// The readable part of an Arr error reply, which is a list of validation failures or an object.
-fn refusal_reason(status: reqwest::StatusCode, body: &str) -> String {
+pub(crate) fn refusal_reason(status: reqwest::StatusCode, body: &str) -> String {
     let parsed: Value = serde_json::from_str(body).unwrap_or_default();
     parsed[0]["errorMessage"]
         .as_str()

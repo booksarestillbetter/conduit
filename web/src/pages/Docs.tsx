@@ -2,12 +2,12 @@
 import React, { useState } from 'react';
 import { 
   BookOpen, Tv, Film, RotateCcw, HardDrive, FolderSync, 
-  Tv2, KeyRound, Shield, Check, Copy, AlertTriangle, ArrowRight, Zap
+  Tv2, KeyRound, Shield, Check, Copy, AlertTriangle, ArrowRight, Zap, Download,
 } from 'lucide-react';
 
 export const Docs: React.FC = () => {
   const [activeSection, setActiveSection] = useState<
-    'overview' | 'arr' | 'replacer' | 'space' | 'sync' | 'plex_trakt' | 'security'
+    'overview' | 'arr' | 'replacer' | 'space' | 'sync' | 'plex_trakt' | 'security' | 'dlclient'
   >('overview');
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
 
@@ -20,15 +20,17 @@ export const Docs: React.FC = () => {
   const origin = window.location.origin;
   const sonarrWebhookUrl = `${origin}/api/sonarr/inbound`;
   const radarrWebhookUrl = `${origin}/api/radarr/inbound`;
+  const lidarrWebhookUrl = `${origin}/api/lidarr/inbound`;
 
   const sections = [
     { id: 'overview', label: '1. Architecture & Overview', icon: BookOpen },
-    { id: 'arr', label: '2. Sonarr & Radarr Webhooks', icon: Tv },
+    { id: 'arr', label: '2. Arr Apps, Webhooks & Zones', icon: Tv },
     { id: 'replacer', label: '3. MediaReplacer & Auto Re-Search', icon: RotateCcw },
     { id: 'space', label: '4. Space Management & Scoring', icon: HardDrive },
     { id: 'sync', label: '5. File Sync & Staging Queues', icon: FolderSync },
     { id: 'plex_trakt', label: '6. Plex & Trakt Sync', icon: Tv2 },
     { id: 'security', label: '7. Encrypted Vault & Security', icon: Shield },
+    { id: 'dlclient', label: '8. Conduit as Download Client', icon: Download },
   ];
 
   return (
@@ -122,9 +124,9 @@ export const Docs: React.FC = () => {
           <section className="space-y-6">
             <div>
               <span className="text-xs font-bold text-sky-400 uppercase tracking-wider">Integration & Notification Hub</span>
-              <h1 className="text-3xl font-extrabold text-slate-100 mt-1">Sonarr & Radarr Centralized Lifecycle</h1>
+              <h1 className="text-3xl font-extrabold text-slate-100 mt-1">Sonarr, Radarr &amp; Lidarr</h1>
               <p className="text-sm text-slate-400 mt-2 leading-relaxed">
-                Connect your Sonarr and Radarr instances directly to Conduit. Conduit bridges release grabs, fetcher downloads, staging queues, and library imports into a unified timeline—and acts as the <strong>Single Source of Truth</strong> for all your Mattermost and Discord notifications.
+                Connect your Sonarr, Radarr and Lidarr instances directly to Conduit. Conduit bridges release grabs, fetcher downloads, staging queues, and library imports into a unified timeline—and acts as the <strong>Single Source of Truth</strong> for all your Mattermost and Discord notifications.
               </p>
             </div>
 
@@ -179,16 +181,35 @@ export const Docs: React.FC = () => {
                     </button>
                   </div>
                 </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-emerald-400 mb-1">Lidarr Inbound Webhook URL</label>
+                  <div className="flex items-center space-x-2">
+                    <input
+                      type="text"
+                      readOnly
+                      value={lidarrWebhookUrl}
+                      className="flex-1 rounded-lg border border-slate-700 bg-slate-950 py-2 px-3 text-xs font-mono text-slate-300 select-all"
+                    />
+                    <button
+                      onClick={() => copyToClipboard(lidarrWebhookUrl, 'lidarr')}
+                      className="flex items-center space-x-1 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-500"
+                    >
+                      {copiedUrl === 'lidarr' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                      <span>{copiedUrl === 'lidarr' ? 'Copied' : 'Copy'}</span>
+                    </button>
+                  </div>
+                </div>
               </div>
             </div>
 
             <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-4">
-              <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">Step 2: Add Webhook in Sonarr / Radarr</h3>
+              <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">Step 2: Add the Webhook in Each App</h3>
               <p className="text-xs text-slate-300 leading-relaxed">
                 Quickest way: add the instance (Step 3), then click <strong className="text-brand-400">Set it up</strong> next to it in <strong className="text-brand-400">Settings &rarr; Arr Stack</strong>. Conduit writes the webhook into the app for you and shows whether events are arriving. To do it by hand:
               </p>
               <ol className="list-decimal list-inside space-y-2 text-xs text-slate-300 leading-relaxed">
-                <li>In Sonarr or Radarr, go to <strong className="text-slate-100">Settings &rarr; Connect</strong>.</li>
+                <li>In Sonarr, Radarr or Lidarr, go to <strong className="text-slate-100">Settings &rarr; Connect</strong>.</li>
                 <li>Click the <strong className="text-slate-100">+ (Add)</strong> button and select <strong className="text-slate-100">Webhook</strong>.</li>
                 <li>Set Name to <strong className="text-brand-400">Conduit Media Hub</strong>.</li>
                 <li>Paste the respective URL from above into the <strong className="text-slate-100">URL</strong> field.</li>
@@ -209,6 +230,12 @@ export const Docs: React.FC = () => {
               <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">Step 3: Add Your Instances</h3>
               <p className="text-xs text-slate-300 leading-relaxed">
                 Navigate to <strong className="text-brand-400">Conduit Settings &rarr; Arr Stack</strong>, click <strong>Add Instance</strong>, choose the app and whether it is global or belongs to a zone, then enter its URL (e.g. <code className="text-sky-300">http://192.168.1.100:8989</code>) and API Key.
+              </p>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                <strong>Zones</strong> are separate stacks, such as a 4K library: each can have its own Sonarr, Radarr and Lidarr, Plex servers and fetchers. There is one global instance of each app plus at most one per zone. A zone instance's webhook address ends in <code className="text-sky-300">?zone=&lt;id&gt;</code>. Any instance can copy its library to another with <strong>Copy this library to</strong>.
+              </p>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                Each instance also has a <strong>Download client</strong> panel, so the app can send its downloads through Conduit. See section 8.
               </p>
               <div className="rounded-xl bg-amber-500/10 border border-amber-500/20 p-3 text-xs text-amber-300 flex items-start space-x-2">
                 <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
@@ -251,21 +278,21 @@ export const Docs: React.FC = () => {
                 </div>
 
                 <div className="flex items-start space-x-3 p-3 rounded-xl bg-slate-950/60 border border-slate-800">
-                  <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-emerald-500/20 text-emerald-400 font-bold text-xs">3</div>
+                  <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-purple-500/20 text-purple-400 font-bold text-xs">3</div>
                   <div>
-                    <h4 className="font-bold text-slate-200">Automated Re-Search Command</h4>
-                    <p className="text-slate-400 mt-0.5">Conduit sends an API command to the Sonarr/Radarr instance the grab came from (the global one, or the zone's own):
-                      <br /><code className="text-emerald-300">POST /api/v3/command &#123; name: "EpisodeSearch", episodeIds: [...] &#125;</code> (Sonarr)
-                      <br /><code className="text-emerald-300">POST /api/v3/command &#123; name: "MoviesSearch", movieIds: [...] &#125;</code> (Radarr)
-                    </p>
+                    <h4 className="font-bold text-slate-200">Dead Torrent Blocklisted & Removed</h4>
+                    <p className="text-slate-400 mt-0.5">The release is blocklisted in the Arr app so it isn't grabbed again. The dead download and its data are removed from the fetcher node only (never from your media library; Sonarr/Radarr replace the library file when the new download imports), and an alert is sent to your Mattermost/Discord channels.</p>
                   </div>
                 </div>
 
                 <div className="flex items-start space-x-3 p-3 rounded-xl bg-slate-950/60 border border-slate-800">
-                  <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-purple-500/20 text-purple-400 font-bold text-xs">4</div>
+                  <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-emerald-500/20 text-emerald-400 font-bold text-xs">4</div>
                   <div>
-                    <h4 className="font-bold text-slate-200">Dead Torrent Cleaned & Dispatched</h4>
-                    <p className="text-slate-400 mt-0.5">The dead download and its data are removed from the fetcher node only (never from your media library; Sonarr/Radarr replace the library file when the new download imports), and an alert is sent to your Mattermost/Discord channels.</p>
+                    <h4 className="font-bold text-slate-200">Automated Re-Search Command</h4>
+                    <p className="text-slate-400 mt-0.5">Conduit sends an API command to the Sonarr/Radarr instance the grab came from (the global one, or the zone's own):
+                      <br /><code className="text-emerald-300">POST /api/v3/command &#123; name: "EpisodeSearch", episodeIds: [...] &#125;</code> (Sonarr; <code className="text-emerald-300">SeasonSearch</code> for a season pack, never the whole series)
+                      <br /><code className="text-emerald-300">POST /api/v3/command &#123; name: "MoviesSearch", movieIds: [...] &#125;</code> (Radarr)
+                    </p>
                   </div>
                 </div>
               </div>
@@ -283,7 +310,7 @@ export const Docs: React.FC = () => {
 
             <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-3 text-xs text-slate-400">
               <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">When Something Is Down</h3>
-              <p><strong className="text-slate-200">Dashboard → Swarm & Health → Platform Health</strong> shows each background engine's state and latest error. The same problems are written to the <strong className="text-slate-200">System Log</strong> (filter: Errors &amp; Warnings Only) when they start, change and clear, and again every 6 hours while they last.</p>
+              <p><strong className="text-slate-200">Dashboard → Swarm & Health → Platform Health</strong> shows each background engine's state and latest error. The same problems are written to the <strong className="text-slate-200">System Log</strong> (filter: Errors &amp; Warnings Only) when they start, change and clear, and again every 6 hours while they last. A fetcher or app that can't be reached is also listed behind the bell at the top right until it's back.</p>
               <p>Errors name the app, the instance and its zone and say what failed. For example, <code className="text-rose-300">connection refused</code> means nothing is listening at that address (the app isn't running or the port is wrong), a timeout points to an overloaded app or a firewall, and a host-name error means the address can't be looked up. To stop alerts for an app you no longer use, remove its instance in <strong className="text-slate-200">Settings → Arr Stack</strong>.</p>
             </div>
           </section>
@@ -379,6 +406,7 @@ export const Docs: React.FC = () => {
                   <li><code>CONDUIT_URL</code>: Base URL for Conduit (default: <code>http://127.0.0.1:4242</code>)</li>
                   <li><code>CONDUIT_API_KEY</code>: Optional API token for secured clusters (e.g. <code>cnd_...</code>)</li>
                   <li><code>CONDUIT_NODE_NAME</code>: Explicit node identifier (e.g. <code>main - general</code>)</li>
+                  <li><code>CONDUIT_INSECURE</code>: Skip the certificate check (self-signed Conduit on a trusted network only)</li>
                   <li><code>CONDUIT_DEBUG</code>: Enable verbose debugging</li>
                 </ul>
               </div>
@@ -387,7 +415,7 @@ export const Docs: React.FC = () => {
             <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-4">
               <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">Continuous Queue Cleaner Engine</h3>
               <p className="text-xs text-slate-300 leading-relaxed">
-                Conduit's background <strong className="text-slate-100">FileSync Engine</strong> regularly sweeps staging directories, prunes empty or imported folders older than the configured threshold (<strong className="text-amber-400">Clean Queue Days</strong>), and maintains clean storage partitions.
+                Conduit's background <strong className="text-slate-100">FileSync Engine</strong> deletes files older than <strong className="text-amber-400">Clean Queue Days</strong> from each node's staging (<code className="text-amber-300">_pre</code>) folders, then the folders left empty. Hidden files are left alone. It doesn't clean the Arr queue folders.
               </p>
             </div>
           </section>
@@ -408,10 +436,10 @@ export const Docs: React.FC = () => {
               <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">Features</h3>
               <div className="space-y-3 text-xs text-slate-300">
                 <div className="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
-                  <strong className="text-slate-100">Multi-Plex Server Refresh:</strong> Trigger library section scans across multiple Plex servers on demand or automatically after file sync.
+                  <strong className="text-slate-100">Multi-Plex Server Refresh:</strong> When Sonarr or Radarr reports an import, rename or delete, Conduit asks Plex to scan just that show's or movie's folder. A zone's instances update only that zone's servers. You can also refresh whole libraries on demand.
                 </div>
                 <div className="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
-                  <strong className="text-slate-100">Trakt OAuth Scrobbler:</strong> Sync watch states, scrobbles, and history between Trakt.tv and your media library.
+                  <strong className="text-slate-100">Trakt:</strong> Movies and episodes the Plex server's owner finishes are added to their Trakt history; other users' plays are ignored. Watched status can also be copied between your Plex servers, with Trakt as the hub.
                 </div>
               </div>
             </div>
@@ -432,7 +460,7 @@ export const Docs: React.FC = () => {
             <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-4">
               <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">Security Architecture</h3>
               <ul className="list-disc list-inside space-y-2 text-xs text-slate-300 leading-relaxed">
-                <li><strong className="text-emerald-400">SQLCipher Database:</strong> The entire SQLite database (<code className="text-slate-200">data/db.sqlite</code>) is encrypted at rest using 256-bit AES-GCM.</li>
+                <li><strong className="text-emerald-400">SQLCipher Database:</strong> The entire SQLite database (<code className="text-slate-200">data/db.sqlite</code>) is encrypted at rest with SQLCipher's AES-256.</li>
                 <li><strong className="text-emerald-400">Encrypted Vault Exports:</strong> Configuration backups are encrypted using Argon2id key derivation + AES-256-GCM.</li>
                 <li><strong className="text-emerald-400">Live Database Rekeying:</strong> Rotate your database passphrase at any time from <strong className="text-brand-400">Conduit Settings &rarr; Vault & Backup</strong>.</li>
                 <li><strong className="text-emerald-400">Scoped API Tokens:</strong> Generate granular tokens (<code className="text-slate-200">cnd_...</code>) with specific permissions for automation.</li>
@@ -445,9 +473,104 @@ export const Docs: React.FC = () => {
                 <li><strong className="text-emerald-400">Serving Conduit over HTTPS:</strong> put a certificate and its key in <code className="text-slate-200">/data/ssl/</code> (e.g. <code className="text-slate-200">fullchain.pem</code> and <code className="text-slate-200">privkey.pem</code>) or set <code className="text-slate-200">CONDUIT_SSL_CERT</code> / <code className="text-slate-200">CONDUIT_SSL_KEY</code>. The container serves HTTPS on port 443 (<code className="text-slate-200">CONDUIT_HTTPS_PORT</code>).</li>
                 <li><strong className="text-emerald-400">Importing a home or company CA:</strong> if an Arr app, Plex or a fetcher uses a certificate from your own CA, Conduit refuses it (<code className="text-slate-200">UnknownIssuer</code>) until it trusts that CA. Copy the CA's <em>public</em> certificate (PEM) into <code className="text-slate-200">/data/ca-certificates/</code> and restart the container. The log then says <code className="text-slate-200">[CONDUIT-CA] Trusting 1 extra CA certificate file(s)</code>, and every outbound connection accepts certificates from that CA. Change the folder with <code className="text-slate-200">CONDUIT_EXTRA_CA_DIR</code>.</li>
                 <li><strong className="text-emerald-400">Never the private key:</strong> files that contain a private key are skipped. The trusted set is rebuilt on every start, so removing a file and restarting stops trusting it.</li>
-                <li><strong className="text-emerald-400">Fetchers over HTTPS:</strong> each fetcher has <strong className="text-brand-400">Use HTTPS</strong> and <strong className="text-brand-400">Check the certificate</strong> in Settings &rarr; Fetchers. Keep the check on for certificates from a public or imported CA. Synapse needs version 2.3 or newer with a certificate set.</li>
+                <li><strong className="text-emerald-400">Fetchers over HTTPS:</strong> each fetcher has <strong className="text-brand-400">Use HTTPS</strong> and <strong className="text-brand-400">Check the certificate</strong> in Settings &rarr; Retrievers. Keep the check on for certificates from a public or imported CA. Synapse needs version 2.3 or newer with a certificate set.</li>
                 <li><strong className="text-emerald-400">Webhooks to Conduit over HTTPS:</strong> Sonarr, Radarr and Lidarr must trust your CA too before they can call an <code className="text-slate-200">https://</code> webhook address. Add the CA to their containers, then use <strong className="text-brand-400">Switch to https://…</strong> in Settings &rarr; Arr Stack; each app tests the address before saving.</li>
               </ul>
+            </div>
+          </section>
+        )}
+
+        {/* 8. Conduit as the download client */}
+        {activeSection === 'dlclient' && (
+          <section className="space-y-6">
+            <div>
+              <span className="text-xs font-bold text-emerald-400 uppercase tracking-wider">Sonarr, Radarr &amp; Lidarr</span>
+              <h1 className="text-3xl font-extrabold text-slate-100 mt-1">Conduit as the Download Client</h1>
+              <p className="text-sm text-slate-400 mt-2 leading-relaxed">
+                The Arr apps' own qBittorrent client talks to Conduit. Conduit sends each release to the fetcher you chose for that instance and tells the Arr app when it's ready to import.
+                Every download is tracked by its torrent hash from grab to import, so the Arr app always knows what each one is for, however its files are named.
+              </p>
+            </div>
+
+            <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-4">
+              <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">Setting it up</h3>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                Settings → Arr Stack → <strong>Download client</strong> on each instance. Pick the fetcher (and one to use when it's offline, if you like), check the queue-folder path mapping
+                (<strong>Check</strong> fills it in from the instance's Blackhole settings), then <strong>Use Conduit as its download client</strong>. Conduit makes a key that only works for this
+                download client, adds a qBittorrent client named "Conduit" in the Arr app (which tests it before saving), and by default turns the old Blackhole client off once the downloads it started
+                have been imported. Set up the <strong>Callback to Conduit</strong> as well, so grabs and imports are seen straight away.
+                The Arr app still chooses the release: if the quality is a surprise, check the item's quality profile there.
+              </p>
+            </div>
+
+            <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-4">
+              <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">A download's life</h3>
+              <div className="space-y-4 text-xs">
+                <div className="flex items-start space-x-3 p-3 rounded-xl bg-slate-950/60 border border-slate-800">
+                  <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-sky-500/20 text-sky-400 font-bold text-xs">1</div>
+                  <div>
+                    <h4 className="font-bold text-slate-200">Grab</h4>
+                    <p className="text-slate-400 mt-0.5">The Arr app sends the .torrent or magnet. Conduit reads its hash, sends it to the instance's fetcher (or holds it until the fetcher is back), and files a grab record under the hash. The Arr app's Grab webhook fills in the movie or episodes.</p>
+                  </div>
+                </div>
+                <div className="flex items-start space-x-3 p-3 rounded-xl bg-slate-950/60 border border-slate-800">
+                  <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-amber-500/20 text-amber-400 font-bold text-xs">2</div>
+                  <div>
+                    <h4 className="font-bold text-slate-200">Downloading</h4>
+                    <p className="text-slate-400 mt-0.5">The Arr app sees progress, speed and ETA from the fetcher. Conduit reports the release title the Arr app grabbed as the download's name, so an oddly named torrent is still recognised.</p>
+                  </div>
+                </div>
+                <div className="flex items-start space-x-3 p-3 rounded-xl bg-slate-950/60 border border-slate-800">
+                  <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-violet-500/20 text-violet-400 font-bold text-xs">3</div>
+                  <div>
+                    <h4 className="font-bold text-slate-200">Staged and ready</h4>
+                    <p className="text-slate-400 mt-0.5">The fetcher's done-hook copies the finished download to the queue folder. Once the Arr app can see the files, Conduit reports it complete, with the path as the Arr app sees it.</p>
+                  </div>
+                </div>
+                <div className="flex items-start space-x-3 p-3 rounded-xl bg-slate-950/60 border border-slate-800">
+                  <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-emerald-500/20 text-emerald-400 font-bold text-xs">4</div>
+                  <div>
+                    <h4 className="font-bold text-slate-200">Imported</h4>
+                    <p className="text-slate-400 mt-0.5">The Arr app imports it and removes it from the client. The torrent keeps seeding on the fetcher: seeding and purging stay Conduit's to manage.</p>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-3">
+              <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">Which queue folder it goes to</h3>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                Conduit goes by the release name, not the fetcher: a name with <code className="text-sky-300">2160p</code>, <code className="text-sky-300">4K</code> or <code className="text-sky-300">UHD</code> goes
+                to the 4K folder, anything else to the normal one. <strong>Check</strong> lists both, so on an instance that only grabs 4K a ✗ on the normal folder matters only for a release with no 4K marker in its name.
+                To send everything from a 4K fetcher to the 4K folders, set <strong>Per-Node Media Folder Overrides</strong> in Settings → Node Media Routing. Check then lists only the 4K folders.
+              </p>
+            </div>
+
+            <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-3">
+              <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">Torrents you add yourself</h3>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                Settings → Arr Stack → <strong>Torrents you add yourself</strong>. Turn on <strong>Watch folders</strong> to drop .torrent or .magnet files in a folder per zone, and{' '}
+                <strong>Also pick up torrents added straight on a fetcher</strong> for ones added there or with Add Torrent. Conduit asks the Arr app what each one is and puts it in that
+                app's queue, so it imports like any other. If the app doesn't recognise it, it still downloads and the bell asks you to pick what it is. The picker can add a title that isn't in the app's library yet, without searching for another copy.
+                Removing one from the Arr app's queue never deletes the torrent you added.
+              </p>
+            </div>
+
+            <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-3">
+              <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">What needs attention</h3>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                The bell at the top right lists anything that needs you until it's fixed or dismissed: downloads nobody could match, imports an Arr app refuses, files left in a queue folder, and
+                fetchers or apps that can't be reached. History is below it. The same list is on the dashboard and under <strong>Needs attention</strong> on the Pipeline page.
+              </p>
+            </div>
+
+            <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-3">
+              <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">When it doesn't import by itself</h3>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                After 20 minutes, if the Arr app's queue says the download needs help, Conduit does what you'd do in its Manual Import screen: it fills in the movie or episodes from the grab,
+                lets the Arr app check the files again, and imports only those that pass. Real rejections (not an upgrade, a sample) are never forced. The Pipeline page's <strong>Import</strong> button does the same on demand.
+                Unregistered torrents are handled as before: blocklisted in the Arr app, removed from the fetcher, and a narrow search for a replacement.
+              </p>
             </div>
           </section>
         )}

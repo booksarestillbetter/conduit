@@ -3,6 +3,7 @@ pub mod api;
 pub mod auth;
 pub mod config;
 pub mod db;
+pub mod dlclient;
 pub mod downloader;
 pub mod engines;
 pub mod events;

@@ -9,6 +9,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.2] - 2026-12-21
+
+### Changed
+- The README is rewritten around what Conduit does for you: the download client, watch folders and adding titles, the bell, what it fixes by itself, zones, Plex and Trakt, stats and security. The endpoint list now includes search, the request-app webhooks, Trakt sign-in, users, off-site backups, top torrents and the health snapshot. Screenshots retaken from the demo.
+- The download client guide says which instance checks the 4K queue folders for leftover files.
+
+### Removed
+- Outdated design and audit documents in `docs/` (the two code audits, the early engine and multi-daemon plans, the mobile app blueprint) and an unused copy of the poster placeholders. They remain in the git history.
+
+## [0.35.1] - 2026-12-21
+
+### Fixed
+- The check for files left in queue folders no longer looks in the 4K folders for the main Radarr or Sonarr when a zone has its own instance of that app. Those folders belong to the zone, so a leftover there was offered to the wrong app, which then refused it as "not an upgrade".
+
+## [0.35.0] - 2026-12-21
+
+### Added
+- **Pick what it is** can add the title for you. Besides the Arr app's library, it searches for movies and shows that aren't in it yet, with posters, and selects the best guess from the release name. Choose the quality profile and library folder (filled in with what most of that library uses), and Radarr or Sonarr adds it and takes the download in one step. It never searches for another copy, and a new show watches for future episodes only.
+- API: `GET /api/dlclient/catalog`, and `add` on `POST /api/notices/{id}/match`.
+
+## [0.34.1] - 2026-12-21
+
+### Fixed
+- Hidden files and folders are never treated as downloads. A Blackhole client lists a sync tool's hidden folder (`.sync`, for example) as a finished download that can't be imported; Conduit no longer reports those behind the bell, and they no longer keep it from turning Blackhole off after a handover. Hidden files such as the `._name` copies Macs write are skipped when importing too.
+
+## [0.34.0] - 2026-12-21
+
+Conduit now says when something needs you, and handles the torrents you add yourself.
+
+### Added
+- A bell at the top right: what needs attention stays at the top until it's fixed or dismissed, with a history below (imports, replaced unregistered torrents, space made). It covers downloads no Arr app recognises, downloads that are stuck, imports Sonarr/Radarr/Lidarr refuse, files left in a queue folder that nothing tracks, and fetchers or apps that can't be reached. Problems close themselves once they're gone. Admins and operators see it.
+- The same list on the dashboard (only when there is something), a count next to Conduit Pipeline, and a **Needs attention** filter on the Pipeline page. New download problems are sent to your notification channels once, together.
+- **Pick what it is**: search the Arr app's library from the notice and choose the movie, or the show and episodes. A download joins that app's queue; a leftover file is imported. Files the Arr app rejects are never forced, and when it can't check a file at all, Conduit imports it only if the library has no file for that title yet.
+- Watch folders (Settings → Arr Stack → **Torrents you add yourself**): drop a `.torrent` or `.magnet` file in a folder per zone or app, and Conduit sends it to the right fetcher and into the Arr app's queue. This replaces keeping Blackhole on for torrents added by hand.
+- Optionally, the same for torrents added straight on a fetcher or with Add Torrent, from the moment it's turned on. Removing one from the Arr app's queue never deletes the torrent you added.
+- API: `/api/notices`, `/api/dlclient/intake` and `/api/dlclient/library`.
+
+### Changed
+- Docs: the README, the in-app Docs page and `docs/download_client.md` now explain how the 4K queue folder is chosen, what a ✗ in the download client's folder check means, how to keep torrents you add yourself importing, and what holds up the Blackhole handover. The in-app page also covers zones and Lidarr's webhook address.
+
+### Fixed
+- The download client's folder check follows each fetcher's **Per-Node Media Folder Overrides**, so a 4K fetcher that sends everything to the 4K folders no longer gets a ✗ for the normal one.
+- Two download client messages pointed to a Settings page that doesn't exist; they now name Retrievers and Node Media Routing.
+- Docs: corrected the Settings page names, the database encryption (SQLCipher uses AES-256, not AES-GCM), the Rust version needed to build, the order of the unregistered-torrent steps, what the queue cleaner deletes, and a README API table with rows under the wrong heading.
+
+## [0.33.0] - 2026-12-21
+
+Sonarr, Radarr and Lidarr can now use Conduit as their download client. With the Torrent Blackhole
+client, the Arr app never learns which finished files belong to which grab, so it matches by name,
+and a release with oddly named files waits as "Unknown Movie". Through Conduit every download is
+tracked by its infohash from grab to import. Nothing changes until you set it up per instance in
+Settings → Arr Stack. See `docs/download_client.md`.
+
+### Added
+- Conduit as a download client: the Arr apps' own qBittorrent client talks to Conduit at `/api/dlclient/<zone>`, and Conduit sends each release to the fetcher chosen for that instance. A zone with one fetcher uses it; Conduit never guesses between fetchers. When the fetcher is offline (or won't take the torrent), the download is held and added when it's back, or sent to a second fetcher if you allow that.
+- Settings → Arr Stack → **Download client** on each instance: fetcher, fallback, category and path mapping (suggested from the instance's Blackhole folders, with a check that the Arr app can see the queue folders), and a button that sets the client up in the Arr app for you. The Arr app tests it before saving. It gets a key that only works for its download client; Conduit's other keys and logins can't call the download client.
+- Handing over from Blackhole: by default the Blackhole client drops to the lowest priority and Conduit turns it off once nothing it started is still on a fetcher or in the Arr app's queue. While both are on, the Arr app lists each finished download twice, because they read the same folder.
+- Conduit reports the release title the Arr app grabbed as the download's name, so Sonarr and Radarr import a file like `movie-final-cut.mkv` as the right movie or episode.
+- When the Arr app still hasn't imported a ready download after 20 minutes and its queue says it needs help, Conduit fills in the movie (or series and episodes) from the grab, lets the Arr app check the files again, and imports only the files that pass. Real rejections are never forced. The Pipeline page has an **Import** button for the same thing.
+- When the Arr app removes a finished download, Conduit checks its history to record whether it was imported (useful when its webhook isn't set up).
+- API: `/api/dlclient/instances` (list, inspect, routing, connect, disconnect) and `POST /api/arr/pipeline/{id}/import`. Docs page section 8.
+
+### Fixed
+- A grab record's movie or series id is filled in when a later event for the same download has it and the record didn't.
+
+### Changed
+- The download client keeps unregistered torrents on the existing path: blocklisted in the Arr app by infohash, removed from the fetcher, and a search for just that item. When the Arr app removes a download that has finished, the torrent keeps seeding on its fetcher; only an unfinished one is taken off the fetcher.
+
 ## [0.32.2] - 2026-12-20
 
 ### Fixed

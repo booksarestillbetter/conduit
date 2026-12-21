@@ -69,11 +69,11 @@ fn callback_url(conduit_url: &str, app: ArrApp, zone_id: Option<&str>) -> String
     url
 }
 
-fn field<'a>(notification: &'a Value, name: &str) -> Option<&'a Value> {
+pub(crate) fn field<'a>(notification: &'a Value, name: &str) -> Option<&'a Value> {
     notification["fields"].as_array()?.iter().find(|f| f["name"].as_str() == Some(name)).map(|f| &f["value"])
 }
 
-fn set_field(notification: &mut Value, name: &str, value: Value) {
+pub(crate) fn set_field(notification: &mut Value, name: &str, value: Value) {
     if let Some(fields) = notification["fields"].as_array_mut() {
         if let Some(f) = fields.iter_mut().find(|f| f["name"].as_str() == Some(name)) {
             f["value"] = value;
@@ -81,7 +81,7 @@ fn set_field(notification: &mut Value, name: &str, value: Value) {
     }
 }
 
-fn has_field(notification: &Value, name: &str) -> bool {
+pub(crate) fn has_field(notification: &Value, name: &str) -> bool {
     notification["fields"].as_array().is_some_and(|fs| fs.iter().any(|f| f["name"].as_str() == Some(name)))
 }
 
@@ -320,13 +320,13 @@ pub struct ArrCallbackActionResult {
     pub status: Option<ArrCallbackStatus>,
 }
 
-type ActionError = (StatusCode, Json<Value>);
+pub(crate) type ActionError = (StatusCode, Json<Value>);
 
-fn bad_request(message: impl Into<String>) -> ActionError {
+pub(crate) fn bad_request(message: impl Into<String>) -> ActionError {
     (StatusCode::BAD_REQUEST, Json(json!({ "error": message.into() })))
 }
 
-fn find_instance(config: &AppConfig, app: &str, zone_id: Option<&str>) -> Result<(ArrApp, Option<String>, ArrNodeConfig), ActionError> {
+pub(crate) fn find_instance(config: &AppConfig, app: &str, zone_id: Option<&str>) -> Result<(ArrApp, Option<String>, ArrNodeConfig), ActionError> {
     let app = ArrApp::from_key(app).ok_or_else(|| bad_request("Unknown app"))?;
     let zone_id = zone_id.filter(|z| !z.is_empty());
     let found = config
@@ -341,7 +341,7 @@ fn find_instance(config: &AppConfig, app: &str, zone_id: Option<&str>) -> Result
 }
 
 /// The Arr app's own explanation of a refused save or test: its validation messages.
-async fn arr_error_text(node: &ArrNodeConfig, res: reqwest::Response) -> String {
+pub(crate) async fn arr_error_text(node: &ArrNodeConfig, res: reqwest::Response) -> String {
     let status = res.status();
     let body: Value = res.json().await.unwrap_or_default();
     let messages: Vec<String> = body

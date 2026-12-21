@@ -26,6 +26,8 @@ pub const TOPIC_EVENTS: &str = "events";
 pub const TOPIC_PIPELINE: &str = "pipeline";
 pub const TOPIC_ARR_STATS: &str = "arr_stats";
 pub const TOPIC_PLATFORM_HEALTH: &str = "platform_health";
+/// The bell's list changed; pages fetch it again.
+pub const TOPIC_NOTICES: &str = "notices";
 /// Live alerts pushed by nodes whose daemon streams them (Synapse): torrent finished, peer
 /// banned, tracker announced, ... Payload is a `fetcher_core::NodeAlert`. Subscribe-gated like
 /// every topic except telemetry.

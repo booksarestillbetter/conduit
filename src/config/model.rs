@@ -57,6 +57,15 @@ pub struct AppConfig {
     pub oidc: OidcConfig,
     #[serde(default)]
     pub offsite_backup: OffsiteBackupConfig,
+    /// Conduit as a download client (qBittorrent-compatible) for each Sonarr/Radarr/Lidarr
+    /// instance: which fetcher gets its downloads and how its paths map. Changed only through
+    /// `/api/dlclient/instances/*`, never by a whole-settings save.
+    #[serde(default)]
+    pub download_clients: Vec<DownloadClientConfig>,
+    /// Watch folders, and torrents added straight on a fetcher. Changed only through
+    /// `/api/dlclient/intake`.
+    #[serde(default)]
+    pub intake: IntakeConfig,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
@@ -314,6 +323,104 @@ pub struct ArrNodeConfig {
 }
 
 fn default_arr_version() -> u32 { 3 }
+
+/// Torrents that don't come from an Arr app.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema, PartialEq)]
+pub struct IntakeConfig {
+    /// Watch the folders below for `.torrent` and `.magnet` files.
+    #[serde(default)]
+    pub watch_enabled: bool,
+    /// The main watch folder, as Conduit sees it (`/queue/watch`).
+    #[serde(default)]
+    pub root: String,
+    #[serde(default)]
+    pub folders: Vec<WatchFolder>,
+    /// Also hand over torrents someone adds straight on a fetcher.
+    #[serde(default)]
+    pub adopt: bool,
+    /// Only torrents added after this (Unix time) are picked up. Set when `adopt` is turned on.
+    #[serde(default)]
+    pub adopt_since: i64,
+}
+
+/// A folder inside the main watch folder and what it's for.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema, PartialEq)]
+pub struct WatchFolder {
+    /// Relative to the main folder: `4k`, `general/movies`.
+    pub path: String,
+    /// The zone its downloads belong to; none for the global stack.
+    #[serde(default)]
+    pub zone: Option<String>,
+    /// `sonarr`, `radarr` or `lidarr`; none to work it out from each release's name.
+    #[serde(default)]
+    pub app: Option<String>,
+}
+
+/// One Arr instance's use of Conduit as its download client.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema, PartialEq)]
+pub struct DownloadClientConfig {
+    /// `sonarr`, `radarr` or `lidarr`.
+    pub app: String,
+    /// The zone id, or none for the global instance.
+    #[serde(default)]
+    pub zone: Option<String>,
+    /// Fetchers to send downloads to, in order. Empty: the zone's only fetcher.
+    #[serde(default)]
+    pub fetchers: Vec<String>,
+    /// When the first fetcher is offline, use the next one. Off: hold the download until it's back.
+    #[serde(default)]
+    pub fallback: bool,
+    /// Category the Arr app uses (`radarr`, `tv-sonarr`, …). Informational: routing is per instance.
+    #[serde(default)]
+    pub category: String,
+    /// Path mapping from where the fetcher's done-hook stages files (`/media/queue/`) to where
+    /// this Arr instance sees the same folder (`/queue/`). Empty: the paths are the same.
+    #[serde(default)]
+    pub path_from: String,
+    #[serde(default)]
+    pub path_to: String,
+    /// The API token this instance signs in with (its id; the token itself is only shown once).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_id: Option<String>,
+    /// The download client Conduit created in the Arr app, if it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arr_client_id: Option<i64>,
+    /// Torrent Blackhole clients (their ids in the Arr app) to turn off once the downloads they
+    /// already started have been imported. Both read the same queue folder, so while a Blackhole
+    /// client is on, the Arr app lists each finished download twice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blackhole_handover: Vec<i64>,
+}
+
+impl DownloadClientConfig {
+    pub fn zone_key(&self) -> String {
+        zone_key(self.zone.as_deref())
+    }
+
+    /// The fetcher-side staged path as this instance sees it.
+    pub fn map_path(&self, fetcher_path: &str) -> String {
+        let from = self.path_from.trim();
+        if from.is_empty() {
+            return fetcher_path.to_string();
+        }
+        let from_dir = from.trim_end_matches('/');
+        match fetcher_path.strip_prefix(from_dir) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                format!("{}{}", self.path_to.trim().trim_end_matches('/'), rest)
+            }
+            _ => fetcher_path.to_string(),
+        }
+    }
+}
+
+/// `global` for the global instance, else the zone id: the path segment in
+/// `/api/dlclient/<zone>` and in the token's scope.
+pub fn zone_key(zone: Option<&str>) -> String {
+    match zone {
+        Some(z) if !z.trim().is_empty() => z.trim().to_string(),
+        _ => "global".to_string(),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArrApp {
@@ -1283,6 +1390,11 @@ fn restore_notification_channel(curr: &mut NotificationChannel, prev: &Notificat
 }
 
 impl AppConfig {
+    /// The download-client settings for one Arr instance.
+    pub fn download_client(&self, app: ArrApp, zone: Option<&str>) -> Option<&DownloadClientConfig> {
+        self.download_clients.iter().find(|d| d.app == app.key() && d.zone.as_deref() == zone)
+    }
+
     /// Checks the settings that could run commands or lock Conduit out, so a bad value is
     /// refused when it's saved or restored instead of failing later. Returns every problem found.
     pub fn validate(&self) -> Result<(), Vec<String>> {
