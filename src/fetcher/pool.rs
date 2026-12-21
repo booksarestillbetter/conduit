@@ -818,7 +818,67 @@ impl FetcherPool {
         (sum_down / count as i64, sum_up / count as i64)
     }
 
+    /// The torrents that moved the most data over the most recent `last_n` 1-second samples:
+    /// each one's speeds averaged over all `last_n` samples (a second it wasn't in the top 10
+    /// counts as zero), busiest first, at most `limit`. Stored with each minute of the 72h
+    /// history so a spike there can still say which torrents caused it.
+    pub fn get_bandwidth_top_contributors(&self, last_n: usize, limit: usize) -> Vec<crate::fetcher::models::TorrentBandwidthContributor> {
+        let hist = self.bandwidth_history.read();
+        let count = hist.len().min(last_n);
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut totals: HashMap<&str, crate::fetcher::models::TorrentBandwidthContributor> = HashMap::new();
+        for p in hist.iter().rev().take(count) {
+            for t in &p.top_torrents {
+                let e = totals.entry(t.id.as_str()).or_insert_with(|| crate::fetcher::models::TorrentBandwidthContributor {
+                    download_speed: 0,
+                    upload_speed: 0,
+                    ..t.clone()
+                });
+                e.download_speed += t.download_speed;
+                e.upload_speed += t.upload_speed;
+            }
+        }
+        let mut list: Vec<_> = totals
+            .into_values()
+            .map(|mut t| {
+                t.download_speed /= count as i64;
+                t.upload_speed /= count as i64;
+                t
+            })
+            .filter(|t| t.download_speed > 0 || t.upload_speed > 0)
+            .collect();
+        list.sort_by_key(|t| std::cmp::Reverse(t.download_speed + t.upload_speed));
+        list.truncate(limit);
+        list
+    }
+
     pub fn get_aggregate_stats(&self) -> AggregateStats {
+        self.aggregate_stats(usize::MAX)
+    }
+
+    /// The same totals with only the newest `last_n` chart points (the live telemetry sends one
+    /// point a second, so copying all 300 each tick only to drop 299 is wasted work).
+    pub fn get_aggregate_stats_recent(&self, last_n: usize) -> AggregateStats {
+        self.aggregate_stats(last_n)
+    }
+
+    /// Calls `f` on every cached torrent (nodes in name order) without copying the list.
+    /// Holds the cache read lock throughout, so `f` must be quick and must not call back into
+    /// the pool.
+    pub fn for_each_torrent(&self, mut f: impl FnMut(&UnifiedTorrent)) {
+        let cache = self.cache.read();
+        let mut nodes: Vec<&String> = cache.keys().collect();
+        nodes.sort();
+        for node in nodes {
+            for t in &cache[node].torrents {
+                f(t);
+            }
+        }
+    }
+
+    fn aggregate_stats(&self, last_n: usize) -> AggregateStats {
         let cache = self.cache.read();
         let mut total_torrents = 0;
         let mut total_down = 0i64;
@@ -840,7 +900,10 @@ impl FetcherPool {
             node_stats_vec.push(data.stats.clone());
         }
 
-        let history: Vec<BandwidthPoint> = self.bandwidth_history.read().iter().cloned().collect();
+        let history: Vec<BandwidthPoint> = {
+            let hist = self.bandwidth_history.read();
+            hist.iter().skip(hist.len().saturating_sub(last_n)).cloned().collect()
+        };
 
         AggregateStats {
             total_nodes: cache.len(),

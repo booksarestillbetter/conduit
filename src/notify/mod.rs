@@ -91,7 +91,8 @@ impl NotificationManager {
     ) {
         let category = categorize_event(event_type);
 
-        for target in config.targets.iter().filter(|t| target_applies(t, category, zone_id)) {
+        // Every target at once: one slow or retrying service doesn't delay the others.
+        let sends = config.targets.iter().filter(|t| target_applies(t, category, zone_id)).map(|target| async move {
             match &target.channel {
                 NotificationChannel::Mattermost(mm) => {
                     send_with_retry("Mattermost", || mattermost::send_mattermost_notification(mm, title, message, color_hex)).await;
@@ -106,7 +107,8 @@ impl NotificationManager {
                     send_with_retry("Webhook", || webhook::send_generic_webhook(wh, event_type, title, message, None)).await;
                 }
             }
-        }
+        });
+        futures_util::future::join_all(sends).await;
     }
 
     /// Sends in the background: a slow or retrying target must not hold up the webhook or

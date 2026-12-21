@@ -37,11 +37,7 @@ pub async fn send_pushover_notification(
         }
     }
 
-    let client = crate::net::client_builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .build()
-        .unwrap_or_default();
+    let client = crate::net::pooled(std::time::Duration::from_secs(10));
     let resp = client
         .post("https://api.pushover.net/1/messages.json")
         .form(&form)

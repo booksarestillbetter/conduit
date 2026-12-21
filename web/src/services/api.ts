@@ -22,6 +22,8 @@ const SIGNED_IN_KEY = 'conduit_signed_in';
 localStorage.removeItem('conduit_jwt');
 
 function markSignedIn(on: boolean) {
+  // Someone signed in or out: settings cached for the previous user don't apply.
+  if (on !== (localStorage.getItem(SIGNED_IN_KEY) === '1')) invalidateUiConfig();
   if (on) localStorage.setItem(SIGNED_IN_KEY, '1');
   else localStorage.removeItem(SIGNED_IN_KEY);
 }
@@ -368,9 +370,29 @@ export async function fetchSettings(): Promise<AppConfig> {
  * signed-in user. Same shape as AppConfig but partial, with no keys; /api/settings is admin-only.
  */
 export async function fetchUiConfig(): Promise<AppConfig> {
-  const res = await apiFetch(`${API_BASE}/api/ui/bootstrap`, { headers: getAuthHeaders() });
-  if (!res.ok) throw new Error('Failed to load settings');
-  return res.json();
+  // The app shell, sidebar and dashboard all want this on first load: share one request, and
+  // reuse the answer for a short while. Saving settings or signing in/out clears it.
+  const now = Date.now();
+  if (uiConfigCache && now - uiConfigCache.at < UI_CONFIG_TTL_MS) return uiConfigCache.value;
+  const value = (async () => {
+    const res = await apiFetch(`${API_BASE}/api/ui/bootstrap`, { headers: getAuthHeaders() });
+    if (!res.ok) throw new Error('Failed to load settings');
+    return (await res.json()) as AppConfig;
+  })();
+  uiConfigCache = { at: now, value };
+  // A failure isn't kept: the next caller asks again.
+  value.catch(() => {
+    if (uiConfigCache?.value === value) uiConfigCache = null;
+  });
+  return value;
+}
+
+const UI_CONFIG_TTL_MS = 30_000;
+let uiConfigCache: { at: number; value: Promise<AppConfig> } | null = null;
+
+/** Forget the cached UI settings (after a save, or when the signed-in user changes). */
+export function invalidateUiConfig(): void {
+  uiConfigCache = null;
 }
 
 export async function saveSettings(config: AppConfig): Promise<void> {
@@ -379,6 +401,7 @@ export async function saveSettings(config: AppConfig): Promise<void> {
     headers: getAuthHeaders(),
     body: JSON.stringify(config),
   });
+  invalidateUiConfig();
   if (!res.ok) throw new Error('Failed to save settings');
 }
 
@@ -504,14 +527,14 @@ export async function fetchEvents(params?: {
   level?: string;
   event_type?: string;
   q?: string;
-}): Promise<EventLogRecord[]> {
+}, signal?: AbortSignal): Promise<EventLogRecord[]> {
   const query = new URLSearchParams();
   if (params?.limit) query.set('limit', params.limit.toString());
   if (params?.level) query.set('level', params.level);
   if (params?.event_type) query.set('event_type', params.event_type);
   if (params?.q) query.set('q', params.q);
 
-  const res = await apiFetch(`${API_BASE}/api/events?${query.toString()}`, { headers: getAuthHeaders() });
+  const res = await apiFetch(`${API_BASE}/api/events?${query.toString()}`, { headers: getAuthHeaders(), signal });
   if (!res.ok) throw new Error('Failed to fetch event logs');
   return res.json();
 }
@@ -539,7 +562,7 @@ export async function fetchPipelineItems(params?: {
   q?: string;
   limit?: number;
   zone?: string;
-}): Promise<import('../types').ArrGrabRecord[]> {
+}, signal?: AbortSignal): Promise<import('../types').ArrGrabRecord[]> {
   const query = new URLSearchParams();
   if (params?.app) query.set('app', params.app);
   if (params?.status) query.set('status', params.status);
@@ -547,7 +570,7 @@ export async function fetchPipelineItems(params?: {
   if (params?.limit) query.set('limit', params.limit.toString());
   if (params?.zone) query.set('zone', params.zone);
 
-  const res = await apiFetch(`${API_BASE}/api/arr/pipeline?${query.toString()}`, { headers: getAuthHeaders() });
+  const res = await apiFetch(`${API_BASE}/api/arr/pipeline?${query.toString()}`, { headers: getAuthHeaders(), signal });
   if (!res.ok) throw new Error('Failed to fetch pipeline items');
   return res.json();
 }
@@ -1276,12 +1299,29 @@ export interface FetcherSetupStatus {
   last_check?: HookCheckReport | null;
   last_run?: HookRunInfo | null;
   blackhole: BlackholeCheck[];
+  /** The command the hook copies with on this fetcher (`cp -alv` = hard links). */
+  copy_cmd: string;
+  /** Some queue folders aren't under the same top folder as Transmission's downloads. */
+  queue_outside_downloads: boolean;
+  /** Where the queue folders would go inside the download folder's mount, e.g. /downloads/queue. */
+  suggested_queue_root?: string | null;
 }
 
 /** Everything the "Connect a fetcher" checklist shows for one fetcher. */
 export async function fetchFetcherSetup(node: string): Promise<FetcherSetupStatus> {
   const res = await apiFetch(`${API_BASE}/api/fetchers/${encodeURIComponent(node)}/setup`, { headers: getAuthHeaders() });
   if (!res.ok) return failWith(res, 'Could not check this fetcher');
+  return res.json();
+}
+
+/** Put this fetcher's queue folders under `root` (per-fetcher overrides), with hard links or copies. */
+export async function setFetcherQueueFolders(node: string, root: string, hardlink: boolean): Promise<{ ok: boolean; folders: string[] }> {
+  const res = await apiFetch(`${API_BASE}/api/fetchers/${encodeURIComponent(node)}/queue-folders`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ root, hardlink }),
+  });
+  if (!res.ok) return failWith(res, 'Could not change the queue folders');
   return res.json();
 }
 

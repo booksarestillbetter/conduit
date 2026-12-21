@@ -152,10 +152,16 @@ case "${CONDUIT_SSL_ENABLED,,}" in
             mkdir -p /data/ssl
             CERT_FILE="/data/ssl/conduit.crt"
             KEY_FILE="/data/ssl/conduit.key"
+            # An IP address goes in the certificate as an IP entry, a name as a DNS entry.
+            if [[ "$CONDUIT_HOSTNAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ "$CONDUIT_HOSTNAME" == *:* ]]; then
+                HOST_SAN="IP:${CONDUIT_HOSTNAME}"
+            else
+                HOST_SAN="DNS:${CONDUIT_HOSTNAME}"
+            fi
             (umask 077; openssl req -x509 -nodes -days 825 -newkey rsa:2048 \
                 -keyout "$KEY_FILE" -out "$CERT_FILE" \
                 -subj "/O=Conduit/CN=${CONDUIT_HOSTNAME}" \
-                -addext "subjectAltName=DNS:${CONDUIT_HOSTNAME},DNS:localhost,IP:127.0.0.1" 2>/dev/null)
+                -addext "subjectAltName=${HOST_SAN},DNS:localhost,IP:127.0.0.1" 2>/dev/null)
             chmod 600 "$KEY_FILE"
             chmod 644 "$CERT_FILE"
             USE_SSL=true
@@ -204,7 +210,8 @@ cat << 'EOF' > /etc/nginx/nginx.conf
 user www-data;
 worker_processes auto;
 pid /run/nginx.pid;
-error_log /var/log/nginx/error.log warn;
+# Logs go to the container's output (docker logs), not to files that grow inside the container.
+error_log /dev/stderr warn;
 
 events {
     worker_connections 1024;
@@ -220,7 +227,12 @@ http {
                     '"$http_user_agent" "$http_x_forwarded_for" '
                     'rt=$request_time uct="$upstream_connect_time" uht="$upstream_header_time" urt="$upstream_response_time"';
 
-    access_log /var/log/nginx/access.log main;
+    # Health checks (every 30 s) are left out of the access log.
+    map $request_uri $conduit_loggable {
+        ~^/api/health 0;
+        default 1;
+    }
+    access_log /dev/stdout main if=$conduit_loggable;
 
     sendfile on;
     tcp_nopush on;
@@ -295,8 +307,8 @@ EOF
 
     cat << EOF > /etc/nginx/conf.d/conduit_https.conf
 server {
-    listen ${CONDUIT_HTTPS_PORT} ssl;
-    listen [::]:${CONDUIT_HTTPS_PORT} ssl;
+    listen ${CONDUIT_HTTPS_PORT} ssl http2;
+    listen [::]:${CONDUIT_HTTPS_PORT} ssl http2;
     server_name _;
     client_max_body_size ${CONDUIT_CLIENT_MAX_BODY_SIZE};
 
@@ -358,6 +370,7 @@ server {
         proxy_set_header Connection \$connection_upgrade;
         proxy_buffering off;
         proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
     }
 }
 EOF

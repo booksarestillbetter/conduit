@@ -23,6 +23,29 @@ fn is_docs(path: &str) -> bool {
     path.starts_with("/swagger-ui") || path.starts_with("/api-docs")
 }
 
+/// Headers only a reverse proxy should set. From anyone else they're removed before any handler
+/// sees them, so a client can't claim HTTPS (Secure cookies, HSTS, pairing links) or another host.
+const FORWARDED_HEADERS: [&str; 7] =
+    ["x-forwarded-proto", "x-forwarded-host", "x-forwarded-port", "x-forwarded-ssl", "x-forwarded-for", "x-real-ip", "forwarded"];
+
+/// Drops the forwarded headers unless the connection comes from a trusted proxy (loopback, which
+/// includes the image's own nginx, or `system.trusted_proxies`).
+pub async fn strip_untrusted_forwarded(mut req: Request, next: Next) -> Response {
+    let peer = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip());
+    if let Some(ip) = peer {
+        if !crate::auth::middleware::is_trusted_proxy_ip(ip) {
+            strip_forwarded(req.headers_mut());
+        }
+    }
+    next.run(req).await
+}
+
+fn strip_forwarded(h: &mut axum::http::HeaderMap) {
+    for name in FORWARDED_HEADERS {
+        h.remove(name);
+    }
+}
+
 /// Standard hardening headers. The Content-Security-Policy is left off the API docs, whose
 /// page needs its own scripts and styles.
 pub async fn security_headers(req: Request, next: Next) -> Response {
@@ -72,7 +95,7 @@ fn webhook_buckets() -> &'static Mutex<HashMap<IpAddr, (Instant, u32)>> {
 }
 
 fn is_webhook(path: &str) -> bool {
-    path.ends_with("/inbound") || path.starts_with("/api/webhooks/")
+    path.ends_with("/inbound") || path.starts_with("/api/webhooks/") || path.starts_with("/api/webhook/") || path.starts_with("/webhook/")
 }
 
 pub async fn webhook_rate_limit(req: Request, next: Next) -> Response {
@@ -86,6 +109,13 @@ pub async fn webhook_rate_limit(req: Request, next: Next) -> Response {
             let mut map = webhook_buckets().lock();
             if map.len() > 10_000 {
                 map.retain(|_, (start, _)| now.duration_since(*start) < WEBHOOK_WINDOW);
+                // Still full (a burst from many addresses): drop the oldest windows.
+                if map.len() > 10_000 {
+                    let mut starts: Vec<Instant> = map.values().map(|(s, _)| *s).collect();
+                    starts.sort_unstable();
+                    let cutoff = starts[map.len() - 10_000];
+                    map.retain(|_, (start, _)| *start > cutoff);
+                }
             }
             let entry = map.entry(ip).or_insert((now, 0));
             if now.duration_since(entry.0) >= WEBHOOK_WINDOW {
@@ -99,4 +129,26 @@ pub async fn webhook_rate_limit(req: Request, next: Next) -> Response {
         return next.run(req).await;
     }
     next.run(req).await
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn forwarded_headers_are_all_removed() {
+        let mut h = axum::http::HeaderMap::new();
+        for n in super::FORWARDED_HEADERS {
+            h.insert(n, "x".parse().unwrap());
+        }
+        h.insert("x-api-key", "k".parse().unwrap());
+        super::strip_forwarded(&mut h);
+        assert_eq!(h.len(), 1);
+    }
+
+    #[test]
+    fn every_webhook_alias_is_rate_limited() {
+        for path in ["/api/sonarr/inbound", "/api/webhooks/plex", "/api/webhook/ombi", "/webhook/sonarr"] {
+            assert!(super::is_webhook(path), "{path}");
+        }
+        assert!(!super::is_webhook("/api/torrents"));
+    }
 }

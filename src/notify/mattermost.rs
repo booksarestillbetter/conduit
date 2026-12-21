@@ -71,11 +71,7 @@ pub async fn dispatch_or_update_mattermost_card(
 
     // 1. If Bot Token is configured with Server URL & Channel ID, use REST API v4
     if !bot_token.is_empty() && !server_url.is_empty() {
-        let client = crate::net::client_builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .build()
-            .unwrap_or_default();
+        let client = crate::net::pooled(std::time::Duration::from_secs(10));
         let mm_fields: Vec<MattermostField> = fields
             .clone()
             .into_iter()
@@ -192,11 +188,7 @@ pub async fn send_mattermost_notification(
     let channel_id = config.channel_id.as_deref().unwrap_or("").trim();
 
     if !bot_token.is_empty() && !server_url.is_empty() && !channel_id.is_empty() {
-        let client = crate::net::client_builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .build()
-            .unwrap_or_default();
+        let client = crate::net::pooled(std::time::Duration::from_secs(10));
         let payload = json!({
             "channel_id": channel_id,
             "message": "",
@@ -253,11 +245,7 @@ pub async fn send_mattermost_notification(
         }],
     };
 
-    let client = crate::net::client_builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .build()
-        .unwrap_or_default();
+    let client = crate::net::pooled(std::time::Duration::from_secs(10));
     let resp = client.post(config.webhook_url.trim()).json(&payload).send().await.map_err(|e| anyhow::anyhow!(crate::net::error_text(&e)))?;
 
     if !resp.status().is_success() {
@@ -313,11 +301,7 @@ pub async fn send_mattermost_rich_notification(
         }],
     };
 
-    let client = crate::net::client_builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .build()
-        .unwrap_or_default();
+    let client = crate::net::pooled(std::time::Duration::from_secs(10));
     let resp = client.post(config.webhook_url.trim()).json(&payload).send().await.map_err(|e| anyhow::anyhow!(crate::net::error_text(&e)))?;
 
     if !resp.status().is_success() {

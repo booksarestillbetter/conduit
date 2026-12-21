@@ -48,6 +48,17 @@ struct Args {
     ssl_enabled: Option<String>,
 }
 
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// jemalloc settings: a background thread returns memory that has been free for ~2 s to the
+/// system, so a burst (a big Arr library list, many clients connecting) doesn't stay resident.
+#[cfg(target_os = "linux")]
+#[allow(non_upper_case_globals)]
+#[export_name = "malloc_conf"]
+pub static malloc_conf: Option<&'static [u8; 63]> = Some(b"background_thread:true,dirty_decay_ms:2000,muzzy_decay_ms:2000\0");
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // Two TLS crypto backends are compiled in (the HTTPS listener's and the HTTP client's), so
@@ -93,7 +104,7 @@ async fn main() -> anyhow::Result<()> {
 
     // 1. Initialize Configuration Manager
     let config_mgr = ConfigManager::load_or_init(&config_path).await?;
-    let mut config = config_mgr.get().await;
+    let mut config = (*config_mgr.get().await).clone();
 
     // Apply CLI overrides
     if let Some(bind) = bind_opt {
@@ -249,7 +260,9 @@ async fn main() -> anyhow::Result<()> {
         // Room for config backups and batches of .torrent files (axum's default of 2 MB
         // refused them), without letting a webhook body grow without bound.
         .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
-        .layer(tower_http::compression::CompressionLayer::new());
+        .layer(tower_http::compression::CompressionLayer::new())
+        // Outermost: forwarded headers from untrusted senders never reach anything else.
+        .layer(axum::middleware::from_fn(api::security::strip_untrusted_forwarded));
 
     // 8. Start HTTP / HTTPS Server
     // `SocketAddr::new` also handles IPv6 addresses like "::", which "{addr}:{port}" can't.

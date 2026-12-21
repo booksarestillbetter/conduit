@@ -23,6 +23,7 @@ import {
 import { TorrentStatus, UnifiedTorrent } from '../types';
 import { parseMediaRelease, getEffectivePoster, getPosterPlaceholder } from '../utils/mediaParser';
 import { formatBytes, arrAppLabel } from '../utils/format';
+import { useWindowedRows } from '../hooks/useWindowedRows';
 
 interface TorrentTableProps {
   torrents: UnifiedTorrent[];
@@ -338,9 +339,7 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
 }) => {
   const [sortField, setSortField] = useState<keyof UnifiedTorrent>('added_date');
   const [sortAsc, setSortAsc] = useState(false);
-  const [visibleCount, setVisibleCount] = useState(100);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
-  const sentinelRef = useRef<HTMLTableRowElement>(null);
 
   const handleSort = (field: keyof UnifiedTorrent) => {
     if (sortField === field) {
@@ -378,33 +377,16 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
     });
   }, [torrents, sortField, sortAsc]);
 
-  // Reset window size when search changes so filtered results start snappy from the top.
+  // Only the rows in view (plus a margin) are in the page, whatever the list's length.
+  const win = useWindowedRows<HTMLTableSectionElement>(sortedTorrents.length, scrollContainerRef, { estimate: 64 });
+  const visibleTorrents = useMemo(() => sortedTorrents.slice(win.start, win.end), [sortedTorrents, win.start, win.end]);
+
+  // Back to the top when the filter changes, so the results start from the first one.
+  const resetWindow = win.reset;
   useEffect(() => {
-    setVisibleCount(100);
+    resetWindow();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [search]);
-
-  // Incrementally render 100 rows at a time as the user scrolls to keep large lists (500-2000+) fast.
-  useEffect(() => {
-    const sentinel = sentinelRef.current;
-    const root = scrollContainerRef.current;
-    if (!sentinel || !root || visibleCount >= sortedTorrents.length) return;
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries[0]?.isIntersecting) {
-          setVisibleCount((prev) => Math.min(prev + 100, sortedTorrents.length));
-        }
-      },
-      { root, rootMargin: '250px' }
-    );
-    observer.observe(sentinel);
-    return () => observer.disconnect();
-  }, [visibleCount, sortedTorrents.length]);
-
-  const visibleTorrents = useMemo(
-    () => sortedTorrents.slice(0, visibleCount),
-    [sortedTorrents, visibleCount]
-  );
 
   const allSelected = sortedTorrents.length > 0 && selectedIds.size === sortedTorrents.length;
 
@@ -433,7 +415,7 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
             )}
           </div>
           <span className="text-xs font-mono text-slate-500">
-            Showing {visibleTorrents.length} of {sortedTorrents.length}
+            {sortedTorrents.length} torrents
           </span>
         </div>
       )}
@@ -495,7 +477,7 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
             <th className="py-3 px-4 w-28 text-right">Actions</th>
           </tr>
         </thead>
-        <tbody className="divide-y divide-slate-800/60 font-medium">
+        <tbody ref={win.measureRef} className="divide-y divide-slate-800/60 font-medium">
           {sortedTorrents.length === 0 ? (
             <tr>
               <td colSpan={10} className="py-12 text-center text-slate-500 font-normal">
@@ -504,6 +486,11 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
             </tr>
           ) : (
             <>
+              {win.topPad > 0 && (
+                <tr data-spacer="1" aria-hidden="true" style={{ height: win.topPad }}>
+                  <td colSpan={10} />
+                </tr>
+              )}
               {visibleTorrents.map((t) => (
                 <TorrentRow
                   key={t.compound_id}
@@ -516,17 +503,9 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
                   onViewDetails={onViewDetails}
                 />
               ))}
-              {visibleCount < sortedTorrents.length && (
-                <tr ref={sentinelRef}>
-                  <td colSpan={10} className="py-4 text-center">
-                    <button
-                      type="button"
-                      onClick={() => setVisibleCount((prev) => Math.min(prev + 100, sortedTorrents.length))}
-                      className="rounded-lg border border-slate-700 bg-slate-800/80 px-4 py-1.5 text-xs font-semibold text-slate-300 hover:bg-slate-800 cursor-pointer"
-                    >
-                      Show more ({sortedTorrents.length - visibleCount} remaining)
-                    </button>
-                  </td>
+              {win.bottomPad > 0 && (
+                <tr data-spacer="1" aria-hidden="true" style={{ height: win.bottomPad }}>
+                  <td colSpan={10} />
                 </tr>
               )}
             </>

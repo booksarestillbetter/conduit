@@ -204,6 +204,8 @@ pub async fn plex_inbound(
         .or_else(|| config.plex.nodes.iter().find(|n| Some(n.name.as_str()) == webhook_server_title))
         .map(|n| n.name.clone());
 
+    let account_id = payload.get("Account").and_then(|a| a.get("id")).and_then(|v| v.as_i64());
+
     let record_id = uuid::Uuid::new_v4().to_string();
     let scrobble_record = PlexScrobbleRecord {
         id: record_id.clone(),
@@ -222,27 +224,39 @@ pub async fn plex_inbound(
         duration_ms,
         view_offset_ms,
         trakt_synced: false,
-        raw_json: payload.to_string(),
+        // The webhook body is ~10 KB and nothing reads it back.
+        raw_json: String::new(),
         created_at: Utc::now(),
         source_node_name,
+        account_id,
     };
 
     let config = config_mgr.get().await;
 
-    if config.plex.digest_scrobbles {
-        if let Err(e) = db.save_plex_scrobble(&scrobble_record) {
-            warn!("Failed to save Plex scrobble to database: {}", e);
-        } else if event == "media.scrobble" {
-            crate::engines::watch_sync::request_sync();
+    // Stored only to send to Trakt: the owner's finished movies and episodes. The row is
+    // deleted once Trakt has it. Everyone else's plays, and play/pause/stop, aren't kept.
+    let finished_video = event == "media.scrobble" && matches!(media_type.as_str(), "movie" | "episode");
+    if config.plex.digest_scrobbles && finished_video {
+        let owners = crate::plex_client::owner_account_ids(&config.plex).await;
+        if account_id.is_some_and(|id| owners.contains(&id)) {
+            if let Err(e) = db.save_plex_scrobble(&scrobble_record) {
+                warn!("Failed to save Plex scrobble to database: {}", e);
+            } else {
+                crate::engines::watch_sync::request_sync();
+            }
         }
     }
 
-    let _ = db.log_event(
-        &format!("plex.{}", event),
-        "INFO",
-        &format!("Plex Webhook: {} by {} ({})", event, user_name, item_title),
-        Some(&payload.to_string()),
-    );
+    // One line per event, without the webhook body. Pause/resume are too frequent to be worth
+    // a line each.
+    if !matches!(event.as_str(), "media.pause" | "media.resume") {
+        let _ = db.log_event(
+            &format!("plex.{}", event),
+            "INFO",
+            &format!("Plex Webhook: {} by {} ({})", event, user_name, item_title),
+            None,
+        );
+    }
 
     // admin.database.corrupted is Plex's highest-severity event (server-level, not tied to a
     // media item) — always alert on it regardless of the scrobble/download notification gates,

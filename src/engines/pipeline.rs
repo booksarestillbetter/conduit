@@ -200,10 +200,7 @@ pub async fn run_pipeline_loop(
     // Built once, reused for every MediaReplacer re-search command below — previously this was
     // `reqwest::Client::new()` rebuilt per broken torrent found, with no timeout at all, so a
     // dead Sonarr/Radarr could hang this whole engine loop indefinitely.
-    let client = crate::net::client_builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap_or_default();
+    let client = crate::net::pooled(Duration::from_secs(10));
 
     loop {
         heartbeat_sleep(&handle, Duration::from_secs(30)).await;

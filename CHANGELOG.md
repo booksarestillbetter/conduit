@@ -9,6 +9,92 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.32.1] - 2026-12-20
+
+### Fixed
+- Dashboard: after Conduit restarted (or a fetcher reconnected), a "New Content Intake" popup appeared for every torrent as the lists came back. Popups now appear only for torrents the fetcher added in the last 15 minutes.
+- Memory: jemalloc now serves the C libraries too (SQLCipher, crypto), not just Conduit's own code. SQLite's memory was still kept in glibc's heap, which never shrinks: compacting the database left 530 MB there. Compacting also builds its copy in a temporary file now instead of in memory.
+- The database's `-wal` file stayed at its largest size ever (1.1 GB after compacting). It's now emptied at startup and after compacting, and cut back to 64 MB after each checkpoint.
+
+## [0.32.0] - 2026-12-20
+
+The first start after upgrading tidies the database once (about 3 minutes on a 1.4 GB database,
+during which Conduit doesn't answer), then shrinks the file. On one server it went from 1.45 GB
+to 330 MB.
+
+### Fixed
+- Plex plays never reached Trakt. Conduit only sent plays from account id 1, but Plex webhooks name the account by its plex.tv id, so nothing ever matched (0 of 50,000 stored plays were sent). Conduit now asks plex.tv which account the linked Plex token belongs to and treats that account (or id 1) as the owner. Plays you finished and that were never sent go to Trakt on the first sync after the upgrade, with the time you watched them.
+
+### Changed
+- Plex plays are kept only until Trakt has them, and only yours. Before, every webhook from every Plex user (play, pause, resume, stop…) was stored forever with its full ~10 KB body. Now only your finished movies and episodes are stored, without the body, and each is deleted once Trakt accepts it. Settings → Plex calls the switch "Queue My Finished Plays for Trakt".
+- The System Log no longer stores the body of each Plex webhook (a second ~10 KB copy of every event), and no longer gets a line for every pause and resume.
+- One-time cleanup on upgrade: deletes stored Plex events other than unsent finished plays, removes the stored webhook bodies (from plays and from the System Log), and compacts the file. Afterwards, Conduit compacts the database at startup whenever a quarter or more of the file is unused.
+
+## [0.31.0] - 2026-12-20
+
+### Changed
+- Much lower memory use. On a host with ~1,500 torrents and a 10,000-movie Radarr, a test copy with 32 worker threads went from 370–610 MB to 80–100 MB (the live 32-core server was using about 3 GB):
+  - The Arr stats poller no longer downloads each Sonarr, Radarr and Lidarr library list (27 MB for a 10,000-movie Radarr) every 30 seconds and reads it into memory whole. It reads only the four fields the totals need, and refreshes library totals every 10 minutes; status, queue, missing, health and disk space still update every 30 seconds. If a refresh fails the last totals are kept instead of dropping to zero.
+  - The once-a-second live update no longer copies every torrent and its grab record, and no longer builds a separate text copy of each torrent just to see whether it changed.
+  - Linux builds use the jemalloc memory allocator, which hands freed memory back to the system within seconds. The standard one kept it in per-thread pools, so the more CPU cores a host had, the more memory Conduit seemed to use. The Docker build stage now installs `make` for it, and ARM images are built for 64 KB memory pages so they also start on a Raspberry Pi 5 (16 KB pages).
+- Bandwidth chart: the scale goes down to 64 KB/s instead of stopping at 1 MB/s, so light seeding traffic shows as a line rather than lying flat on the floor.
+
+### Fixed
+- Bandwidth chart: in the 3 h / 12 h / 24 h / 72 h views, hovering a point now lists the torrents that moved the most data in that minute. Each stored minute keeps its five busiest torrents (averaged over the minute); before, only totals were stored and the tooltip always said no contributors were attributed. Minutes stored before this version still have no list, and say so.
+
+## [0.30.1] - 2026-12-20
+
+### Fixed
+- Fetcher setup guide: the "Transmission's container name" box no longer keeps the last fetcher's container when you switch fetchers, which made it easy to install the 4K fetcher's script into the general Transmission. It now starts with the container name you last used for that fetcher, or else the fetcher's own name when that could be a container name (so a fetcher named after its container needs nothing typed), or else `transmission`.
+
+## [0.30.0] - 2026-12-20
+
+Speed and memory work (the audit's Phase 3). Nothing to change in your setup, but the live-update
+message format changed: a web page or mobile app left open during the upgrade should be reloaded.
+
+### Changed
+- Live updates send the full torrent list once, then each second only the torrents that changed or went away (`telemetry_delta`). Before, every open page got the whole list every second (about 6.8 MB a second with 1,500 torrents). The bandwidth chart's history comes with the first message; after that each update carries only the newest point. A connection that falls behind gets a fresh full list and a `resync` notice, so pages reload their other data instead of missing updates.
+- Messages for live updates are built once and shared by every open page, instead of once per page.
+- The database runs reads on four read-only connections alongside the writer, so a slow write (or a long report) no longer holds up every other request. Database work, password hashing, backups, the ASN file and folder walks run off the threads that serve requests.
+- The grab cache stores each grab once (it was copied for every way it can be looked up), leaves out the stored webhook body, and is rebuilt by one request at a time.
+- The ASN (IP owner) table stores each network name and country once, and the file is read line by line: far less memory for the same lookups.
+- Settings are shared in memory instead of copied for every request. Outgoing HTTP requests reuse a shared pool of connections. Sonarr/Radarr/Lidarr status checks, notifications to several targets and Plex library scans on several servers now run at the same time instead of one after another.
+- Web: the torrent table and System Log draw only the rows on screen, so long lists scroll smoothly. The System Log and Pipeline searches wait for a pause in typing, and a newer search cancels an older one still running. The settings the app shell, sidebar and dashboard need are fetched once instead of three times.
+- Web: Settings is split into one file per tab, loaded when the tab is first opened (the Settings page was 212 KB; now 54 KB plus the tab). The search, Add Torrent dialog, first-run wizard, archive view and the dashboard's Swarm & Health panel also load on first use; the main bundle went from 385 KB to 323 KB.
+- Mobile: the torrent list follows the live feed (with the same deltas) instead of polling every few seconds, reconnecting with growing pauses when the connection drops and polling only while it's down. The dashboard builds torrent cards only as they scroll into view and reuses cards whose torrent didn't change.
+
+## [0.29.0] - 2026-12-20
+
+### Changed
+- Docker image: nginx writes its access and error logs to the container's output (`docker logs`) instead of files inside the container, which were never rotated. Health checks are left out of the access log. The HTTPS listener speaks HTTP/2.
+- Docker image: when `CONDUIT_HOSTNAME` is an IP address, the self-signed certificate lists it as an IP address, so browsers and clients can match it.
+- Forwarded headers (`X-Forwarded-Proto`, `-Host`, `-For` and friends) are only believed when they come from a trusted proxy (loopback, which includes the image's own nginx, or `system.trusted_proxies`). From anyone else they're dropped, so a client can't claim HTTPS or another host name.
+
+### Fixed
+- Posters: a configured Sonarr/Radarr/Plex host name is only used for that server's own scheme and port, so a poster address can't reach other ports on the same host. Redirects may only upgrade `http` to `https` from port 80 to 443. Images are recognised by their content, never by the server's Content-Type, and concurrent downloads of the same poster no longer share a temporary file.
+- OIDC sign-in: a key the provider marks as an encryption key, or for a different algorithm, is refused. A failed check refetches the provider's keys at most once a minute.
+- The tracker circuit breaker resumes torrents with one request per fetcher when a tracker fully recovers, instead of one per torrent.
+- The fetch hook (shell, Python and Perl) only allows the same long copy options as Conduit itself (for example `rsync --delete` is refused and it falls back to `cp -av`).
+
+## [0.28.2] - 2026-12-20
+
+### Added
+- Connect a fetcher: when the queue folders aren't inside the folder Transmission downloads to (Conduit's defaults are under `/media/queue`, while a linuxserver Transmission container usually only has `/downloads` and `/watch`), step 4 explains why the script can't reach them and offers **Use these folders**. That puts this fetcher's queue folders under, say, `/downloads/queue/` (keeping the folder names) without changing other fetchers. It can also switch this fetcher to **hard links** (`cp -alv`): instant, and no extra space when the download and the queue share a disk.
+- Per-fetcher copy command (`queue_routing.node_post_cmd`), checked against the same safe-command rules as the global one when settings are saved.
+- `POST /api/fetchers/{node}/queue-folders`.
+
+### Changed
+- The folder check (step 6) no longer guesses from folder names when it can confirm. The hook's `--check` leaves a tiny hidden marker file (`.conduit-mark-…`) in Transmission's watch folder and in each queue folder, and Conduit asks Sonarr/Radarr, through their file-browser API, whether they see it in their torrent and import folders. A folder mounted under different names in each container (for example `watchRadarr` in Radarr and `/watch` in Transmission) is now reported as the same folder, and two folders that only share a name are reported as different. Without a marker it falls back to comparing names.
+- A fetcher's folder list (and its self-check) leaves out the global queue folders it overrides, and files UHD overrides under their media type.
+- Tests: the fetcher-setup tests use a neutral sample download-client name.
+
+### Fixed
+- The hook falls back to a plain copy when its copy command fails (a hard link can't cross disks), instead of leaving the download out of the queue.
+- `GET /api/sync/hook-script/install` only bakes in a limited API token. Before, calling it with a sign-in session or an admin token would have written that token into the script on the fetcher's disk. The hook's in-memory reports are capped at 256 fetcher names.
+- Webhooks sent to the older addresses (`/api/webhook/<app>` and `/webhook/<app>`) are rate-limited like the others, and the rate limiter stays bounded during a burst from many addresses.
+- Settings → Arr Stack recognises an existing webhook that uses one of the older addresses, so **Set it up** updates it instead of adding a second one.
+- Staging never copies a download that is itself a symlink (a symlink inside a download was already skipped), and replaces a dangling symlink at the destination.
+
 ## [0.28.1] - 2026-12-20
 
 ### Fixed

@@ -502,7 +502,7 @@ async fn test_bazarr_overseerr_jellyfin_webhook_secret_enforcement() {
 
     // Configure secrets for all three, then confirm each rejects a request with no/wrong
     // secret and accepts one with the right one.
-    let mut config = ctx.config_mgr.get().await;
+    let mut config = (*ctx.config_mgr.get().await).clone();
     config.bazarr.webhook_secret = Some("bazarr-secret".to_string());
     config.overseerr.webhook_secret = Some("overseerr-secret".to_string());
     config.jellyfin.webhook_secret = Some("jellyfin-secret".to_string());
@@ -804,7 +804,7 @@ async fn metrics_need_a_token_unless_the_operator_makes_them_public() {
     assert!(String::from_utf8_lossy(&body).contains("conduit_app_info"));
 
     // Opting in makes the endpoint anonymous again, for a scraper that cannot send a token.
-    let mut config = ctx.config_mgr.get().await;
+    let mut config = (*ctx.config_mgr.get().await).clone();
     config.system.metrics_public = true;
     ctx.config_mgr.update(config).await.unwrap();
     let public = send_request(&ctx.router, Method::GET, "/metrics", None, None).await;
@@ -851,7 +851,7 @@ async fn what_a_backend_cannot_do_is_a_501_with_the_reason_and_the_ui_can_see_it
     use conduit::config::RetrieverClientType as Kind;
     let ctx = setup_test_context().await;
 
-    let mut config = ctx.config_mgr.get().await;
+    let mut config = (*ctx.config_mgr.get().await).clone();
     config.nodes.insert("qbit".into(), node_config("qbit", Kind::QBittorrent));
     config.nodes.insert("deluge".into(), node_config("deluge", Kind::Deluge));
     ctx.pool.sync_nodes_from_config(&config);
@@ -956,7 +956,7 @@ async fn purge_history_now_requires_a_configured_retention_period() {
     let resp = send_request(&ctx.router, Method::POST, "/api/settings/purge-history", Some(&ctx.admin_token), None).await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
-    let mut config = ctx.config_mgr.get().await;
+    let mut config = (*ctx.config_mgr.get().await).clone();
     config.system.history_retention_days = Some(30);
     ctx.config_mgr.update(config).await.unwrap();
 
@@ -1019,7 +1019,7 @@ async fn test_settings_redaction_and_sync_cmd_validation() {
     let ctx = setup_test_context().await;
 
     // Seed secrets into config
-    let mut cfg = ctx.config_mgr.get().await;
+    let mut cfg = (*ctx.config_mgr.get().await).clone();
     let real_jwt = cfg.system.jwt_secret.clone();
     cfg.sonarr.webhook_secret = Some("super-secret-sonarr".to_string());
     ctx.config_mgr.update(cfg).await.unwrap();
@@ -1135,6 +1135,17 @@ async fn fetcher_hook_install_and_self_check() {
     assert!(!script.contains("echo \"$RESPONSE_BODY\""), "server answers must go through printf, not echo");
     let resp = send_request(&ctx.router, Method::GET, uri, None, None).await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    // A sign-in session or an admin token must never end up in a script on the fetcher.
+    let resp = send_request(&ctx.router, Method::GET, uri, Some(&ctx.admin_token), None).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let resp = send_request(&ctx.router, Method::POST, "/api/auth/tokens", Some(&ctx.admin_token), Some(json!({"name": "all", "scopes": ["*"]}))).await;
+    let admin_api = response_json(resp).await["raw_token"].as_str().unwrap().to_string();
+    let resp = send_request(&ctx.router, Method::GET, uri, Some(&admin_api), None).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Moving this fetcher's queue folders: per-fetcher overrides plus hard links.
+    let resp = send_request(&ctx.router, Method::POST, "/api/fetchers/no-such-node/queue-folders", Some(&ctx.admin_token), Some(json!({"root": "/downloads/queue"}))).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
     // The script's --check asks which folders to test...
     let resp = send_request(&ctx.router, Method::GET, "/api/sync/hook-check?node=Kennel", Some(&sync_token), None).await;

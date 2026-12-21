@@ -104,6 +104,17 @@ fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
     a.scheme() == b.scheme() && a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default()
 }
 
+/// Same origin, or http→https on the same host between the standard ports (80 → 443), so a
+/// redirect can't be used to reach another port on that host.
+fn redirect_allowed(prev: &reqwest::Url, next: &reqwest::Url) -> bool {
+    let upgrade = prev.scheme() == "http"
+        && next.scheme() == "https"
+        && prev.host_str() == next.host_str()
+        && prev.port_or_known_default() == Some(80)
+        && next.port_or_known_default() == Some(443);
+    same_origin(prev, next) || upgrade
+}
+
 /// Follows up to 5 redirects that stay on the same origin (or upgrade http→https on the same
 /// host). Literal IP targets are checked like resolved ones.
 fn redirect_policy(allow_private: bool) -> reqwest::redirect::Policy {
@@ -115,8 +126,7 @@ fn redirect_policy(allow_private: bool) -> reqwest::redirect::Policy {
         let Some(prev) = attempt.previous().last().cloned() else {
             return attempt.stop();
         };
-        let upgrade = prev.scheme() == "http" && next.scheme() == "https" && prev.host_str() == next.host_str();
-        if !(same_origin(&prev, &next) || upgrade) {
+        if !redirect_allowed(&prev, &next) {
             return attempt.stop();
         }
         if let Some(ip) = next.host_str().and_then(|h| h.trim_matches(['[', ']']).parse::<IpAddr>().ok()) {
@@ -126,6 +136,24 @@ fn redirect_policy(allow_private: bool) -> reqwest::redirect::Policy {
         }
         attempt.follow()
     })
+}
+
+/// A shared client for the given overall timeout (connect timeout 5 s), so calls reuse pooled
+/// connections (and TLS sessions) instead of building a client, and handshaking, every time.
+/// One client per distinct timeout; there are only a handful.
+pub fn pooled(timeout: std::time::Duration) -> reqwest::Client {
+    static CLIENTS: OnceLock<parking_lot::Mutex<std::collections::HashMap<std::time::Duration, reqwest::Client>>> = OnceLock::new();
+    let map = CLIENTS.get_or_init(Default::default);
+    if let Some(c) = map.lock().get(&timeout) {
+        return c.clone();
+    }
+    let client = client_builder()
+        .timeout(timeout)
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .pool_max_idle_per_host(8)
+        .build()
+        .unwrap_or_default();
+    map.lock().entry(timeout).or_insert(client).clone()
 }
 
 /// A client builder with the guarded resolver, the same-origin redirect policy, Conduit's
@@ -185,6 +213,16 @@ pub fn error_text(e: &reqwest::Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn redirects_stay_on_the_same_server() {
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+        assert!(super::redirect_allowed(&u("http://h.example/a"), &u("https://h.example/b")));
+        assert!(super::redirect_allowed(&u("http://h.example:8989/a"), &u("http://h.example:8989/b")));
+        assert!(!super::redirect_allowed(&u("http://h.example:8989/a"), &u("https://h.example:9999/b")));
+        assert!(!super::redirect_allowed(&u("http://h.example/a"), &u("https://h.example:8443/b")));
+        assert!(!super::redirect_allowed(&u("https://h.example/a"), &u("https://other.example/b")));
+    }
+
     use super::*;
 
     #[test]

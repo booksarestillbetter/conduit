@@ -121,6 +121,19 @@ async fn is_allowed_poster_url(state: &AppState, url: &reqwest::Url) -> bool {
     let configured = configured_media_urls(state).await;
     // Let the poster client resolve the configured host names to local addresses.
     crate::net::set_local_hosts(configured.iter().filter_map(|u| u.host_str().map(str::to_ascii_lowercase)).collect());
+    poster_url_allowed(url, &host, &configured)
+}
+
+/// The decision itself, without the config lookup (so it can be tested).
+fn poster_url_allowed(url: &reqwest::Url, host: &str, configured: &[reqwest::Url]) -> bool {
+    let same_server = |u: &reqwest::Url| {
+        u.scheme() == url.scheme() && u.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host)) && u.port_or_known_default() == url.port_or_known_default()
+    };
+    // A configured server's host may resolve to a local address (split-horizon DNS), so its
+    // name is only good for that server itself: same scheme and port, never another port.
+    if configured.iter().any(|u| u.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host))) {
+        return configured.iter().any(same_server);
+    }
 
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     let is_local_name = bare == "localhost"
@@ -136,14 +149,12 @@ async fn is_allowed_poster_url(state: &AppState, url: &reqwest::Url) -> bool {
     }
 
     // Local addresses only when scheme, host and port all match a configured server.
-    configured.iter().any(|u| {
-        u.scheme() == url.scheme()
-            && u.host_str().is_some_and(|h| h.eq_ignore_ascii_case(&host))
-            && u.port_or_known_default() == url.port_or_known_default()
-    })
+    configured.iter().any(same_server)
 }
 
-fn detect_image_mime(bytes: &[u8], header_ct: Option<&str>) -> Option<&'static str> {
+/// The image type from the file's own first bytes. The server's Content-Type is not trusted:
+/// anything that isn't really a JPEG, PNG, WebP or GIF is refused (and never cached).
+fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return Some("image/jpeg");
     }
@@ -155,21 +166,6 @@ fn detect_image_mime(bytes: &[u8], header_ct: Option<&str>) -> Option<&'static s
     }
     if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
         return Some("image/gif");
-    }
-    if let Some(ct) = header_ct {
-        let lower = ct.to_ascii_lowercase();
-        if lower.starts_with("image/jpeg") || lower.starts_with("image/jpg") {
-            return Some("image/jpeg");
-        }
-        if lower.starts_with("image/png") {
-            return Some("image/png");
-        }
-        if lower.starts_with("image/webp") {
-            return Some("image/webp");
-        }
-        if lower.starts_with("image/gif") {
-            return Some("image/gif");
-        }
     }
     None
 }
@@ -281,7 +277,7 @@ pub async fn get_poster(
     let dir = poster_cache_dir(&state);
     let file_path = dir.join(&key);
     if let Ok(bytes) = tokio::fs::read(&file_path).await {
-        if let Some(ct) = detect_image_mime(&bytes, None) {
+        if let Some(ct) = detect_image_mime(&bytes) {
             let cached = CachedPoster {
                 bytes: Arc::new(bytes),
                 content_type: ct,
@@ -301,12 +297,6 @@ pub async fn get_poster(
         Ok(r) if r.status().is_success() => r,
         _ => return StatusCode::BAD_GATEWAY.into_response(),
     };
-
-    let header_ct = resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
 
     if let Some(len) = resp.content_length() {
         if len as usize > MAX_POSTER_BYTES {
@@ -328,7 +318,7 @@ pub async fn get_poster(
         }
     }
 
-    let ct = match detect_image_mime(&bytes, header_ct.as_deref()) {
+    let ct = match detect_image_mime(&bytes) {
         Some(ct) => ct,
         None => return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response(),
     };
@@ -340,7 +330,10 @@ pub async fn get_poster(
     let write_path = file_path.clone();
     tokio::spawn(async move {
         if tokio::fs::create_dir_all(&dir).await.is_ok() {
-            let tmp = write_path.with_extension("part");
+            // A unique temp name, so two requests for the same poster can't write one file.
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = write_path.with_extension(format!("{}.{n}.part", std::process::id()));
             if tokio::fs::write(&tmp, write_bytes.as_slice()).await.is_ok() && tokio::fs::rename(&tmp, &write_path).await.is_err() {
                 let _ = tokio::fs::remove_file(&tmp).await;
             }
@@ -378,10 +371,28 @@ mod tests {
     }
 
     #[test]
+    fn a_configured_hosts_name_only_reaches_that_server() {
+        let configured = vec![reqwest::Url::parse("http://media.example.com:8989").unwrap(), reqwest::Url::parse("https://plex.example.com:32400").unwrap()];
+        let ok = |u: &str| {
+            let url = reqwest::Url::parse(u).unwrap();
+            let host = url.host_str().unwrap().to_ascii_lowercase();
+            poster_url_allowed(&url, &host, &configured)
+        };
+        assert!(ok("http://media.example.com:8989/MediaCover/1/poster.jpg"));
+        // Same (possibly split-horizon) host name, other port or scheme: refused.
+        assert!(!ok("http://media.example.com:6379/"));
+        assert!(!ok("https://media.example.com:8989/x.jpg"));
+        assert!(ok("https://plex.example.com:32400/photo"));
+        // Unconfigured public names are still fine (the resolver blocks private addresses).
+        assert!(ok("https://image.tmdb.org/t/p/w342/abc.jpg"));
+        assert!(!ok("http://192.168.1.10:8080/x.jpg"));
+    }
+
+    #[test]
     fn detects_magic_image_headers() {
-        assert_eq!(detect_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0], None), Some("image/jpeg"));
-        assert_eq!(detect_image_mime(b"\x89PNG\r\n\x1a\nxxxx", None), Some("image/png"));
-        assert_eq!(detect_image_mime(b"RIFF\x00\x00\x00\x00WEBP", None), Some("image/webp"));
-        assert_eq!(detect_image_mime(b"<html>nope</html>", None), None);
+        assert_eq!(detect_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(detect_image_mime(b"\x89PNG\r\n\x1a\nxxxx"), Some("image/png"));
+        assert_eq!(detect_image_mime(b"RIFF\x00\x00\x00\x00WEBP"), Some("image/webp"));
+        assert_eq!(detect_image_mime(b"<html>nope</html>"), None);
     }
 }

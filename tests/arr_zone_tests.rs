@@ -79,7 +79,7 @@ async fn app(config: AppConfig) -> (Router, Database, String, ConfigManager, Tem
     let dir = TempDir::new().unwrap();
     let db = Database::init(dir.path().join("t.db"), Some("secret")).unwrap();
     let config_mgr = ConfigManager::load_or_init(dir.path().join("c.json")).await.unwrap();
-    let jwt_secret = config_mgr.get().await.system.jwt_secret;
+    let jwt_secret = config_mgr.get().await.system.jwt_secret.clone();
     let mut config = config;
     config.system.jwt_secret = jwt_secret.clone();
     config_mgr.update(config).await.unwrap();

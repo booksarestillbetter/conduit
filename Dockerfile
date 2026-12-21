@@ -9,13 +9,15 @@ RUN npm run build
 # Stage 2: Build Rust Backend Binary
 FROM rust:1.94-slim-bookworm AS rust-builder
 WORKDIR /app
-RUN apt-get update && apt-get install -y pkg-config libssl-dev protobuf-compiler curl && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y pkg-config libssl-dev protobuf-compiler curl make && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock* build.rs ./
 COPY proto/ ./proto/
 COPY crates/ ./crates/
 COPY src/ ./src/
 COPY --from=ui-builder /app/web/dist ./web/dist
-RUN cargo build --release
+# jemalloc bakes in the page size. ARM boards differ (Raspberry Pi 5: 16 KB, some servers: 64 KB),
+# so ARM builds use 64 KB, which also runs on 4 KB and 16 KB kernels.
+RUN if [ "$(uname -m)" = "aarch64" ]; then export JEMALLOC_SYS_WITH_LG_PAGE=16; fi; cargo build --release
 
 # Stage 3: Minimal Production Container with Integrated Nginx Reverse Proxy
 FROM debian:bookworm-slim

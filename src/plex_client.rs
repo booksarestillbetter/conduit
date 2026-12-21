@@ -31,6 +31,73 @@ fn identity_headers(req: reqwest::RequestBuilder, client_identifier: &str) -> re
         .header("Accept", "application/json")
 }
 
+// ── The owner's account ────────────────────────────────────────────────────────────────────
+
+/// Plex webhooks name the account by its plex.tv id. The server's own account list calls the
+/// owner 1, and some setups send that, so both count as the owner.
+pub const LOCAL_OWNER_ACCOUNT_ID: i64 = 1;
+
+#[derive(Clone, Copy)]
+enum OwnerLookup {
+    Found(i64),
+    Failed(std::time::Instant),
+}
+
+static OWNER_ACCOUNT: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<String, OwnerLookup>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The plex.tv account id that `token` belongs to (`GET https://plex.tv/api/v2/user`), i.e. the
+/// owner when it's the token Conduit was linked with. Cached per token; a failed lookup is
+/// retried after 10 minutes. `None` for a server-only token plex.tv won't answer for.
+pub async fn owner_account_id(token: &str, client_identifier: &str) -> Option<i64> {
+    // Tests never call plex.tv; they see only the local owner id.
+    if cfg!(test) || token.trim().is_empty() {
+        return None;
+    }
+    match OWNER_ACCOUNT.lock().get(token).copied() {
+        Some(OwnerLookup::Found(id)) => return Some(id),
+        Some(OwnerLookup::Failed(at)) if at.elapsed() < std::time::Duration::from_secs(600) => return None,
+        _ => {}
+    }
+    #[derive(serde::Deserialize)]
+    struct PlexUser {
+        id: i64,
+    }
+    let res = identity_headers(http_client().get("https://plex.tv/api/v2/user"), client_identifier)
+        .header("X-Plex-Token", token)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status());
+    let found = match res {
+        Ok(r) => r.json::<PlexUser>().await.ok().map(|u| u.id),
+        Err(e) => {
+            tracing::debug!("plex.tv didn't say which account the Plex token belongs to: {e}");
+            None
+        }
+    };
+    OWNER_ACCOUNT.lock().insert(
+        token.to_string(),
+        found.map_or(OwnerLookup::Failed(std::time::Instant::now()), OwnerLookup::Found),
+    );
+    found
+}
+
+/// Every account id that means "the owner": the local id 1, plus the plex.tv id behind the
+/// linked token (or, failing that, the first server token plex.tv recognises).
+pub async fn owner_account_ids(config: &crate::config::PlexConfig) -> Vec<i64> {
+    let mut ids = vec![LOCAL_OWNER_ACCOUNT_ID];
+    let tokens = std::iter::once(config.token.as_str()).chain(config.nodes.iter().filter_map(|n| n.token_override.as_deref()));
+    for token in tokens {
+        if let Some(id) = owner_account_id(token, &config.client_identifier).await {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+            break;
+        }
+    }
+    ids
+}
+
 // ── plex.tv OAuth / PIN device linking ──────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
@@ -289,17 +356,18 @@ const SCAN_GROUPING_DELAY: std::time::Duration = std::time::Duration::from_secs(
 /// connection. Returns one readable message per server that couldn't be updated, for the System
 /// Log; a server with no library of that type is skipped quietly.
 pub async fn notify_library_update(nodes: &[PlexNodeConfig], shared_token: &str, client_identifier: &str, target: &PlexScanTarget, section_type: &str) -> Vec<String> {
-    let mut problems = Vec::new();
-    for node in nodes {
+    // Each server on its own, all at the same time (each waits out the grouping delay).
+    let per_server = nodes.iter().map(|node| async move {
+        let mut problems: Vec<String> = Vec::new();
         let token = node.token_override.as_deref().filter(|t| !t.is_empty()).unwrap_or(shared_token);
         if token.is_empty() {
             problems.push(format!("Plex server \"{}\" has no token, so it wasn't asked to scan \"{}\".", node.name, target.relative_path));
-            continue;
+            return problems;
         }
         let key = format!("{}|{}|{}|{}", node.name, section_type, target.mapped_root(), target.relative_path);
         if !PENDING_SCANS.lock().insert(key.clone()) {
             debug!("Plex scan of '{}' on '{}' already waiting to be sent", target.relative_path, node.name);
-            continue;
+            return problems;
         }
         // Removes the key even if this task is cancelled while waiting, so later scans of
         // the same folder aren't skipped forever.
@@ -317,13 +385,13 @@ pub async fn notify_library_update(nodes: &[PlexNodeConfig], shared_token: &str,
             Ok(s) => s,
             Err(e) => {
                 problems.push(format!("Couldn't ask Plex server \"{}\" to scan \"{}\": {}", node.name, target.relative_path, crate::api::arr_routes::describe_request_error_any(&e)));
-                continue;
+                return problems;
             }
         };
         let (paths, matched) = scan_paths(&sections, section_type, target);
         if paths.is_empty() {
             debug!("Plex server '{}' has no {} library, skipping", node.name, section_type);
-            continue;
+            return problems;
         }
         if !matched {
             debug!(
@@ -342,8 +410,9 @@ pub async fn notify_library_update(nodes: &[PlexNodeConfig], shared_token: &str,
             warn!("Plex scan request to '{}' failed: {}", node.name, e);
             problems.push(format!("Plex server \"{}\" didn't accept the request to scan \"{}\": {}", node.name, target.relative_path, e));
         }
-    }
-    problems
+        problems
+    });
+    futures_util::future::join_all(per_server).await.into_iter().flatten().collect()
 }
 
 #[cfg(test)]

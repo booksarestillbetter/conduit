@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Sparkles,
   Search,
@@ -52,24 +52,39 @@ export const PipelineBrowser: React.FC<PipelineBrowserProps> = ({ onViewTorrent,
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
   const [actionMessage, setActionMessage] = useState<{ id: string; text: string; success: boolean } | null>(null);
 
+  // Typing in the search box waits for a pause before asking the server.
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedQuery(searchQuery.trim()), 300);
+    return () => clearTimeout(t);
+  }, [searchQuery]);
+
+  // Only the newest request counts: a new one cancels the one still running.
+  const inflightRef = useRef<AbortController | null>(null);
   const loadData = useCallback(async (opts?: { silent?: boolean }) => {
+    inflightRef.current?.abort();
+    const ctrl = new AbortController();
+    inflightRef.current = ctrl;
     try {
       if (!opts?.silent) setLoading(true);
       setError(null);
       const data = await fetchPipelineItems({
         app: appFilter !== 'all' ? appFilter : undefined,
         status: statusFilter !== 'all' ? statusFilter : undefined,
-        q: searchQuery.trim() || undefined,
+        q: debouncedQuery || undefined,
         limit: 150,
         zone,
-      });
+      }, ctrl.signal);
       setItems(data);
     } catch (err: any) {
-      setError(err.message || 'Failed to load pipeline data');
+      if (err?.name !== 'AbortError') setError(err.message || 'Failed to load pipeline data');
     } finally {
-      if (!opts?.silent) setLoading(false);
+      if (inflightRef.current === ctrl) {
+        inflightRef.current = null;
+        if (!opts?.silent) setLoading(false);
+      }
     }
-  }, [appFilter, statusFilter, searchQuery, zone]);
+  }, [appFilter, statusFilter, debouncedQuery, zone]);
 
   // Fresh (spinner-visible) fetch whenever filters change or on mount.
   useEffect(() => {

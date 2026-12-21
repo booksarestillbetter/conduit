@@ -23,7 +23,7 @@ async fn test_lidarr_webhook_lifecycle_and_classifier_routing() {
     let config_mgr = ConfigManager::load_or_init(&cfg_path).await.expect("Config init failed");
 
     // Configure Lidarr and Music Queue Target
-    let mut config = config_mgr.get().await;
+    let mut config = (*config_mgr.get().await).clone();
     config.lidarr.enabled = true;
     config.lidarr.primary = Some(ArrNodeConfig {
         name: "Lidarr-Master".to_string(),
@@ -190,7 +190,7 @@ async fn test_cross_app_and_tracker_assisted_music_classification() {
     let cfg_path = temp_cfg.path().to_str().unwrap().to_string();
     let config_mgr = ConfigManager::load_or_init(&cfg_path).await.expect("Config init failed");
 
-    let mut config = config_mgr.get().await;
+    let mut config = (*config_mgr.get().await).clone();
     config.lidarr.enabled = true;
     config.queue_routing.queues.insert("music".to_string(), QueueTargetConfig {
         directory: "/media/queue/musicQueue/".to_string(),

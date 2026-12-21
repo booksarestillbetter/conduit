@@ -111,7 +111,8 @@ fn hard_link_or_copy_sync(src: &Path, dest: &Path) -> std::io::Result<()> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    if dest.exists() {
+    // symlink_metadata also sees a dangling symlink, which exists() misses.
+    if dest.symlink_metadata().is_ok() {
         let _ = std::fs::remove_file(dest);
     }
     match std::fs::hard_link(src, dest) {
@@ -135,6 +136,10 @@ pub async fn sync_path_native(src: &Path, staging_dest: &Path) -> std::io::Resul
     let dest_owned = staging_dest.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let meta = std::fs::symlink_metadata(&src_owned)?;
+        // A download that is itself a symlink could point anywhere on the host: never copy through it.
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is a symlink; not copying it", src_owned.display())));
+        }
         if meta.is_dir() {
             if dest_owned.exists() {
                 let _ = std::fs::remove_dir_all(&dest_owned);
@@ -308,12 +313,7 @@ async fn sync_mapping_directory(
     let mut count = 0usize;
     let now = std::time::SystemTime::now();
 
-    for entry in WalkDir::new(watch_path)
-        .min_depth(1)
-        .max_depth(4)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
+    for entry in walk_tree(watch_path, 4, false).await {
         if !entry.file_type().is_file() {
             continue;
         }
@@ -404,13 +404,26 @@ async fn sync_mapping_directory(
     Ok(count)
 }
 
+/// Walks a folder tree on a blocking thread (a big queue folder takes a while to list).
+async fn walk_tree(root: &Path, max_depth: usize, contents_first: bool) -> Vec<walkdir::DirEntry> {
+    let root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        WalkDir::new(root)
+            .min_depth(1)
+            .max_depth(max_depth)
+            .contents_first(contents_first)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
 async fn cleanup_empty_dirs(root: &Path) {
-    let dirs: Vec<PathBuf> = WalkDir::new(root)
-        .min_depth(1)
-        .max_depth(5)
-        .contents_first(true)
+    let dirs: Vec<PathBuf> = walk_tree(root, 5, true)
+        .await
         .into_iter()
-        .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_dir())
         .map(|e| e.into_path())
         .collect();
@@ -437,12 +450,7 @@ async fn sync_directory_files(
 
     let mut count = 0usize;
 
-    for entry in WalkDir::new(source_path)
-        .min_depth(1)
-        .max_depth(4)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
+    for entry in walk_tree(source_path, 4, false).await {
         if !entry.file_type().is_file() {
             continue;
         }
@@ -570,11 +578,7 @@ pub(crate) fn prune_old_files(root: &Path, max_age: std::time::Duration) -> std:
 }
 
 pub async fn refresh_plex_sections(plex_url: &str, token: &str) -> anyhow::Result<()> {
-    let client = crate::net::client_builder()
-        .timeout(Duration::from_secs(10))
-        .connect_timeout(Duration::from_secs(5))
-        .build()
-        .unwrap_or_default();
+    let client = crate::net::pooled(Duration::from_secs(10));
     crate::api::validate_integration_url(plex_url).map_err(|e| anyhow::anyhow!("Plex URL: {e}"))?;
     // The token goes in a header, not the URL, so it stays out of access logs.
     let url = format!("{}/library/sections/all/refresh", plex_url.trim_end_matches('/'));
@@ -596,7 +600,7 @@ mod tests {
         for cmd in ["cp -al", "cp -av", "cp -a", "rsync -a"] {
             assert!(super::validate_sync_cmd(cmd).is_ok(), "sync: {cmd}");
         }
-        for cmd in ["cp -al", "cp -av", "cp -a", "ln", "rsync -a", "mv"] {
+        for cmd in ["cp -al", "cp -alv", "cp -av", "cp -a", "ln", "rsync -a", "mv"] {
             assert!(super::validate_copy_command(cmd, &["cp", "ln", "rsync", "mv"]).is_ok(), "copy: {cmd}");
         }
     }
@@ -692,5 +696,18 @@ mod tests {
         sync_path_native(&src_dir, &dst_dir).await.unwrap();
         assert_eq!(std::fs::read(dst_dir.join("ep1.mkv")).unwrap(), b"ep1");
         assert_eq!(std::fs::read(dst_dir.join("Extras").join("behind.mkv")).unwrap(), b"extra");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlinked_single_file_is_not_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, "private").unwrap();
+        let link = dir.path().join("Some.Movie.2024.mkv");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let dest = dir.path().join("queue").join("Some.Movie.2024.mkv");
+        assert!(sync_path_native(&link, &dest).await.is_err());
+        assert!(dest.symlink_metadata().is_err(), "nothing may be written");
     }
 }

@@ -188,7 +188,7 @@ pub async fn test_trakt_connection(
 
     // The settings page only ever sees the saved token masked.
     let access_token = match req.access_token {
-        Some(t) if t == "********" => state.config.get().await.trakt.access_token,
+        Some(t) if t == "********" => state.config.get().await.trakt.access_token.clone(),
         other => other,
     };
     if let Some(token) = access_token {
@@ -323,7 +323,7 @@ pub async fn poll_trakt_device_login(
         })?;
 
     let secret = if pending.client_secret == "********" {
-        app_state.config.get().await.trakt.client_secret
+        app_state.config.get().await.trakt.client_secret.clone()
     } else {
         pending.client_secret
     };
@@ -358,7 +358,7 @@ pub async fn poll_trakt_device_login(
     };
     trakt_device_logins().lock().remove(login_id);
 
-    let mut cfg = app_state.config.get().await;
+    let mut cfg = (*app_state.config.get().await).clone();
     cfg.trakt.enabled = true;
     cfg.trakt.client_id = pending.client_id;
     if !secret.trim().is_empty() {

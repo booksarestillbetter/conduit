@@ -82,7 +82,11 @@ pub async fn export_backup(
     }
 
     let cfg = config_mgr.get().await;
-    let bundle = create_backup_bundle(&cfg, Some(passphrase))
+    // Argon2 key derivation is slow on purpose: run it on a blocking thread.
+    let pass = passphrase.to_string();
+    let bundle = tokio::task::spawn_blocking(move || create_backup_bundle(&cfg, Some(&pass)))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
 
     Ok(Json(bundle))
@@ -107,7 +111,9 @@ pub async fn restore_backup(
     Json(req): Json<BackupRestoreRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     // Trimmed the same way as on export, so a pasted passphrase with a stray space still works.
-    let restored_config = restore_backup_bundle(&req.bundle, req.passphrase.as_deref().map(str::trim))
+    let restored_config = tokio::task::spawn_blocking(move || restore_backup_bundle(&req.bundle, req.passphrase.as_deref().map(str::trim)))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))))?;
     if let Err(problems) = restored_config.validate() {
         return Err((StatusCode::BAD_REQUEST, Json(json!({"error": format!("This backup can't be restored: {}", problems.join(" ")), "problems": problems}))));

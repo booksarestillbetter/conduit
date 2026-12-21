@@ -15,6 +15,7 @@ import {
   Layers,
 } from 'lucide-react';
 import { fetchEvents } from '../services/api';
+import { useWindowedRows } from '../hooks/useWindowedRows';
 import { EventLogRecord } from '../types';
 
 export interface EventsLogProps {
@@ -35,27 +36,47 @@ export const EventsLog: React.FC<EventsLogProps> = ({ recentEvents: wsRecentEven
   const [expandedRow, setExpandedRow] = useState<number | null>(null);
 
   const timerRef = useRef<any>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  // Typing in the search box waits for a pause before asking the server.
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedQuery(searchQuery.trim()), 300);
+    return () => clearTimeout(t);
+  }, [searchQuery]);
 
+  // Only the newest request counts: a new one cancels the one still running, so a slow,
+  // older answer can't replace a newer one.
+  const inflightRef = useRef<AbortController | null>(null);
   const loadEvents = async (silent = false) => {
+    inflightRef.current?.abort();
+    const ctrl = new AbortController();
+    inflightRef.current = ctrl;
     if (!silent) setLoading(true);
     try {
       const data = await fetchEvents({
         limit: 300,
         level: levelFilter !== 'all' ? levelFilter : undefined,
         event_type: moduleFilter !== 'all' ? moduleFilter : undefined,
-        q: searchQuery.trim() || undefined,
-      });
+        q: debouncedQuery || undefined,
+      }, ctrl.signal);
       setEvents(data);
-    } catch (e) {
-      console.error('Failed to load event logs:', e);
+    } catch (e: any) {
+      if (e?.name !== 'AbortError') console.error('Failed to load event logs:', e);
     } finally {
-      if (!silent) setLoading(false);
+      if (inflightRef.current === ctrl) {
+        inflightRef.current = null;
+        if (!silent) setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
     loadEvents();
-  }, [levelFilter, moduleFilter, searchQuery]);
+    return () => inflightRef.current?.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [levelFilter, moduleFilter, debouncedQuery]);
+
+  const win = useWindowedRows<HTMLTableSectionElement>(events.length, scrollRef, { estimate: 46 });
 
   // Slow safety net (only matters while the WS is disconnected — otherwise the debounced
   // WS-driven refetch below fires long before this would).
@@ -70,7 +91,7 @@ export const EventsLog: React.FC<EventsLogProps> = ({ recentEvents: wsRecentEven
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
     };
-  }, [autoRefresh, levelFilter, moduleFilter, searchQuery]);
+  }, [autoRefresh, levelFilter, moduleFilter, debouncedQuery]);
 
   // WS-driven refresh: a new event pushed means something happened, so re-fetch (respecting
   // whatever filters are active) — debounced so a burst of events triggers one refetch, not one
@@ -127,7 +148,7 @@ export const EventsLog: React.FC<EventsLogProps> = ({ recentEvents: wsRecentEven
   };
 
   return (
-    <div className="flex-1 overflow-auto p-8 space-y-6 max-w-7xl mx-auto">
+    <div ref={scrollRef} className="flex-1 overflow-auto p-8 space-y-6 max-w-7xl mx-auto">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
@@ -273,7 +294,7 @@ export const EventsLog: React.FC<EventsLogProps> = ({ recentEvents: wsRecentEven
               <th className="py-3 px-4 w-16 text-right">Details</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-slate-800/60 font-medium">
+          <tbody ref={win.measureRef} className="divide-y divide-slate-800/60 font-medium">
             {events.length === 0 ? (
               <tr>
                 <td colSpan={5} className="py-16 text-center text-slate-500 font-normal">
@@ -292,7 +313,13 @@ export const EventsLog: React.FC<EventsLogProps> = ({ recentEvents: wsRecentEven
                 </td>
               </tr>
             ) : (
-              events.map((ev) => {
+              <>
+              {win.topPad > 0 && (
+                <tr data-spacer="1" aria-hidden="true" style={{ height: win.topPad }}>
+                  <td colSpan={5} />
+                </tr>
+              )}
+              {events.slice(win.start, win.end).map((ev) => {
                 const isExpanded = expandedRow === ev.id;
                 return (
                   <React.Fragment key={ev.id}>
@@ -348,7 +375,13 @@ export const EventsLog: React.FC<EventsLogProps> = ({ recentEvents: wsRecentEven
                     )}
                   </React.Fragment>
                 );
-              })
+              })}
+              {win.bottomPad > 0 && (
+                <tr data-spacer="1" aria-hidden="true" style={{ height: win.bottomPad }}>
+                  <td colSpan={5} />
+                </tr>
+              )}
+              </>
             )}
           </tbody>
         </table>

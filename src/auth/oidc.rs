@@ -135,14 +135,18 @@ fn check_endpoint(url: &str, cfg: &OidcConfig) -> anyhow::Result<()> {
 
 /// Discovery document and signing keys for the issuer, cached for an hour (so the public
 /// sign-in route doesn't make a request to the provider on every hit).
+/// The shortest gap between two forced refreshes of a provider's keys.
+const FORCED_REFRESH_GAP: std::time::Duration = std::time::Duration::from_secs(60);
+
 async fn provider(client: &reqwest::Client, cfg: &OidcConfig, force_keys: bool) -> anyhow::Result<Arc<CachedProvider>> {
     let base = cfg.issuer_url.trim().trim_end_matches('/').to_string();
     check_endpoint(&base, cfg)?;
-    if !force_keys {
-        if let Some(p) = providers().lock().get(&base) {
-            if p.fetched.elapsed() < DISCOVERY_TTL {
-                return Ok(p.clone());
-            }
+    if let Some(p) = providers().lock().get(&base) {
+        // A forced refresh (keys may have rotated) still waits a minute between fetches, so a
+        // stream of bad tokens can't make Conduit hammer the provider.
+        let fresh_enough = if force_keys { FORCED_REFRESH_GAP } else { DISCOVERY_TTL };
+        if p.fetched.elapsed() < fresh_enough {
+            return Ok(p.clone());
         }
     }
     let url = format!("{base}/.well-known/openid-configuration");
@@ -202,6 +206,7 @@ fn verify_id_token(
                 None => None,
             }
             .ok_or_else(|| anyhow::anyhow!("The provider's keys don't include the one this ID token was signed with"))?;
+            check_jwk_fits(jwk, header.alg)?;
             DecodingKey::from_jwk(jwk)?
         }
     };
@@ -217,6 +222,23 @@ fn verify_id_token(
         Some(_) => anyhow::bail!("OIDC ID token nonce mismatch"),
         None => anyhow::bail!("The ID token has no nonce"),
     }
+}
+
+/// A published key may only verify signatures (`use` absent or `sig`), and when it names an
+/// algorithm, only that one.
+fn check_jwk_fits(jwk: &jsonwebtoken::jwk::Jwk, alg: jsonwebtoken::Algorithm) -> anyhow::Result<()> {
+    use jsonwebtoken::jwk::PublicKeyUse;
+    if let Some(u) = &jwk.common.public_key_use {
+        if *u != PublicKeyUse::Signature {
+            anyhow::bail!("The provider's key for this ID token isn't a signing key");
+        }
+    }
+    if let Some(ka) = &jwk.common.key_algorithm {
+        if format!("{ka:?}") != format!("{alg:?}") {
+            anyhow::bail!("The ID token says it uses {alg:?}, but the provider's key is for {ka:?}");
+        }
+    }
+    Ok(())
 }
 
 pub async fn exchange_code_for_user(
@@ -308,6 +330,19 @@ pub async fn exchange_code_for_user(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_key_must_be_for_signing_with_the_tokens_algorithm() {
+        let jwk = |extra: &str| -> jsonwebtoken::jwk::Jwk {
+            serde_json::from_str(&format!(r#"{{"kty":"RSA","n":"AQAB","e":"AQAB"{extra}}}"#)).unwrap()
+        };
+        use jsonwebtoken::Algorithm::{RS256, RS512};
+        assert!(super::check_jwk_fits(&jwk(""), RS256).is_ok());
+        assert!(super::check_jwk_fits(&jwk(r#","use":"sig","alg":"RS256""#), RS256).is_ok());
+        assert!(super::check_jwk_fits(&jwk(r#","use":"enc""#), RS256).is_err());
+        assert!(super::check_jwk_fits(&jwk(r#","alg":"RS512""#), RS256).is_err());
+        assert!(super::check_jwk_fits(&jwk(r#","alg":"RS512""#), RS512).is_ok());
+    }
+
     use super::*;
 
     fn cfg() -> OidcConfig {

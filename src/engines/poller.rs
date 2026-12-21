@@ -61,7 +61,8 @@ pub async fn run_poller_loop(config_mgr: ConfigManager, pool: Arc<FetcherPool>, 
             // Database::insert_bandwidth_point) — smoothed over the last ~60 1s samples rather
             // than a single noisy instant.
             let (avg_down, avg_up) = pool.get_bandwidth_average(60);
-            let _ = db.insert_bandwidth_point(chrono::Utc::now().timestamp_millis(), avg_down, avg_up);
+            let top = pool.get_bandwidth_top_contributors(60, 5);
+            let _ = db.insert_bandwidth_point(chrono::Utc::now().timestamp_millis(), avg_down, avg_up, &top);
         }
 
         // Fast 500ms scheduler check: immediately polls whichever nodes are eligible without queuing

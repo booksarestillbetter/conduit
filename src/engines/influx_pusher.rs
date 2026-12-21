@@ -13,11 +13,7 @@ pub async fn run_influx_pusher_loop(
 ) {
     info!("Starting InfluxDB v2 Metrics Pusher Engine");
 
-    let client = crate::net::client_builder()
-        .timeout(Duration::from_secs(10))
-        .connect_timeout(Duration::from_secs(5))
-        .build()
-        .unwrap_or_default();
+    let client = crate::net::pooled(Duration::from_secs(10));
 
     loop {
         let config = config_mgr.get().await;

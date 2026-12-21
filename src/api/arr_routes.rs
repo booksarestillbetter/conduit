@@ -2613,12 +2613,97 @@ pub async fn trigger_arr_sync_now(
     })))
 }
 
+/// One library entry (series, movie or artist) with only the fields the stats use. serde skips
+/// every other field while it reads, so a big library list (Radarr's is ~27 MB for 10k movies)
+/// never becomes a JSON tree in memory. `Option`s because the apps send `null` for some.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct LibraryEntry {
+    monitored: Option<bool>,
+    has_file: Option<bool>,
+    size_on_disk: Option<i64>,
+    statistics: Option<LibraryEntryStats>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct LibraryEntryStats {
+    total_episode_count: Option<i64>,
+    episode_file_count: Option<i64>,
+    album_count: Option<i64>,
+    track_file_count: Option<i64>,
+    size_on_disk: Option<i64>,
+}
+
+/// Totals over a whole library list.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct LibraryCounts {
+    items: usize,
+    monitored: usize,
+    /// Radarr: movies with a file.
+    with_file: usize,
+    /// Sonarr: episodes. Lidarr: albums.
+    children: usize,
+    /// Sonarr: episode files. Lidarr: track files.
+    child_files: usize,
+    size_on_disk: i64,
+}
+
+impl LibraryCounts {
+    fn from_entries(entries: &[LibraryEntry]) -> Self {
+        let mut c = LibraryCounts { items: entries.len(), ..Default::default() };
+        for e in entries {
+            c.monitored += usize::from(e.monitored.unwrap_or(false));
+            c.with_file += usize::from(e.has_file.unwrap_or(false));
+            let st = e.statistics.as_ref();
+            let n = |v: Option<i64>| usize::try_from(v.unwrap_or(0)).unwrap_or(0);
+            c.children += st.map_or(0, |s| n(s.total_episode_count) + n(s.album_count));
+            c.child_files += st.map_or(0, |s| n(s.episode_file_count) + n(s.track_file_count));
+            // Radarr puts sizeOnDisk on the movie, Sonarr/Lidarr in its statistics.
+            c.size_on_disk += e.size_on_disk.or(st.and_then(|s| s.size_on_disk)).unwrap_or(0);
+        }
+        c
+    }
+}
+
+/// How long library totals are reused. They change only when something is added or imported,
+/// and the list behind them is by far the biggest thing the stats poller downloads.
+const LIBRARY_COUNTS_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+static LIBRARY_COUNTS: LazyLock<parking_lot::Mutex<std::collections::HashMap<String, (std::time::Instant, LibraryCounts)>>> =
+    LazyLock::new(Default::default);
+
+/// Totals for the library list at `url`, from a 10-minute cache. When a refresh fails the last
+/// good totals are kept (an instance that has never answered counts as empty).
+async fn library_counts(client: &reqwest::Client, url: String, api_key: &str) -> LibraryCounts {
+    let cache_key = url.clone();
+    if let Some((at, counts)) = LIBRARY_COUNTS.lock().get(&cache_key).copied() {
+        if at.elapsed() < LIBRARY_COUNTS_TTL {
+            return counts;
+        }
+    }
+    let fresh = match client.get(&url).header("X-Api-Key", api_key).send().await {
+        Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+            Ok(body) => serde_json::from_slice::<Vec<LibraryEntry>>(&body).map(|v| LibraryCounts::from_entries(&v)).ok(),
+            Err(_) => None,
+        },
+        _ => None,
+    };
+    let mut cache = LIBRARY_COUNTS.lock();
+    match fresh {
+        Some(counts) => {
+            cache.insert(cache_key, (std::time::Instant::now(), counts));
+            counts
+        }
+        None => {
+            debug!("Library list {url} could not be read; keeping the last totals");
+            cache.get(&cache_key).map(|(_, c)| *c).unwrap_or_default()
+        }
+    }
+}
+
 async fn fetch_sonarr_live_stats(primary: &crate::config::ArrNodeConfig) -> Result<SonarrLiveStats, String> {
-    let client = crate::net::client_builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::net::pooled(std::time::Duration::from_secs(15));
     let base = primary.base_url.trim_end_matches('/');
 
     // 1. System status — this call's success/failure is also what health_monitor.rs relies on
@@ -2636,81 +2721,70 @@ async fn fetch_sonarr_live_stats(primary: &crate::config::ArrNodeConfig) -> Resu
     let status_json = status_res.json::<serde_json::Value>().await.ok();
     let version = status_json.and_then(|v| v.get("version").and_then(|s| s.as_str()).map(|s| s.to_string()));
 
-    // 2. Series list (gracefully resilient to timeout on large libraries)
-    let series_res: Vec<serde_json::Value> = match client.get(format!("{}/api/v3/series", base))
-        .header("X-Api-Key", &primary.api_key)
-        .send().await
-    {
-        Ok(resp) => resp.json::<Vec<serde_json::Value>>().await.unwrap_or_default(),
-        Err(e) => {
-            debug!("Sonarr series fetch timed out or failed (using empty fallback): {}", e);
-            Vec::new()
-        }
+    // The rest are independent of each other: ask for them all at once.
+    let series_res_fut = library_counts(&client, format!("{}/api/v3/series", base), &primary.api_key);
+    let queue_res_fut = async {
+        let v = match client.get(format!("{}/api/v3/queue", base))
+            .header("X-Api-Key", &primary.api_key)
+            .query(&[("pageSize", "1")])
+            .send().await
+        {
+            Ok(r) => r.json::<serde_json::Value>().await.ok(),
+            Err(_) => None,
+        };
+        v
     };
-
-    let series_count = series_res.len();
-    let mut monitored_count = 0;
-    let mut total_episodes = 0;
-    let mut total_episode_files = 0;
-    let mut size_on_disk = 0i64;
-
-    for s in &series_res {
-        if s.get("monitored").and_then(|m| m.as_bool()).unwrap_or(false) {
-            monitored_count += 1;
-        }
-        if let Some(stats) = s.get("statistics") {
-            total_episodes += stats.get("totalEpisodeCount").and_then(|c| c.as_i64()).unwrap_or(0) as usize;
-            total_episode_files += stats.get("episodeFileCount").and_then(|c| c.as_i64()).unwrap_or(0) as usize;
-            size_on_disk += stats.get("sizeOnDisk").and_then(|c| c.as_i64()).unwrap_or(0);
-        }
-    }
-
-    // 3. Queue count
-    let queue_res = match client.get(format!("{}/api/v3/queue", base))
-        .header("X-Api-Key", &primary.api_key)
-        .query(&[("pageSize", "1")])
-        .send().await
-    {
-        Ok(r) => r.json::<serde_json::Value>().await.ok(),
-        Err(_) => None,
+    let wanted_res_fut = async {
+        let v = match client.get(format!("{}/api/v3/wanted/missing", base))
+            .header("X-Api-Key", &primary.api_key)
+            .query(&[("pageSize", "1")])
+            .send().await
+        {
+            Ok(r) => r.json::<serde_json::Value>().await.ok(),
+            Err(_) => None,
+        };
+        v
     };
+    let health_res_fut = async {
+        let v: Vec<serde_json::Value> = match client.get(format!("{}/api/v3/health", base))
+            .header("X-Api-Key", &primary.api_key)
+            .send().await
+        {
+            Ok(resp) => resp.json::<Vec<serde_json::Value>>().await.unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        v
+    };
+    let disk_res_fut = async {
+        let v: Vec<serde_json::Value> = match client.get(format!("{}/api/v3/diskspace", base))
+            .header("X-Api-Key", &primary.api_key)
+            .send().await
+        {
+            Ok(resp) => resp.json::<Vec<serde_json::Value>>().await.unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        v
+    };
+    let (series_res, queue_res, wanted_res, health_res, disk_res) = tokio::join!(series_res_fut, queue_res_fut, wanted_res_fut, health_res_fut, disk_res_fut);
+
+    let series_count = series_res.items;
+    let monitored_count = series_res.monitored;
+    let total_episodes = series_res.children;
+    let total_episode_files = series_res.child_files;
+    let size_on_disk = series_res.size_on_disk;
+
     let queue_count = queue_res.as_ref()
         .and_then(|q| q.get("totalRecords").and_then(|r| r.as_u64()))
         .unwrap_or(0) as usize;
 
-    // 4. Missing wanted count
-    let wanted_res = match client.get(format!("{}/api/v3/wanted/missing", base))
-        .header("X-Api-Key", &primary.api_key)
-        .query(&[("pageSize", "1")])
-        .send().await
-    {
-        Ok(r) => r.json::<serde_json::Value>().await.ok(),
-        Err(_) => None,
-    };
     let missing_count = wanted_res.as_ref()
         .and_then(|w| w.get("totalRecords").and_then(|r| r.as_u64()))
         .unwrap_or(0) as usize;
 
-    // 5. Health checks
-    let health_res: Vec<serde_json::Value> = match client.get(format!("{}/api/v3/health", base))
-        .header("X-Api-Key", &primary.api_key)
-        .send().await
-    {
-        Ok(resp) => resp.json::<Vec<serde_json::Value>>().await.unwrap_or_default(),
-        Err(_) => Vec::new(),
-    };
     let health_issues: Vec<String> = health_res.into_iter().filter_map(|h| {
         h.get("message").and_then(|m| m.as_str()).map(|s| s.to_string())
     }).collect();
 
-    // 6. Diskspace
-    let disk_res: Vec<serde_json::Value> = match client.get(format!("{}/api/v3/diskspace", base))
-        .header("X-Api-Key", &primary.api_key)
-        .send().await
-    {
-        Ok(resp) => resp.json::<Vec<serde_json::Value>>().await.unwrap_or_default(),
-        Err(_) => Vec::new(),
-    };
     let mut disk_free = 0i64;
     let mut disk_total = 0i64;
     let mut has_disk = false;
@@ -2738,11 +2812,7 @@ async fn fetch_sonarr_live_stats(primary: &crate::config::ArrNodeConfig) -> Resu
 }
 
 async fn fetch_radarr_live_stats(primary: &crate::config::ArrNodeConfig) -> Result<RadarrLiveStats, String> {
-    let client = crate::net::client_builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::net::pooled(std::time::Duration::from_secs(15));
     let base = primary.base_url.trim_end_matches('/');
 
     // 1. System status — health_monitor.rs relies on this call's success/failure via
@@ -2759,79 +2829,69 @@ async fn fetch_radarr_live_stats(primary: &crate::config::ArrNodeConfig) -> Resu
     let status_json = status_res.json::<serde_json::Value>().await.ok();
     let version = status_json.and_then(|v| v.get("version").and_then(|s| s.as_str()).map(|s| s.to_string()));
 
-    // 2. Movie list (gracefully resilient to timeout on large movie libraries)
-    let movie_res: Vec<serde_json::Value> = match client.get(format!("{}/api/v3/movie", base))
-        .header("X-Api-Key", &primary.api_key)
-        .send().await
-    {
-        Ok(resp) => resp.json::<Vec<serde_json::Value>>().await.unwrap_or_default(),
-        Err(e) => {
-            debug!("Radarr movie fetch timed out or failed (using empty fallback): {}", e);
-            Vec::new()
-        }
+    // The rest are independent of each other: ask for them all at once.
+    let movie_res_fut = library_counts(&client, format!("{}/api/v3/movie", base), &primary.api_key);
+    let queue_res_fut = async {
+        let v = match client.get(format!("{}/api/v3/queue", base))
+            .header("X-Api-Key", &primary.api_key)
+            .query(&[("pageSize", "1")])
+            .send().await
+        {
+            Ok(r) => r.json::<serde_json::Value>().await.ok(),
+            Err(_) => None,
+        };
+        v
     };
-
-    let movie_count = movie_res.len();
-    let mut monitored_count = 0;
-    let mut movie_file_count = 0;
-    let mut size_on_disk = 0i64;
-
-    for m in &movie_res {
-        if m.get("monitored").and_then(|v| v.as_bool()).unwrap_or(false) {
-            monitored_count += 1;
-        }
-        if m.get("hasFile").and_then(|v| v.as_bool()).unwrap_or(false) {
-            movie_file_count += 1;
-        }
-        size_on_disk += m.get("sizeOnDisk").and_then(|v| v.as_i64()).unwrap_or(0);
-    }
-
-    // 3. Queue count
-    let queue_res = match client.get(format!("{}/api/v3/queue", base))
-        .header("X-Api-Key", &primary.api_key)
-        .query(&[("pageSize", "1")])
-        .send().await
-    {
-        Ok(r) => r.json::<serde_json::Value>().await.ok(),
-        Err(_) => None,
+    let wanted_res_fut = async {
+        let v = match client.get(format!("{}/api/v3/wanted/missing", base))
+            .header("X-Api-Key", &primary.api_key)
+            .query(&[("pageSize", "1")])
+            .send().await
+        {
+            Ok(r) => r.json::<serde_json::Value>().await.ok(),
+            Err(_) => None,
+        };
+        v
     };
+    let health_res_fut = async {
+        let v: Vec<serde_json::Value> = match client.get(format!("{}/api/v3/health", base))
+            .header("X-Api-Key", &primary.api_key)
+            .send().await
+        {
+            Ok(resp) => resp.json::<Vec<serde_json::Value>>().await.unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        v
+    };
+    let disk_res_fut = async {
+        let v: Vec<serde_json::Value> = match client.get(format!("{}/api/v3/diskspace", base))
+            .header("X-Api-Key", &primary.api_key)
+            .send().await
+        {
+            Ok(resp) => resp.json::<Vec<serde_json::Value>>().await.unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        v
+    };
+    let (movie_res, queue_res, wanted_res, health_res, disk_res) = tokio::join!(movie_res_fut, queue_res_fut, wanted_res_fut, health_res_fut, disk_res_fut);
+
+    let movie_count = movie_res.items;
+    let monitored_count = movie_res.monitored;
+    let movie_file_count = movie_res.with_file;
+    let size_on_disk = movie_res.size_on_disk;
+
     let queue_count = queue_res.as_ref()
         .and_then(|q| q.get("totalRecords").and_then(|r| r.as_u64()))
         .unwrap_or(0) as usize;
 
-    // 4. Missing wanted count
-    let wanted_res = match client.get(format!("{}/api/v3/wanted/missing", base))
-        .header("X-Api-Key", &primary.api_key)
-        .query(&[("pageSize", "1")])
-        .send().await
-    {
-        Ok(r) => r.json::<serde_json::Value>().await.ok(),
-        Err(_) => None,
-    };
     let missing_count = wanted_res.as_ref()
         .and_then(|w| w.get("totalRecords").and_then(|r| r.as_u64()))
         .unwrap_or(0) as usize;
 
-    // 5. Health checks
-    let health_res: Vec<serde_json::Value> = match client.get(format!("{}/api/v3/health", base))
-        .header("X-Api-Key", &primary.api_key)
-        .send().await
-    {
-        Ok(resp) => resp.json::<Vec<serde_json::Value>>().await.unwrap_or_default(),
-        Err(_) => Vec::new(),
-    };
     let health_issues: Vec<String> = health_res.into_iter().filter_map(|h| {
         h.get("message").and_then(|m| m.as_str()).map(|s| s.to_string())
     }).collect();
 
-    // 6. Diskspace
-    let disk_res: Vec<serde_json::Value> = match client.get(format!("{}/api/v3/diskspace", base))
-        .header("X-Api-Key", &primary.api_key)
-        .send().await
-    {
-        Ok(resp) => resp.json::<Vec<serde_json::Value>>().await.unwrap_or_default(),
-        Err(_) => Vec::new(),
-    };
     let mut disk_free = 0i64;
     let mut disk_total = 0i64;
     let mut has_disk = false;
@@ -2858,11 +2918,7 @@ async fn fetch_radarr_live_stats(primary: &crate::config::ArrNodeConfig) -> Resu
 }
 
 async fn fetch_lidarr_live_stats(primary: &crate::config::ArrNodeConfig) -> Result<LidarrLiveStats, String> {
-    let client = crate::net::client_builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::net::pooled(std::time::Duration::from_secs(15));
     let base = primary.base_url.trim_end_matches('/');
     let api_ver = if primary.version == 3 { 1 } else { primary.version };
 
@@ -2880,81 +2936,70 @@ async fn fetch_lidarr_live_stats(primary: &crate::config::ArrNodeConfig) -> Resu
     let status_json = status_res.json::<serde_json::Value>().await.ok();
     let version = status_json.and_then(|v| v.get("version").and_then(|s| s.as_str()).map(|s| s.to_string()));
 
-    // 2. Artist list (gracefully resilient to timeout on large libraries)
-    let artist_res: Vec<serde_json::Value> = match client.get(format!("{}/api/v{}/artist", base, api_ver))
-        .header("X-Api-Key", &primary.api_key)
-        .send().await
-    {
-        Ok(resp) => resp.json::<Vec<serde_json::Value>>().await.unwrap_or_default(),
-        Err(e) => {
-            debug!("Lidarr artist fetch timed out or failed (using empty fallback): {}", e);
-            Vec::new()
-        }
+    // The rest are independent of each other: ask for them all at once.
+    let artist_res_fut = library_counts(&client, format!("{}/api/v{}/artist", base, api_ver), &primary.api_key);
+    let queue_res_fut = async {
+        let v = match client.get(format!("{}/api/v{}/queue", base, api_ver))
+            .header("X-Api-Key", &primary.api_key)
+            .query(&[("pageSize", "1")])
+            .send().await
+        {
+            Ok(r) => r.json::<serde_json::Value>().await.ok(),
+            Err(_) => None,
+        };
+        v
     };
-
-    let artist_count = artist_res.len();
-    let mut monitored_count = 0;
-    let mut album_count = 0;
-    let mut track_file_count = 0;
-    let mut size_on_disk = 0i64;
-
-    for a in &artist_res {
-        if a.get("monitored").and_then(|v| v.as_bool()).unwrap_or(false) {
-            monitored_count += 1;
-        }
-        if let Some(stats) = a.get("statistics") {
-            album_count += stats.get("albumCount").and_then(|c| c.as_i64()).unwrap_or(0) as usize;
-            track_file_count += stats.get("trackFileCount").and_then(|c| c.as_i64()).unwrap_or(0) as usize;
-            size_on_disk += stats.get("sizeOnDisk").and_then(|c| c.as_i64()).unwrap_or(0);
-        }
-    }
-
-    // 3. Queue count
-    let queue_res = match client.get(format!("{}/api/v{}/queue", base, api_ver))
-        .header("X-Api-Key", &primary.api_key)
-        .query(&[("pageSize", "1")])
-        .send().await
-    {
-        Ok(r) => r.json::<serde_json::Value>().await.ok(),
-        Err(_) => None,
+    let wanted_res_fut = async {
+        let v = match client.get(format!("{}/api/v{}/wanted/missing", base, api_ver))
+            .header("X-Api-Key", &primary.api_key)
+            .query(&[("pageSize", "1")])
+            .send().await
+        {
+            Ok(r) => r.json::<serde_json::Value>().await.ok(),
+            Err(_) => None,
+        };
+        v
     };
+    let health_res_fut = async {
+        let v: Vec<serde_json::Value> = match client.get(format!("{}/api/v{}/health", base, api_ver))
+            .header("X-Api-Key", &primary.api_key)
+            .send().await
+        {
+            Ok(resp) => resp.json::<Vec<serde_json::Value>>().await.unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        v
+    };
+    let disk_res_fut = async {
+        let v: Vec<serde_json::Value> = match client.get(format!("{}/api/v{}/diskspace", base, api_ver))
+            .header("X-Api-Key", &primary.api_key)
+            .send().await
+        {
+            Ok(resp) => resp.json::<Vec<serde_json::Value>>().await.unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        v
+    };
+    let (artist_res, queue_res, wanted_res, health_res, disk_res) = tokio::join!(artist_res_fut, queue_res_fut, wanted_res_fut, health_res_fut, disk_res_fut);
+
+    let artist_count = artist_res.items;
+    let monitored_count = artist_res.monitored;
+    let album_count = artist_res.children;
+    let track_file_count = artist_res.child_files;
+    let size_on_disk = artist_res.size_on_disk;
+
     let queue_count = queue_res.as_ref()
         .and_then(|q| q.get("totalRecords").and_then(|r| r.as_u64()))
         .unwrap_or(0) as usize;
 
-    // 4. Missing wanted count
-    let wanted_res = match client.get(format!("{}/api/v{}/wanted/missing", base, api_ver))
-        .header("X-Api-Key", &primary.api_key)
-        .query(&[("pageSize", "1")])
-        .send().await
-    {
-        Ok(r) => r.json::<serde_json::Value>().await.ok(),
-        Err(_) => None,
-    };
     let missing_count = wanted_res.as_ref()
         .and_then(|w| w.get("totalRecords").and_then(|r| r.as_u64()))
         .unwrap_or(0) as usize;
 
-    // 5. Health checks
-    let health_res: Vec<serde_json::Value> = match client.get(format!("{}/api/v{}/health", base, api_ver))
-        .header("X-Api-Key", &primary.api_key)
-        .send().await
-    {
-        Ok(resp) => resp.json::<Vec<serde_json::Value>>().await.unwrap_or_default(),
-        Err(_) => Vec::new(),
-    };
     let health_issues: Vec<String> = health_res.into_iter().filter_map(|h| {
         h.get("message").and_then(|m| m.as_str()).map(|s| s.to_string())
     }).collect();
 
-    // 6. Diskspace
-    let disk_res: Vec<serde_json::Value> = match client.get(format!("{}/api/v{}/diskspace", base, api_ver))
-        .header("X-Api-Key", &primary.api_key)
-        .send().await
-    {
-        Ok(resp) => resp.json::<Vec<serde_json::Value>>().await.unwrap_or_default(),
-        Err(_) => Vec::new(),
-    };
     let mut disk_free = 0i64;
     let mut disk_total = 0i64;
     let mut has_disk = false;
@@ -3294,10 +3339,7 @@ pub async fn re_search_pipeline_item(
         .ok_or((StatusCode::NOT_FOUND, Json(json!({"error": "Pipeline item not found"}))))?;
 
     let config = state.config.get().await;
-    let client = crate::net::client_builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+    let client = crate::net::pooled(std::time::Duration::from_secs(10));
 
     let mut executed = false;
     let mut details = String::new();
@@ -3543,11 +3585,7 @@ pub async fn search_releases(
     Query(params): Query<SearchReleasesQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let config = state.config.get().await;
-    let client = crate::net::client_builder()
-        .timeout(std::time::Duration::from_secs(90)) // indexer searches are slow
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .build()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+    let client = crate::net::pooled(std::time::Duration::from_secs(90)); // indexer searches are slow
 
     type ApiErr = (StatusCode, Json<serde_json::Value>);
     let fail = |code: StatusCode, msg: String| -> ApiErr { (code, Json(json!({ "error": msg }))) };
@@ -3680,10 +3718,7 @@ pub async fn grab_release(
     Json(payload): Json<GrabReleasePayload>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let config = state.config.get().await;
-    let client = crate::net::client_builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+    let client = crate::net::pooled(std::time::Duration::from_secs(20));
 
     let (base_url, api_key) = match crate::db::canonical_item_type(&payload.item_type).as_str() {
         "movie" => {
@@ -3742,6 +3777,25 @@ pub async fn grab_release(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_counts_read_only_the_fields_they_need() {
+        // Extra fields are skipped, nulls count as zero, and each app keeps its sizes where it
+        // puts them (Radarr on the movie, Sonarr/Lidarr in statistics).
+        let radarr = r#"[{"id":1,"title":"A","monitored":true,"hasFile":true,"sizeOnDisk":10,"images":[{"url":"x"}],"ratings":{"imdb":{"value":7}}},
+                        {"id":2,"monitored":false,"hasFile":false,"sizeOnDisk":null,"alternateTitles":[]}]"#;
+        let c = LibraryCounts::from_entries(&serde_json::from_str::<Vec<LibraryEntry>>(radarr).unwrap());
+        assert_eq!(c, LibraryCounts { items: 2, monitored: 1, with_file: 1, children: 0, child_files: 0, size_on_disk: 10 });
+
+        let sonarr = r#"[{"monitored":true,"statistics":{"totalEpisodeCount":10,"episodeFileCount":8,"sizeOnDisk":100,"seasonCount":2}},
+                        {"monitored":true,"statistics":null},{"monitored":null}]"#;
+        let c = LibraryCounts::from_entries(&serde_json::from_str::<Vec<LibraryEntry>>(sonarr).unwrap());
+        assert_eq!(c, LibraryCounts { items: 3, monitored: 2, with_file: 0, children: 10, child_files: 8, size_on_disk: 100 });
+
+        let lidarr = r#"[{"monitored":true,"statistics":{"albumCount":3,"trackFileCount":30,"sizeOnDisk":5}}]"#;
+        let c = LibraryCounts::from_entries(&serde_json::from_str::<Vec<LibraryEntry>>(lidarr).unwrap());
+        assert_eq!((c.children, c.child_files, c.size_on_disk), (3, 30, 5));
+    }
 
     #[test]
     fn concurrent_grab_with_different_download_id_is_not_merged() {

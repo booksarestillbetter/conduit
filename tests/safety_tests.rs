@@ -53,6 +53,9 @@ fn rekey_saves_the_trimmed_key_privately_and_reopens() {
         assert!(db.rekey("short").is_err());
         db.rekey("  second-key-1234567890 \n").unwrap();
         db.create_user("after", "hash", false).unwrap();
+        // Reads go through the read connections, which must have been reopened with the new key.
+        assert_eq!(db.get_user_count().unwrap(), 2);
+        assert!(db.get_user_by_username("after").unwrap().is_some());
     }
     let saved = std::fs::read_to_string(path.with_extension("key")).unwrap();
     assert_eq!(saved, "second-key-1234567890");
@@ -101,4 +104,26 @@ fn only_one_first_admin() {
     let winners = handles.into_iter().map(|h| h.join().unwrap()).filter(|w| *w).count();
     assert_eq!(winners, 1);
     assert_eq!(db.get_user_count().unwrap(), 1);
+}
+
+/// Reads run on their own connections alongside the writer, from many threads at once, and
+/// always see what was committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reads_and_writes_run_together_on_a_multi_threaded_runtime() {
+    let dir = TempDir::new().unwrap();
+    let db = Database::init(dir.path().join("db.sqlite"), Some("pool-key-1234567890")).unwrap();
+    let mut tasks = Vec::new();
+    for i in 0..8 {
+        let db = db.clone();
+        tasks.push(tokio::spawn(async move {
+            for j in 0..25 {
+                db.log_event("test", "info", &format!("event {i}-{j}"), None).unwrap();
+                assert!(!db.get_event_logs(5).unwrap().is_empty());
+            }
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    assert_eq!(db.search_event_logs(None, Some("test"), None, 1000).unwrap().len(), 200);
 }

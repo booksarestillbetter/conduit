@@ -50,7 +50,7 @@ async fn test_plex_webhook_json_and_scrobble_listing() {
     let plex_payload = serde_json::json!({
         "event": "media.scrobble",
         "user": { "title": "testuser" },
-        "Account": { "title": "testuser" },
+        "Account": { "id": 1, "title": "testuser" },
         "Metadata": {
             "type": "episode",
             "title": "A Fight Once Begun",
@@ -103,7 +103,7 @@ async fn test_plex_webhook_json_and_scrobble_listing() {
         serde_json::json!({
             "event": "media.scrobble",
             "user": { "title": "testuser" },
-            "Account": { "title": "testuser" },
+            "Account": { "id": 4242, "title": "a friend" },
             "Metadata": {
                 "type": "movie",
                 "title": "Dune: Part Two",
@@ -124,6 +124,19 @@ async fn test_plex_webhook_json_and_scrobble_listing() {
     let res = router.clone().oneshot(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(body_json["items"][0]["episode_number"], 2);
+
+    // Someone else's finished play is accepted but not kept: only the owner's go to Trakt.
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/plex/scrobbles")
+        .header("Authorization", format!("Bearer {admin_token}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = router.clone().oneshot(req).await.unwrap();
+    let body_bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    let all: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(all["total"], 1);
+    assert_eq!(all["items"][0]["title"], "A Fight Once Begun");
 }
 
 /// Plex attaches a poster JPEG to many events, so the body is not valid UTF-8.

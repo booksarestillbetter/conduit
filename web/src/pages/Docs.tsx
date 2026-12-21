@@ -352,7 +352,7 @@ export const Docs: React.FC = () => {
                 <li>Copy one command and paste it on the computer that runs Docker. It puts the script in Transmission's <code>/config</code> folder and runs its self-check as Transmission's user (<code>abc</code> in the linuxserver image).</li>
                 <li>The self-check shows which queue folders the script can write to. A ✗ usually means the container is missing a volume.</li>
                 <li><strong className="text-slate-200">Turn it on</strong>: Conduit sets Transmission's "run a script when done" option over its RPC, so there's no settings.json to edit.</li>
-                <li>Conduit reads each Sonarr/Radarr Torrent Blackhole client and compares its folders with the queue folders and Transmission's watch folder.</li>
+                <li>Conduit reads each Sonarr/Radarr Torrent Blackhole client and checks its folders against the queue folders and Transmission's watch folder. The self-check leaves a tiny hidden <code>.conduit-mark-…</code> file in those folders, and Conduit asks Sonarr/Radarr whether they see it, so a folder mounted under different names in each container still counts as the same folder.</li>
                 <li>Pick a finished download to see where it would go (nothing is copied).</li>
                 <li>After the next download finishes, the checklist shows what the script did. Copy failures also go to the System Log.</li>
               </ol>

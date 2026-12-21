@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 import '../core/models/torrent.dart';
 import '../core/network/api_client.dart';
+import '../core/network/live_feed.dart';
 
 class TorrentsProvider extends ChangeNotifier {
   List<Torrent> _torrents = [];
@@ -10,6 +11,38 @@ class TorrentsProvider extends ChangeNotifier {
   String _selectedStatus = 'all'; // all, downloading, seeding, active, idle, queued, checking, paused, circuit_broken, error
   String _searchQuery = '';
   Timer? _pollTimer;
+  late final LiveFeed _feed = LiveFeed(
+    onFull: (list) {
+      _torrents = list.map(Torrent.fromJson).toList();
+      _isLoading = false;
+      notifyListeners();
+    },
+    onDelta: applyDelta,
+  );
+
+  /// True while the live feed is connected (then the list updates every second without polling).
+  bool get isLive => _feed.isLive;
+
+  /// Changed torrents replace theirs (new ones are added) and removed ones leave. Unchanged
+  /// torrents keep the same object, so their cards aren't rebuilt.
+  @visibleForTesting
+  void applyFull(List<Map<String, dynamic>> list) => _feed.onFull(list);
+
+  @visibleForTesting
+  void applyDelta(List<Map<String, dynamic>> changed, List<String> removed) {
+    if (changed.isEmpty && removed.isEmpty) return;
+    final gone = removed.toSet();
+    final updates = {for (final m in changed) (m['compound_id'] ?? '').toString(): m};
+    final next = <Torrent>[];
+    for (final t in _torrents) {
+      if (gone.contains(t.compoundId)) continue;
+      final m = updates.remove(t.compoundId);
+      next.add(m != null ? Torrent.fromJson(m) : t);
+    }
+    next.addAll(updates.values.map(Torrent.fromJson));
+    _torrents = next;
+    notifyListeners();
+  }
 
   List<Torrent> get rawTorrents => _torrents;
   bool get isLoading => _isLoading;
@@ -64,17 +97,22 @@ class TorrentsProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Live updates from the WebSocket feed; the 10 s poll only runs while the feed is down.
   void startPolling() {
     _pollTimer?.cancel();
     fetchTorrents();
+    _feed.start();
     _pollTimer = Timer.periodic(const Duration(seconds: 10), (_) {
-      fetchTorrents(silent: true);
+      if (!_feed.isLive) {
+        fetchTorrents(silent: true);
+      }
     });
   }
 
   void stopPolling() {
     _pollTimer?.cancel();
     _pollTimer = null;
+    _feed.stop();
   }
 
   Future<void> fetchTorrents({bool silent = false}) async {
@@ -133,6 +171,7 @@ class TorrentsProvider extends ChangeNotifier {
   @override
   void dispose() {
     _pollTimer?.cancel();
+    _feed.stop();
     super.dispose();
   }
 }

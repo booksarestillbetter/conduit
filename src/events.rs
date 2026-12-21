@@ -37,12 +37,25 @@ pub const TOPIC_NODE_ALERTS: &str = "node_alerts";
 /// gets regardless of whether it ever sends a `subscribe` message.
 pub const TOPIC_TELEMETRY: &str = "telemetry";
 
-#[derive(Debug, Clone, Serialize)]
+/// One published message, already turned into the exact WebSocket text every connection sends:
+/// serialized once here instead of once per connected client.
+#[derive(Debug, Clone)]
 pub struct ChannelEvent {
-    pub topic: String,
-    pub payload: serde_json::Value,
-    #[serde(skip)]
-    pub pre_serialized: Option<Arc<String>>,
+    pub topic: Arc<str>,
+    pub frame: Arc<str>,
+}
+
+impl ChannelEvent {
+    /// The message's `data` (or, for telemetry, the whole message) as JSON: for tests and the
+    /// rare in-process reader.
+    pub fn data(&self) -> serde_json::Value {
+        let v: serde_json::Value = serde_json::from_str(&self.frame).unwrap_or_default();
+        if &*self.topic == TOPIC_TELEMETRY {
+            v
+        } else {
+            v.get("data").cloned().unwrap_or_default()
+        }
+    }
 }
 
 pub type EventBus = broadcast::Sender<ChannelEvent>;
@@ -52,32 +65,51 @@ pub fn new_bus() -> EventBus {
     tx
 }
 
-/// Serializes `payload` and publishes it on `topic`. Silently drops if there are currently no
-/// subscribers (a fresh `broadcast::Sender::send` returning `Err` just means "nobody's
-/// listening right now," not a failure) or if serialization somehow fails.
+/// Publishes `payload` on `topic` as `{"type":"channel","topic":..,"data":..}`. Silently drops
+/// if nobody is listening (a `send` error just means "no subscribers right now") or if
+/// serialization fails.
 pub fn publish(bus: &EventBus, topic: &str, payload: &impl Serialize) {
     if bus.receiver_count() == 0 {
         return;
     }
-    if let Ok(value) = serde_json::to_value(payload) {
-        let _ = bus.send(ChannelEvent {
-            topic: topic.to_string(),
-            payload: value,
-            pre_serialized: None,
-        });
-    }
+    let (Ok(data), Ok(topic_json)) = (serde_json::to_string(payload), serde_json::to_string(topic)) else {
+        return;
+    };
+    let frame = format!(r#"{{"type":"channel","topic":{topic_json},"data":{data}}}"#);
+    let _ = bus.send(ChannelEvent { topic: topic.into(), frame: frame.into() });
 }
 
-/// Serializes `payload` into a shared JSON string once for all subscribers on `topic`.
+/// Publishes an already-built message as is.
+pub fn publish_frame(bus: &EventBus, topic: &str, frame: String) {
+    if bus.receiver_count() == 0 {
+        return;
+    }
+    let _ = bus.send(ChannelEvent { topic: topic.into(), frame: frame.into() });
+}
+
+/// Publishes `payload` as the whole message (the telemetry snapshot carries its own `type`).
 pub fn publish_pre_serialized(bus: &EventBus, topic: &str, payload: &impl Serialize) {
     if bus.receiver_count() == 0 {
         return;
     }
     if let Ok(json_str) = serde_json::to_string(payload) {
-        let _ = bus.send(ChannelEvent {
-            topic: topic.to_string(),
-            payload: serde_json::Value::Null,
-            pre_serialized: Some(Arc::new(json_str)),
-        });
+        let _ = bus.send(ChannelEvent { topic: topic.into(), frame: json_str.into() });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_channel_message_is_built_once_with_its_topic() {
+        let bus = new_bus();
+        let mut rx = bus.subscribe();
+        publish(&bus, TOPIC_EVENTS, &serde_json::json!({"id": 7, "message": "a \"quoted\" word"}));
+        let evt = rx.try_recv().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&evt.frame).unwrap();
+        assert_eq!(v["type"], "channel");
+        assert_eq!(v["topic"], "events");
+        assert_eq!(evt.data()["message"], "a \"quoted\" word");
     }
 }

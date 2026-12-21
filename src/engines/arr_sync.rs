@@ -77,11 +77,7 @@ pub async fn replicate_app(config: &AppConfig, app: ArrApp, db: &Database) -> Ve
     }
 
     let _running = RUN_LOCK.lock().await;
-    let http = crate::net::client_builder()
-        .timeout(Duration::from_secs(60))
-        .connect_timeout(Duration::from_secs(5))
-        .build()
-        .unwrap_or_default();
+    let http = crate::net::pooled(Duration::from_secs(60));
 
     let mut results = Vec::with_capacity(jobs.len());
     for (source, replica) in jobs {

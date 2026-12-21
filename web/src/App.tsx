@@ -4,10 +4,8 @@ import { Navbar } from './components/Navbar';
 import { Sidebar } from './components/Sidebar';
 import { TorrentTable } from './components/TorrentTable';
 import { BulkActionBar } from './components/BulkActionBar';
-import { AddTorrentModal } from './components/AddTorrentModal';
 import { DeleteConfirmModal } from './components/DeleteConfirmModal';
 import { Dashboard } from './pages/Dashboard';
-import { SetupWizard } from './pages/SetupWizard';
 import { Login } from './pages/Login';
 
 // Code-split the heavier, less-frequently-visited pages out of the main bundle — Settings
@@ -15,6 +13,11 @@ import { Login } from './pages/Login';
 // same chunk as the Dashboard landing view every visitor loads first. None of these are needed
 // for first paint.
 // The two largest dialogs load the first time they open.
+// Loaded when first used, not with the app: dialogs, the first-run wizard and the archive view.
+const AddTorrentModal = React.lazy(() => import('./components/AddTorrentModal').then((m) => ({ default: m.AddTorrentModal })));
+const SetupWizard = React.lazy(() => import('./pages/SetupWizard').then((m) => ({ default: m.SetupWizard })));
+const UniversalSearch = React.lazy(() => import('./components/UniversalSearch').then((m) => ({ default: m.UniversalSearch })));
+const ArchivedGrabsView = React.lazy(() => import('./components/ArchivedGrabsView').then((m) => ({ default: m.ArchivedGrabsView })));
 const TorrentDetailsModal = React.lazy(() => import('./components/TorrentDetailsModal').then((m) => ({ default: m.TorrentDetailsModal })));
 const ProfileModal = React.lazy(() => import('./components/ProfileModal').then((m) => ({ default: m.ProfileModal })));
 const Settings = React.lazy(() => import('./pages/Settings').then((m) => ({ default: m.Settings })));
@@ -45,8 +48,6 @@ import {
   stopTorrent,
   deleteTorrent,
 } from './services/api';
-import { UniversalSearch } from './components/UniversalSearch';
-import { ArchivedGrabsView } from './components/ArchivedGrabsView';
 import { useToast } from './context/ToastContext';
 import { UserRecord, ZoneConfig } from './types';
 
@@ -368,13 +369,15 @@ export const App: React.FC = () => {
 
   if (setupNeeded) {
     return (
-      <SetupWizard
-        onComplete={(adminUser) => {
-          setUser(adminUser);
-          setSetupNeeded(false);
-          navigate('/setup');
-        }}
-      />
+      <React.Suspense fallback={<PageLoadingFallback />}>
+        <SetupWizard
+          onComplete={(adminUser) => {
+            setUser(adminUser);
+            setSetupNeeded(false);
+            navigate('/setup');
+          }}
+        />
+      </React.Suspense>
     );
   }
 
@@ -458,7 +461,11 @@ export const App: React.FC = () => {
             />
           )}
 
-          {isArchiveView && <ArchivedGrabsView zone={activeZone === 'all' ? undefined : activeZone} />}
+          {isArchiveView && (
+            <React.Suspense fallback={<PageLoadingFallback />}>
+              <ArchivedGrabsView zone={activeZone === 'all' ? undefined : activeZone} />
+            </React.Suspense>
+          )}
 
           {(isPipelineView || isFetcherSettingsView || isSettingsView || isLogsView || isDocsView || isStatsView || isSetupView) && (
             <React.Suspense fallback={<PageLoadingFallback />}>
@@ -509,13 +516,19 @@ export const App: React.FC = () => {
         </React.Suspense>
       )}
 
-      <UniversalSearch
-        isOpen={isUniversalSearchOpen}
-        onClose={() => setIsUniversalSearchOpen(false)}
-        onOpenTorrent={handleViewTorrentDetails}
-        onNavigate={navigate}
-      />
+      {isUniversalSearchOpen && (
+        <React.Suspense fallback={null}>
+          <UniversalSearch
+            isOpen={isUniversalSearchOpen}
+            onClose={() => setIsUniversalSearchOpen(false)}
+            onOpenTorrent={handleViewTorrentDetails}
+            onNavigate={navigate}
+          />
+        </React.Suspense>
+      )}
 
+      {isAddModalOpen && (
+      <React.Suspense fallback={null}>
       <AddTorrentModal
         isOpen={isAddModalOpen}
         onClose={() => setIsAddModalOpen(false)}
@@ -531,6 +544,8 @@ export const App: React.FC = () => {
           }
         }}
       />
+      </React.Suspense>
+      )}
 
       <DeleteConfirmModal
         isOpen={!!deleteTargetId || isBulkDeleteModalOpen}

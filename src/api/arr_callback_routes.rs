@@ -91,7 +91,14 @@ fn points_at_conduit(notification: &Value, app: ArrApp) -> bool {
         && field(notification, "url")
             .and_then(Value::as_str)
             .and_then(|u| reqwest::Url::parse(u).ok())
-            .is_some_and(|u| u.path().trim_end_matches('/') == inbound_path(app))
+            .is_some_and(|u| {
+                let path = u.path().trim_end_matches('/');
+                // The older alias paths reach the same handler.
+                path == inbound_path(app)
+                    || [format!("/api/webhook/{}", app.key()), format!("/api/webhooks/{}", app.key()), format!("/webhook/{}", app.key())]
+                        .iter()
+                        .any(|alias| path == alias)
+            })
 }
 
 fn zone_of(url: &reqwest::Url) -> Option<String> {
@@ -578,5 +585,13 @@ mod tests {
     fn callback_urls_carry_the_zone() {
         assert_eq!(callback_url("https://c.example/", ArrApp::Radarr, None), "https://c.example/api/radarr/inbound");
         assert_eq!(callback_url("https://c.example", ArrApp::Sonarr, Some("4K")), "https://c.example/api/sonarr/inbound?zone=4K");
+    }
+
+    #[test]
+    fn older_alias_paths_count_as_pointing_at_conduit() {
+        for path in ["/api/sonarr/inbound", "/api/webhook/sonarr", "/api/webhooks/sonarr", "/webhook/sonarr/"] {
+            assert!(points_at_conduit(&hook(&format!("https://conduit.example.com{path}"), json!({})), ArrApp::Sonarr), "{path}");
+        }
+        assert!(!points_at_conduit(&hook("https://conduit.example.com/api/webhook/radarr", json!({})), ArrApp::Sonarr));
     }
 }

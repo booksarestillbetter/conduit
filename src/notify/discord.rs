@@ -75,11 +75,7 @@ pub async fn send_discord_notification(
         }],
     };
 
-    let client = crate::net::client_builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .build()
-        .unwrap_or_default();
+    let client = crate::net::pooled(std::time::Duration::from_secs(10));
     let resp = client.post(&config.webhook_url).json(&payload).send().await.map_err(|e| anyhow::anyhow!(crate::net::error_text(&e)))?;
 
     if !resp.status().is_success() {
@@ -138,11 +134,7 @@ pub async fn send_discord_rich_notification(
         }],
     };
 
-    let client = crate::net::client_builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .build()
-        .unwrap_or_default();
+    let client = crate::net::pooled(std::time::Duration::from_secs(10));
     let resp = client.post(&config.webhook_url).json(&payload).send().await.map_err(|e| anyhow::anyhow!(crate::net::error_text(&e)))?;
 
     if !resp.status().is_success() {

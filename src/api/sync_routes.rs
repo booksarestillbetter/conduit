@@ -241,7 +241,7 @@ pub async fn get_queue_routes(
     State(config_mgr): State<ConfigManager>,
 ) -> Json<QueueRoutingConfig> {
     let config = config_mgr.get().await;
-    Json(config.queue_routing)
+    Json(config.queue_routing.clone())
 }
 
 fn wildcard_match(pattern: &str, text: &str) -> bool {
@@ -542,13 +542,25 @@ pub async fn classify_file(
     }
 
     let notify = qr.queues.get(&resolved_queue).map(|t| t.notify).unwrap_or(true);
+    // A fetcher can have its own copy command (hard links when its queue shares the download disk).
+    let post_cmd = payload
+        .node
+        .as_deref()
+        .and_then(|n| {
+            qr.node_post_cmd
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(n) || config.nodes.get(*k).is_some_and(|c| c.name.eq_ignore_ascii_case(n)))
+                .map(|(_, v)| v.clone())
+        })
+        .filter(|c| !c.trim().is_empty())
+        .unwrap_or_else(|| qr.post_cmd.clone());
 
     Json(ClassifyFileResponse {
         media_type: media_type.clone(),
         media: media_type,
         queue: resolved_queue,
         target_dir: resolved_target_dir,
-        post_cmd: qr.post_cmd.clone(),
+        post_cmd,
         notify,
         match_source,
         decision_trace,
@@ -699,7 +711,7 @@ pub async fn get_tracker_mappings(
     State(config_mgr): State<ConfigManager>,
 ) -> Json<Vec<TrackerMappingRule>> {
     let config = config_mgr.get().await;
-    Json(config.queue_routing.tracker_mappings)
+    Json(config.queue_routing.tracker_mappings.clone())
 }
 
 #[utoipa::path(
@@ -718,7 +730,7 @@ pub async fn save_tracker_mappings(
     State(config_mgr): State<ConfigManager>,
     Json(rules): Json<Vec<TrackerMappingRule>>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let mut config = config_mgr.get().await;
+    let mut config = (*config_mgr.get().await).clone();
     config.queue_routing.tracker_mappings = rules;
     config_mgr.update(config).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(json!({"status": "ok", "message": "Tracker mapping rules updated successfully"})))
@@ -758,7 +770,7 @@ pub async fn save_media_types(
     State(config_mgr): State<ConfigManager>,
     Json(types): Json<Vec<MediaTypeDefinition>>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let mut config = config_mgr.get().await;
+    let mut config = (*config_mgr.get().await).clone();
     config.queue_routing.media_types = types;
     config_mgr.update(config).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(json!({"status": "ok", "message": "Media types updated successfully"})))
@@ -785,7 +797,7 @@ pub async fn update_node_media_overrides(
     Path(node_name): Path<String>,
     Json(overrides): Json<HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let mut config = config_mgr.get().await;
+    let mut config = (*config_mgr.get().await).clone();
     let found = if let Some(node) = config.nodes.get_mut(&node_name) {
         node.media_dir_overrides = overrides;
         true
@@ -1052,11 +1064,17 @@ def main():
     import shlex
     cmd_parts = shlex.split(post_cmd) if post_cmd else ["cp", "-av"]
     # Only plain copy/link programs with options; anything else falls back to cp -av.
+    LONG_OK = {{"cp": "archive link recursive verbose force no-clobber update preserve preserve=* reflink reflink=* sparse=* no-dereference one-file-system".split(), "ln": "symbolic force verbose relative no-dereference".split(), "mv": "force verbose no-clobber update".split(), "rsync": "archive verbose recursive links hard-links perms times group owner devices specials partial progress inplace whole-file checksum human-readable compress no-compress size-only update mkpath one-file-system sparse acls xattrs itemize-changes quiet ignore-times append-verify info=* chmod=* bwlimit=*".split()}}
+    def _long_ok(prog, a):
+        name = a[2:]
+        return any(name.startswith(p[:-1]) and len(name) > len(p) - 1 if p.endswith("*") else name == p for p in LONG_OK.get(prog, []))
     def _safe(parts):
         if not parts or parts[0] not in ("cp", "ln", "rsync", "mv"):
             return False
         for a in parts[1:]:
             if not a.startswith("-") or a.startswith(("--rsh", "--rsync-path", "--remote-option")):
+                return False
+            if a.startswith("--") and not _long_ok(parts[0], a):
                 return False
             if parts[0] == "rsync" and not a.startswith("--") and ("e" in a or "M" in a):
                 return False
@@ -1242,8 +1260,13 @@ my $source_path = $download_dir ? "$download_dir/$torrent_name" : $torrent_name;
 
 my @cmd_parts = split(/\s+/, $post_cmd || "cp -av");
 # Only plain copy/link programs with options; anything else falls back to cp -av.
+my %long_ok = (cp => [qw(archive link recursive verbose force no-clobber update preserve preserve=* reflink reflink=* sparse=* no-dereference one-file-system)], ln => [qw(symbolic force verbose relative no-dereference)], mv => [qw(force verbose no-clobber update)], rsync => [qw(archive verbose recursive links hard-links perms times group owner devices specials partial progress inplace whole-file checksum human-readable compress no-compress size-only update mkpath one-file-system sparse acls xattrs itemize-changes quiet ignore-times append-verify info=* chmod=* bwlimit=*)]);
 my $safe = ($cmd_parts[0] // "") =~ /^(cp|ln|rsync|mv)$/;
 for my $a (@cmd_parts[1 .. $#cmd_parts]) {{
+    if ($safe && $a =~ /^--(.+)$/) {{
+        my $name = $1;
+        $safe = 0 unless grep {{ /\*$/ ? (index($name, substr($_, 0, -1)) == 0 && length($name) >= length($_)) : $name eq $_ }} @{{$long_ok{{$cmd_parts[0]}}}};
+    }}
     $safe = 0 if $a !~ /^-/ || $a =~ /^--(rsh|rsync-path|remote-option)/;
     $safe = 0 if $cmd_parts[0] eq "rsync" && $a !~ /^--/ && $a =~ /[eM]/;
 }}
@@ -1346,6 +1369,9 @@ if [ "$CONDUIT_CHECK" = "1" ]; then
     echo "  ✓ Conduit answered at $CONDUIT_URL"
     FAILED=0
     RESULTS=""
+    # A hidden marker file left in each folder lets Conduit ask Sonarr/Radarr whether they see the
+    # same folder on disk, whatever path each app uses for it. Older markers are replaced.
+    MARK=".conduit-mark-$(date +%s)-$$"
     OLD_IFS=$IFS
     IFS='
 '
@@ -1364,6 +1390,7 @@ if [ "$CONDUIT_CHECK" = "1" ]; then
         t="$probe/.conduit-check.$$"
         if touch "$t" 2>/dev/null && rm -f "$t"; then
             ok=true
+            [ "$exists" = true ] && rm -f "$d"/.conduit-mark-* 2>/dev/null && touch "$d/$MARK" 2>/dev/null
             if [ "$exists" = true ]; then echo "  ✓ can write to $d"; else echo "  ✓ $d doesn't exist yet; it will be created when first needed"; fi
         else
             ok=false; FAILED=1; echo "  ✗ can't write to $d"
@@ -1382,9 +1409,12 @@ if [ "$CONDUIT_CHECK" = "1" ]; then
             true) WATCH_ON=true ;;
             false) WATCH_ON=false ;;
         esac
-        [ -n "$WATCH_DIR" ] && echo "  Transmission watches $WATCH_DIR for new .torrent files (enabled: $WATCH_ON)"
+        if [ -n "$WATCH_DIR" ]; then
+            echo "  Transmission watches $WATCH_DIR for new .torrent files (enabled: $WATCH_ON)"
+            [ -d "$WATCH_DIR" ] && rm -f "$WATCH_DIR"/.conduit-mark-* 2>/dev/null && touch "$WATCH_DIR/$MARK" 2>/dev/null
+        fi
     fi
-    REPORT="{{\"node\":\"$(escape_json "$CONDUIT_NODE_NAME")\",\"script_path\":\"$(escape_json "$0")\",\"user\":\"$(escape_json "$CHECK_USER")\",\"dirs\":[$RESULTS],\"watch_dir\":\"$(escape_json "$WATCH_DIR")\",\"watch_dir_enabled\":$WATCH_ON}}"
+    REPORT="{{\"node\":\"$(escape_json "$CONDUIT_NODE_NAME")\",\"script_path\":\"$(escape_json "$0")\",\"user\":\"$(escape_json "$CHECK_USER")\",\"dirs\":[$RESULTS],\"watch_dir\":\"$(escape_json "$WATCH_DIR")\",\"watch_dir_enabled\":$WATCH_ON,\"marker\":\"$MARK\"}}"
     curl -fsS --proto =http,https $CURL_INSECURE_FLAG --max-time 10 -X POST "$CONDUIT_URL/api/sync/hook-check" \
         -H "Content-Type: application/json" ${{CHECK_AUTH:+-H "$CHECK_AUTH"}} -d "$REPORT" >/dev/null \
         || echo "  (couldn't send the results to Conduit)"
@@ -1552,7 +1582,13 @@ shift
 for a in "$@"; do
     case "$a" in
         --rsh*|--rsync-path*|--remote-option*) SAFE=0 ;;
-        --*) ;;
+        --*) case "$PROG:$a" in
+                cp:--archive|cp:--link|cp:--recursive|cp:--verbose|cp:--force|cp:--no-clobber|cp:--update|cp:--preserve|cp:--preserve=*|cp:--reflink|cp:--reflink=*|cp:--sparse=*|cp:--no-dereference|cp:--one-file-system) ;;
+                ln:--symbolic|ln:--force|ln:--verbose|ln:--relative|ln:--no-dereference) ;;
+                mv:--force|mv:--verbose|mv:--no-clobber|mv:--update) ;;
+                rsync:--archive|rsync:--verbose|rsync:--recursive|rsync:--links|rsync:--hard-links|rsync:--perms|rsync:--times|rsync:--group|rsync:--owner|rsync:--devices|rsync:--specials|rsync:--partial|rsync:--progress|rsync:--inplace|rsync:--whole-file|rsync:--checksum|rsync:--human-readable|rsync:--compress|rsync:--no-compress|rsync:--size-only|rsync:--update|rsync:--mkpath|rsync:--one-file-system|rsync:--sparse|rsync:--acls|rsync:--xattrs|rsync:--itemize-changes|rsync:--quiet|rsync:--ignore-times|rsync:--append-verify|rsync:--info=*|rsync:--chmod=*|rsync:--bwlimit=*) ;;
+                *) SAFE=0 ;;
+             esac ;;
         -*) if [ "$PROG" = "rsync" ]; then case "$a" in *e*|*M*) SAFE=0 ;; esac; fi ;;
         *) SAFE=0 ;;
     esac
@@ -1583,7 +1619,16 @@ echo "[EXEC] $POST_CMD -- \"$SOURCE_PATH\" \"$TARGET_DIR/\""
 set -f
 # shellcheck disable=SC2086 # POST_CMD is split into program + options on purpose (checked above)
 COPY_OK=true
-$POST_CMD -- "$SOURCE_PATH" "$TARGET_DIR/" || {{ COPY_OK=false; echo "[WARN] Copy command failed" >&2; }}
+if ! $POST_CMD -- "$SOURCE_PATH" "$TARGET_DIR/"; then
+    if [ "$POST_CMD" != "cp -av" ]; then
+        # A hard link can't cross disks: fall back to a plain copy.
+        echo "[WARN] '$POST_CMD' failed; trying a plain copy" >&2
+        cp -av -- "$SOURCE_PATH" "$TARGET_DIR/" || {{ COPY_OK=false; echo "[WARN] Copy command failed" >&2; }}
+    else
+        COPY_OK=false
+        echo "[WARN] Copy command failed" >&2
+    fi
+fi
 set +f
 
 # 3. Notify Conduit of Successful Staging
@@ -1656,7 +1701,7 @@ fi
     )
 )]
 pub async fn health_check(State(config_mgr): State<ConfigManager>) -> Json<serde_json::Value> {
-    let dashboard_title = config_mgr.get().await.system.dashboard_title;
+    let dashboard_title = config_mgr.get().await.system.dashboard_title.clone();
     Json(json!({
         "status": "ok",
         "service": "Conduit",

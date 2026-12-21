@@ -1070,11 +1070,7 @@ async fn find_sonarr_grab(cfg: &crate::config::AppConfig, fetcher: &str, hash: &
 }
 
 async fn find_sonarr_queue_or_history(cfg: &crate::config::AppConfig, primary: &ArrNodeConfig, hash: &str, name: &str) -> Option<SonarrGrabMatch> {
-    let client = crate::net::client_builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .build()
-        .unwrap_or_default();
+    let client = crate::net::pooled(std::time::Duration::from_secs(10));
 
     let base = primary.base_url.trim_end_matches('/');
 
@@ -1262,11 +1258,7 @@ async fn find_radarr_grab(cfg: &crate::config::AppConfig, fetcher: &str, hash: &
 }
 
 async fn find_radarr_queue_or_history(cfg: &crate::config::AppConfig, primary: &ArrNodeConfig, hash: &str, name: &str) -> Option<RadarrGrabMatch> {
-    let client = crate::net::client_builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .build()
-        .unwrap_or_default();
+    let client = crate::net::pooled(std::time::Duration::from_secs(10));
 
     let base = primary.base_url.trim_end_matches('/');
 

@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 import '../../core/constants/app_colors.dart';
+import '../../core/models/torrent.dart';
 import '../../core/models/zone.dart';
 import '../../providers/telemetry_provider.dart';
 import '../../providers/torrents_provider.dart';
@@ -86,9 +87,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
             telemetry.refresh(),
           ]);
         },
-        child: ListView(
-          padding: const EdgeInsets.only(bottom: 24),
-          children: [
+        child: CustomScrollView(
+          slivers: [
+            SliverToBoxAdapter(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
             const SizedBox(height: 8),
 
             // Node Selector & Search Bar
@@ -202,22 +206,47 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   ),
                 ),
               )
-            else
-              ...filtered.map((t) => TorrentCard(
-                    torrent: t,
-                    onTap: () {
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (_) => TorrentDetailScreen(compoundId: t.compoundId),
-                        ),
-                      );
-                    },
-                  )),
+                ],
+              ),
+            ),
+            // Built lazily as they scroll into view; see _cardFor for why unchanged cards are
+            // reused rather than rebuilt every second.
+            SliverPadding(
+              padding: const EdgeInsets.only(bottom: 24),
+              sliver: SliverList.builder(
+                itemCount: (torrentsProv.isLoading && torrentsProv.rawTorrents.isEmpty) ? 0 : filtered.length,
+                itemBuilder: (context, i) => _cardFor(filtered[i]),
+              ),
+            ),
           ],
         ),
       ),
     );
+  }
+
+  /// Card widgets by torrent id, with the torrent object they were built from. The live feed
+  /// replaces only torrents that changed, so an unchanged torrent is the same object as last
+  /// time and gets back the same widget instance, which Flutter doesn't rebuild.
+  final Map<String, (Object, Widget)> _cards = {};
+
+  Widget _cardFor(Torrent t) {
+    final cached = _cards[t.compoundId];
+    if (cached != null && identical(cached.$1, t)) return cached.$2;
+    final card = TorrentCard(
+      key: ValueKey(t.compoundId),
+      torrent: t,
+      onTap: () {
+        Navigator.push(
+          context,
+          MaterialPageRoute(builder: (_) => TorrentDetailScreen(compoundId: t.compoundId)),
+        );
+      },
+    );
+    if (_cards.length > 4000) {
+      _cards.clear();
+    }
+    _cards[t.compoundId] = (t, card);
+    return card;
   }
 
   Widget _buildFilterChip(String label, String value, TorrentsProvider provider) {

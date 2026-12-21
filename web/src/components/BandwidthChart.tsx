@@ -66,7 +66,8 @@ export const BandwidthChart: React.FC<BandwidthChartProps> = ({
   }, [pinnedIndex]);
 
   const { peak, downPath, upPath, downAreaPath, upAreaPath, yTicks, xTicks, pointsCoords } = useMemo(() => {
-    let maxFound = 1024 * 1024; // min 1 MB/s scale
+    // Smallest scale 64 KB/s, so light seeding traffic still draws a visible line.
+    let maxFound = 64 * 1024;
     for (const pt of history) {
       if (pt.downloadSpeed > maxFound) maxFound = pt.downloadSpeed;
       if (pt.uploadSpeed > maxFound) maxFound = pt.uploadSpeed;
@@ -598,7 +599,9 @@ export const BandwidthChart: React.FC<BandwidthChartProps> = ({
                 <div className="text-[10px] text-slate-500 font-sans italic py-1 text-center">
                   {activePoint.pt.downloadSpeed === 0 && activePoint.pt.uploadSpeed === 0
                     ? 'Swarm / cluster was idle (0 B/s)'
-                    : 'No specific contributors attributed to this sample'}
+                    : timeWindowSecs > 300
+                      ? 'No per-torrent detail was stored for this minute'
+                      : 'No single torrent stood out in this second'}
                 </div>
               )}
 

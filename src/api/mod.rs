@@ -176,6 +176,7 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/api/sync/hook-check", get(fetcher_setup_routes::get_hook_check).post(fetcher_setup_routes::post_hook_check))
         .route("/api/fetchers/{node}/setup", get(fetcher_setup_routes::get_setup_status))
         .route("/api/fetchers/{node}/hook", post(fetcher_setup_routes::set_hook))
+        .route("/api/fetchers/{node}/queue-folders", post(fetcher_setup_routes::set_queue_folders))
 
         // Events & Health
         .route("/api/events", get(sync_routes::get_events))

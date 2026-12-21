@@ -1,6 +1,6 @@
 [package]
 name = "conduit"
-version = "0.28.1"
+version = "0.32.1"
 edition = "2021"
 authors = ["Conduit Team"]
 description = "Conduit - Unified Media Fetching Commander, Media Replacer & Staging Sync Daemon"
@@ -79,6 +79,13 @@ utoipa = { version = "6", features = ["axum_extras", "chrono", "uuid"] }
 utoipa-swagger-ui = { version = "10.0.2", features = ["axum"] }
 axum-server = { version = "0.8.0", features = ["tls-rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+
+# jemalloc on Linux: it hands freed memory back to the system within seconds, where glibc's
+# allocator keeps it in per-thread pools (a 32-core host held ~3 GB this way).
+[target.'cfg(target_os = "linux")'.dependencies]
+# Unprefixed: jemalloc also serves malloc() for the C code (SQLCipher, crypto), so SQLite's
+# memory is handed back too, not kept in glibc's heap.
+tikv-jemallocator = { version = "0.6", features = ["unprefixed_malloc_on_supported_platforms"] }
 
 [features]
 default = ["synapse", "transmission", "qbittorrent", "deluge"]

@@ -36,11 +36,7 @@ pub async fn send_generic_webhook(
         })
     };
 
-    let client = crate::net::client_builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .build()
-        .unwrap_or_default();
+    let client = crate::net::pooled(std::time::Duration::from_secs(10));
     let mut req = client.post(&config.url).json(&payload);
 
     if let Some(ref secret) = config.secret {

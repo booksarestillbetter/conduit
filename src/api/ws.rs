@@ -109,11 +109,10 @@ async fn handle_socket(socket: WebSocket, state: AppState, grant: crate::auth::W
     // for the shared publisher's next tick (see engines::telemetry::compute_snapshot — this is
     // the only place outside that engine's own loop that computes a snapshot, so it doesn't
     // reintroduce the per-tick-per-connection cost this design replaced).
-    let initial = crate::engines::telemetry::compute_snapshot(&state.fetcher_pool, &state.db);
-    if let Ok(json_str) = serde_json::to_string(&initial) {
-        if sender.send(Message::Text(json_str.into())).await.is_err() {
-            return;
-        }
+    // The full torrent list once; after that the shared publisher sends only what changed.
+    let initial = crate::engines::telemetry::full_snapshot_frame(&state.fetcher_pool, &state.db);
+    if sender.send(Message::Text(initial.into())).await.is_err() {
+        return;
     }
 
     let mut recheck = tokio::time::interval(std::time::Duration::from_secs(30));
@@ -138,35 +137,29 @@ async fn handle_socket(socket: WebSocket, state: AppState, grant: crate::auth::W
             // (see events::TOPIC_* — events, pipeline, arr_stats, platform_health).
             bus_msg = bus_rx.recv() => {
                 match bus_msg {
-                    Ok(evt) if evt.topic == TOPIC_TELEMETRY => {
-                        if let Some(ref pre) = evt.pre_serialized {
-                            if sender.send(Message::Text((**pre).clone().into())).await.is_err() {
-                                break;
-                            }
-                        } else if let Ok(json_str) = serde_json::to_string(&evt.payload) {
-                            if sender.send(Message::Text(json_str.into())).await.is_err() {
-                                break;
-                            }
+                    // The message text was built once when it was published; every connection
+                    // sends the same shared string.
+                    Ok(evt) if &*evt.topic == TOPIC_TELEMETRY || subscribed_topics.contains(&*evt.topic) => {
+                        if sender.send(Message::Text(evt.frame.as_ref().into())).await.is_err() {
+                            break;
                         }
                     }
-                    Ok(evt) => {
-                        if subscribed_topics.contains(&evt.topic) {
-                            let msg_payload = serde_json::json!({
-                                "type": "channel",
-                                "topic": evt.topic,
-                                "data": evt.payload,
-                            });
-                            if let Ok(json_str) = serde_json::to_string(&msg_payload) {
-                                if sender.send(Message::Text(json_str.into())).await.is_err() {
-                                    break;
-                                }
-                            }
+                    Ok(_) => {}
+                    // A slow connection fell behind the broadcast buffer and missed messages.
+                    // Tell it, so it can reload what it shows instead of silently going stale.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                        // Torrent deltas were lost too: start this connection over from a full list.
+                        let full = crate::engines::telemetry::full_snapshot_frame(&state.fetcher_pool, &state.db);
+                        if sender.send(Message::Text(full.into())).await.is_err() {
+                            break;
+                        }
+                        let mut topics: Vec<&String> = subscribed_topics.iter().collect();
+                        topics.sort();
+                        let notice = serde_json::json!({"type": "resync", "missed": missed, "topics": topics});
+                        if sender.send(Message::Text(notice.to_string().into())).await.is_err() {
+                            break;
                         }
                     }
-                    // A slow consumer fell behind the broadcast buffer — just resync to "now"
-                    // rather than closing the connection; the client's own initial REST fetch
-                    // already covers anything missed in the gap.
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }

@@ -101,10 +101,11 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(evt.topic, TOPIC_NODE_ALERTS);
-        assert_eq!(evt.payload["node"], "seedbox");
-        assert_eq!(evt.payload["event_type"], "TorrentFinished");
-        assert_eq!(evt.payload["data"]["name"], "x");
+        assert_eq!(&*evt.topic, TOPIC_NODE_ALERTS);
+        let payload = evt.data();
+        assert_eq!(payload["node"], "seedbox");
+        assert_eq!(payload["event_type"], "TorrentFinished");
+        assert_eq!(payload["data"]["name"], "x");
         drop(tx);
         tokio::time::timeout(Duration::from_secs(2), task)
             .await

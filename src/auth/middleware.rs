@@ -145,7 +145,7 @@ pub fn set_trusted_proxies(entries: &[String]) {
     *trusted_proxies().write() = parsed;
 }
 
-fn is_trusted_proxy_ip(ip: std::net::IpAddr) -> bool {
+pub fn is_trusted_proxy_ip(ip: std::net::IpAddr) -> bool {
     let ip = match ip {
         std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(ip),
         other => other,

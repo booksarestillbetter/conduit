@@ -55,7 +55,8 @@ pub async fn run_ip_asn_updater_loop(config_mgr: ConfigManager, cache: IpAsnCach
 
         if needs_download || !was_loaded {
             match tokio::fs::read(&cache_path).await {
-                Ok(bytes) => match ip_asn::parse_tsv_gz(&bytes) {
+                // Decompressing and parsing ~500k ranges takes a moment: keep it off the async workers.
+                Ok(bytes) => match tokio::task::spawn_blocking(move || ip_asn::parse_tsv_gz(&bytes)).await.unwrap_or_else(|e| Err(anyhow::anyhow!(e))) {
                     Ok(db) => {
                         info!("Loaded IP-to-ASN database: {} ranges", db.len());
                         *cache.write() = Some(db);
@@ -82,9 +83,7 @@ pub async fn run_ip_asn_updater_loop(config_mgr: ConfigManager, cache: IpAsnCach
 }
 
 async fn download(dest: &PathBuf) -> anyhow::Result<()> {
-    let client = crate::net::client_builder()
-        .timeout(Duration::from_secs(120))
-        .build()?;
+    let client = crate::net::pooled(Duration::from_secs(120));
     // Stream with a size cap (the real file is ~10 MB), then swap it in atomically.
     const MAX_DOWNLOAD: usize = 100 * 1024 * 1024;
     let mut resp = client.get(SOURCE_URL).send().await?.error_for_status()?;

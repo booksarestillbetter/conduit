@@ -20,6 +20,12 @@ use argon2::{
 };
 use sha2::{Digest, Sha256};
 
+/// `hash_password` on a blocking thread (Argon2 takes tens of milliseconds on purpose).
+pub async fn hash_password_async(password: &str) -> anyhow::Result<String> {
+    let password = password.to_string();
+    tokio::task::spawn_blocking(move || hash_password(&password)).await?
+}
+
 pub fn hash_password(password: &str) -> anyhow::Result<String> {
     let salt = SaltString::generate(&mut OsRng);
     let argon2 = Argon2::default();

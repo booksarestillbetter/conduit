@@ -820,6 +820,10 @@ pub struct QueueRoutingConfig {
     pub filename_rules: HashMap<String, Vec<String>>,
     #[serde(default = "default_tracker_rules")]
     pub tracker_rules: HashMap<String, Vec<String>>,
+    /// Copy command for one fetcher (keyed by node key), instead of `post_cmd`. Used for
+    /// hard links (`cp -alv`) on a fetcher whose downloads and queue folders share a disk.
+    #[serde(default)]
+    pub node_post_cmd: HashMap<String, String>,
 }
 
 fn default_post_cmd() -> String { "cp -av".to_string() }
@@ -1094,6 +1098,7 @@ impl Default for QueueRoutingConfig {
             queues: default_queues(),
             filename_rules: default_filename_rules(),
             tracker_rules: default_tracker_rules(),
+            node_post_cmd: HashMap::new(),
         }
     }
 }
@@ -1288,6 +1293,11 @@ impl AppConfig {
         // The fetcher done hook runs this; it only ever copies or links into a queue folder.
         if let Err(e) = crate::engines::file_sync::validate_copy_command(&self.queue_routing.post_cmd, &["cp", "ln", "rsync", "mv"]) {
             problems.push(format!("Queue routing copy command: {e}"));
+        }
+        for (node, cmd) in &self.queue_routing.node_post_cmd {
+            if let Err(e) = crate::engines::file_sync::validate_copy_command(cmd, &["cp", "ln", "rsync", "mv"]) {
+                problems.push(format!("Copy command for fetcher {node}: {e}"));
+            }
         }
         let secret = self.system.jwt_secret.trim();
         if secret.is_empty() || secret == SECRET_MASK {

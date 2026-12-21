@@ -8,13 +8,16 @@ pub use model::*;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::RwLock;
 use tracing::info;
 
 #[derive(Clone)]
 pub struct ConfigManager {
     config_path: PathBuf,
-    config: Arc<RwLock<AppConfig>>,
+    /// The current config, shared read-only: a read hands out a pointer, not a copy. A change
+    /// builds a new value and swaps it in.
+    current: Arc<parking_lot::RwLock<Arc<AppConfig>>>,
+    /// Held across a save, so two saves can't land on disk in a different order than in memory.
+    save_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ConfigManager {
@@ -136,21 +139,22 @@ impl ConfigManager {
         crate::auth::middleware::set_trusted_proxies(&config.system.trusted_proxies);
         Ok(Self {
             config_path,
-            config: Arc::new(RwLock::new(config)),
+            current: Arc::new(parking_lot::RwLock::new(Arc::new(config))),
+            save_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
-    pub async fn get(&self) -> AppConfig {
-        self.config.read().await.clone()
+    /// The current config. Cheap: a shared pointer, not a copy. To change something, copy it
+    /// with `(*cfg).clone()` and pass the copy to `update` (or use `modify`).
+    pub async fn get(&self) -> Arc<AppConfig> {
+        self.current.read().clone()
     }
 
     pub async fn update(&self, new_config: AppConfig) -> anyhow::Result<()> {
-        // Hold the lock while writing so two saves can't finish in a different order on disk
-        // than in memory.
-        let mut write_guard = self.config.write().await;
+        let _save = self.save_lock.lock().await;
         write_config_file(&self.config_path, &new_config).await?;
         crate::auth::middleware::set_trusted_proxies(&new_config.system.trusted_proxies);
-        *write_guard = new_config;
+        *self.current.write() = Arc::new(new_config);
         info!("Configuration updated and saved to disk.");
         Ok(())
     }
@@ -159,12 +163,12 @@ impl ConfigManager {
     /// for background changes: copying the config, doing slow work, then `update`-ing it back
     /// would undo any edit made in Settings meanwhile.
     pub async fn modify(&self, change: impl FnOnce(&mut AppConfig)) -> anyhow::Result<()> {
-        let mut write_guard = self.config.write().await;
-        let mut next = write_guard.clone();
+        let _save = self.save_lock.lock().await;
+        let mut next = (**self.current.read()).clone();
         change(&mut next);
         write_config_file(&self.config_path, &next).await?;
         crate::auth::middleware::set_trusted_proxies(&next.system.trusted_proxies);
-        *write_guard = next;
+        *self.current.write() = Arc::new(next);
         Ok(())
     }
 }
@@ -251,7 +255,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("conduit-cfg-{}", uuid::Uuid::new_v4().simple()));
         let path = dir.join("config.json");
         let mgr = ConfigManager::load_or_init(&path).await.unwrap();
-        mgr.update(mgr.get().await).await.unwrap();
+        mgr.update((*mgr.get().await).clone()).await.unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

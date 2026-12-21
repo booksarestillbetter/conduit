@@ -122,7 +122,7 @@ pub async fn add_oauth_plex_server(
     State(config_mgr): State<ConfigManager>,
     Json(req): Json<AddPlexServerRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let mut config = config_mgr.get().await;
+    let mut config = (*config_mgr.get().await).clone();
     config.plex.enabled = true;
     config.plex.nodes.push(PlexNodeConfig {
         name: req.name,

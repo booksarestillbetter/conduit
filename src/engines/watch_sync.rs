@@ -126,9 +126,17 @@ const PUSH_BATCH: usize = 50;
 /// `Database::list_unsynced_scrobbles_from_nodes` for exactly which plays qualify.
 async fn push_scrobbles_to_trakt(config: &AppConfig, db: &Database, trakt_base: &str, access_token: &str) {
     let participating: Vec<String> = config.plex.nodes.iter().filter(|n| n.sync_watch_status).map(|n| n.name.clone()).collect();
+    let owners = crate::plex_client::owner_account_ids(&config.plex).await;
+    // Rows from before only the owner's plays were stored: once the owner's plex.tv id is known,
+    // nobody else's are kept.
+    if owners.len() > 1 {
+        if let Err(e) = db.delete_plex_scrobbles_not_from(&owners) {
+            warn!("Failed to drop other accounts' Plex plays: {}", e);
+        }
+    }
 
     loop {
-        let unsynced = match db.list_unsynced_scrobbles_from_nodes(&participating, PUSH_BATCH) {
+        let unsynced = match db.list_unsynced_scrobbles_from_nodes(&participating, &owners, PUSH_BATCH) {
             Ok(list) => list,
             Err(e) => {
                 warn!("Failed to query unsynced Plex scrobbles: {}", e);
@@ -174,7 +182,7 @@ async fn push_scrobbles_to_trakt(config: &AppConfig, db: &Database, trakt_base: 
             }
         }
         for play in &unsynced {
-            if let Err(e) = db.mark_plex_scrobble_trakt_synced(&play.id) {
+            if let Err(e) = db.delete_plex_scrobble(&play.id) {
                 // Carrying on would send the same plays again, forever.
                 warn!("Failed to record that a play was sent to Trakt: {}", e);
                 return;
@@ -377,9 +385,10 @@ mod tests {
             duration_ms: None,
             view_offset_ms: None,
             trakt_synced: false,
-            raw_json: serde_json::json!({ "Account": { "id": account } }).to_string(),
+            raw_json: String::new(),
             created_at: dt(1000),
             source_node_name: Some(node.into()),
+            account_id: Some(account),
         })
         .unwrap();
     }
@@ -416,7 +425,19 @@ mod tests {
         play(&db, "mine", "media.scrobble", 1, "Main", "movie");
         let (trakt, _) = serve(vec![]).await;
         push_scrobbles_to_trakt(&config("http://unused"), &db, &trakt, "t").await;
-        assert_eq!(db.list_unsynced_scrobbles_from_nodes(&["Main".into()], 10).unwrap().len(), 1);
+        assert_eq!(db.list_unsynced_scrobbles_from_nodes(&["Main".into()], &[1], 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_owner_can_be_known_by_plex_tv_id_and_other_accounts_are_dropped() {
+        let db = Database::init(":memory:", None).unwrap();
+        play(&db, "mine", "media.scrobble", 5550001, "Main", "movie");
+        play(&db, "friend", "media.scrobble", 4242, "Main", "movie");
+        let owners = [1, 5550001];
+        let pending = db.list_unsynced_scrobbles_from_nodes(&["Main".into()], &owners, 10).unwrap();
+        assert_eq!(pending.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["mine"]);
+        assert_eq!(db.delete_plex_scrobbles_not_from(&owners).unwrap(), 1);
+        assert!(db.list_unsynced_scrobbles_from_nodes(&["Main".into()], &[4242], 10).unwrap().is_empty());
     }
 
     fn history() -> serde_json::Value {

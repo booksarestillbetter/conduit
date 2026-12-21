@@ -34,7 +34,9 @@ pub async fn run_offsite_backup_once(config: &AppConfig) -> anyhow::Result<Offsi
         anyhow::bail!("Off-site backup destination path or URL is empty");
     }
 
-    let bundle = create_backup_bundle(config, Some(bcfg.passphrase.trim()))
+    let (cfg, pass) = (config.clone(), bcfg.passphrase.trim().to_string());
+    let bundle = tokio::task::spawn_blocking(move || create_backup_bundle(&cfg, Some(&pass)))
+        .await?
         .map_err(|e| anyhow::anyhow!("Failed to encrypt backup bundle: {}", e))?;
     let payload = serde_json::to_vec_pretty(&bundle)?;
     let byte_len = payload.len();

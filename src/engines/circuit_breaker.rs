@@ -223,15 +223,8 @@ pub async fn run_circuit_breaker_loop(
 
                     if graduated {
                         if cb_cfg.auto_resume_on_recovery {
-                            for cid in &breaker.paused_torrents {
-                                if let Some((node, id_str)) = cid.split_once(':') {
-                                    if let Ok(id) = id_str.parse::<i64>() {
-                                        if let Some(client) = pool.get_client(node) {
-                                            let _ = client.start_torrents(&[id], false).await;
-                                        }
-                                    }
-                                }
-                            }
+                            // One call per fetcher, not one per torrent.
+                            resume_compound_ids(&pool, &breaker.paused_torrents).await;
                         }
                         info!(
                             "⚡ Tracker '{}' completed recovery ramp-up with {} consecutive successes. Fully healthy.",

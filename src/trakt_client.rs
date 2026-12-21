@@ -489,7 +489,7 @@ mod tests {
     async fn manager(trakt: TraktConfig) -> (ConfigManager, tempfile::NamedTempFile) {
         let tmp = tempfile::NamedTempFile::new().unwrap();
         let mgr = ConfigManager::load_or_init(tmp.path().to_str().unwrap()).await.unwrap();
-        let mut c = mgr.get().await;
+        let mut c = (*mgr.get().await).clone();
         c.trakt = trakt;
         mgr.update(c).await.unwrap();
         (mgr, tmp)
@@ -527,7 +527,7 @@ mod tests {
         let token = current_access_token(&mgr, &base, now).await;
         assert_eq!(token.as_deref(), Some("new-access"));
 
-        let saved = mgr.get().await.trakt;
+        let saved = mgr.get().await.trakt.clone();
         assert_eq!(saved.access_token.as_deref(), Some("new-access"));
         assert_eq!(saved.refresh_token.as_deref(), Some("new-refresh"), "refresh tokens are single use");
         assert_eq!(saved.token_expiry, Some(2_000_000 + 86400));
@@ -557,7 +557,7 @@ mod tests {
         let (mgr, _tmp) = manager(cfg(Some(now - 1))).await;
 
         assert_eq!(current_access_token(&mgr, &base, now).await.as_deref(), Some("old-access"));
-        let saved = mgr.get().await.trakt;
+        let saved = mgr.get().await.trakt.clone();
         assert_eq!(saved.refresh_token.as_deref(), Some("old-refresh"));
         assert_eq!(saved.token_expiry, Some(now - 1));
     }

@@ -7,6 +7,7 @@ import {
   fetchFetcherSetup,
   fetchTorrents,
   setFetcherHook,
+  setFetcherQueueFolders,
   type ClassifyResult,
   type FetcherSetupStatus,
 } from '../services/api';
@@ -51,6 +52,27 @@ const input = 'rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-
 /** Shell-safe for the parts of the install command we fill in. */
 const plain = (v: string) => /^[A-Za-z0-9_.-]+$/.test(v);
 
+// The container name typed for each fetcher, kept in this browser.
+const CONTAINERS_KEY = 'conduit.fetcherSetup.containers';
+function savedContainers(): Record<string, string> {
+  try {
+    const v = JSON.parse(localStorage.getItem(CONTAINERS_KEY) || '{}');
+    return v && typeof v === 'object' ? v : {};
+  } catch {
+    return {};
+  }
+}
+
+/** The container name to start with for a fetcher: the one used for it last time, else the
+ *  fetcher's own name when it could be a container name (so a fetcher named after its
+ *  container needs nothing typed), else `transmission`. */
+function guessContainer(key: string, name: string, saved: Record<string, string> = savedContainers()): string {
+  const last = saved[key];
+  if (last && plain(last)) return last;
+  if (/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(name)) return name;
+  return 'transmission';
+}
+
 /**
  * "Connect a fetcher": a numbered checklist for the done-hook that routes finished downloads into
  * the queue folders Sonarr/Radarr's Torrent Blackhole imports from. Each step checks itself
@@ -71,7 +93,22 @@ const FetcherSetupGuide: React.FC<{ nodes: Record<string, TransmissionNodeConfig
   const [loadError, setLoadError] = useState<string | null>(null);
   const [token, setToken] = useState<string | null>(null);
   const [tokenError, setTokenError] = useState<string | null>(null);
-  const [container, setContainer] = useState('transmission');
+  const [container, setContainerState] = useState(() =>
+    choices[0] ? guessContainer(choices[0].key, choices[0].name) : 'transmission',
+  );
+  // Each fetcher has its own container: switching fetchers never carries the last one over.
+  useEffect(() => {
+    const c = choices.find((x) => x.key === node);
+    if (c) setContainerState(guessContainer(c.key, c.name));
+  }, [node, choices]);
+  const setContainer = (value: string) => {
+    setContainerState(value);
+    if (!node) return;
+    const all = savedContainers();
+    if (value && plain(value)) all[node] = value;
+    else delete all[node];
+    localStorage.setItem(CONTAINERS_KEY, JSON.stringify(all));
+  };
   const [conduitUrl, setConduitUrl] = useState(window.location.origin);
   const [insecure, setInsecure] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -83,6 +120,11 @@ const FetcherSetupGuide: React.FC<{ nodes: Record<string, TransmissionNodeConfig
   const [tryResult, setTryResult] = useState<ClassifyResult | null>(null);
   const [tryError, setTryError] = useState<string | null>(null);
   const [showTrace, setShowTrace] = useState(false);
+  const [queueRoot, setQueueRoot] = useState('');
+  const [hardlink, setHardlink] = useState(true);
+  const [queueBusy, setQueueBusy] = useState(false);
+  const [queueDone, setQueueDone] = useState<string[] | null>(null);
+  const [queueError, setQueueError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!node && choices[0]) setNode(choices[0].key);
@@ -107,8 +149,14 @@ const FetcherSetupGuide: React.FC<{ nodes: Record<string, TransmissionNodeConfig
     setTorrents(null);
     setTryId('');
     setTryResult(null);
+    setQueueRoot('');
+    setQueueDone(null);
     void load();
   }, [load]);
+
+  useEffect(() => {
+    if (status?.suggested_queue_root && !queueRoot) setQueueRoot(status.suggested_queue_root);
+  }, [status, queueRoot]);
 
   // After the install command is copied, look for the script's check every few seconds.
   useEffect(() => {
@@ -150,7 +198,9 @@ const FetcherSetupGuide: React.FC<{ nodes: Record<string, TransmissionNodeConfig
   const tokenState: StepState = token || check ? 'done' : 'todo';
   const checkFailed = check?.dirs.some((d) => !d.writable) ?? false;
   const installState: StepState = check ? 'done' : 'todo';
-  const checkState: StepState = !check ? 'todo' : checkFailed ? 'fail' : 'done';
+  const outside = status?.queue_outside_downloads ?? false;
+  const checkState: StepState = !check ? (outside ? 'warn' : 'todo') : checkFailed ? 'fail' : 'done';
+  const queueTop = status?.queue_dirs[0]?.dir.split('/').filter(Boolean)[0];
   const hookOn = status?.hook_enabled === true;
   const hookOurs = hookOn && status?.hook_filename === scriptPath;
   const hookState: StepState = hookOurs ? 'done' : hookOn ? 'warn' : 'todo';
@@ -194,6 +244,20 @@ const FetcherSetupGuide: React.FC<{ nodes: Record<string, TransmissionNodeConfig
       setHookError(e instanceof Error ? e.message : String(e));
     } finally {
       setHookBusy(false);
+    }
+  };
+
+  const moveQueue = async () => {
+    setQueueBusy(true);
+    setQueueError(null);
+    try {
+      const res = await setFetcherQueueFolders(node, queueRoot.trim(), hardlink);
+      setQueueDone(res.folders);
+      await load();
+    } catch (e) {
+      setQueueError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setQueueBusy(false);
     }
   };
 
@@ -292,7 +356,9 @@ const FetcherSetupGuide: React.FC<{ nodes: Record<string, TransmissionNodeConfig
               <span className="block font-semibold text-slate-300">Transmission's container name</span>
               <input value={container} onChange={(e) => setContainer(e.target.value.trim())} className={`${input} w-full`} />
               <span className="block text-[11px] text-slate-500">
-                The name <code>docker ps</code> shows for it. {plain(container) ? '' : 'Letters, numbers, dots, dashes and underscores only.'}
+                The name <code>docker ps</code> shows for this fetcher's Transmission. It starts as the fetcher's name, so a fetcher
+                named after its container is filled in for you, and what you type is remembered for this fetcher.{' '}
+                {plain(container) ? '' : 'Letters, numbers, dots, dashes and underscores only.'}
               </span>
             </label>
             <label className="space-y-1">
@@ -346,7 +412,7 @@ const FetcherSetupGuide: React.FC<{ nodes: Record<string, TransmissionNodeConfig
                   </li>
                 ))}
               </ul>
-              {checkFailed && (
+              {checkFailed && !outside && (
                 <p className="text-rose-300">
                   The ✗ folders must exist inside the Transmission container and belong to its user. Usually the container is missing a
                   volume for the queue folder: add it to its docker-compose file (the same host folder Sonarr/Radarr use), recreate the
@@ -355,6 +421,48 @@ const FetcherSetupGuide: React.FC<{ nodes: Record<string, TransmissionNodeConfig
               )}
             </>
           )}
+          {status && outside && !queueDone && (
+            <div className="space-y-2 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
+              <p className="text-amber-200">
+                Transmission saves downloads in <code>{status.download_dir}</code>, but the queue folders are under{' '}
+                <code>/{queueTop}</code>. A Transmission container only sees the folders mapped into it (in the linuxserver image
+                usually <code>/downloads</code> and <code>/watch</code>), so the script can't reach them. Put this fetcher's queue
+                folders inside the download folder instead:
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <input value={queueRoot} onChange={(e) => setQueueRoot(e.target.value)} className={`${input} w-64`} aria-label="Queue folder" />
+                <button type="button" onClick={() => void moveQueue()} className={primaryBtn} disabled={queueBusy || !queueRoot.trim().startsWith('/')}>
+                  Use these folders for {status.name}
+                </button>
+              </div>
+              <label className="flex items-start gap-2">
+                <input type="checkbox" checked={hardlink} onChange={(e) => setHardlink(e.target.checked)} className="mt-0.5" />
+                <span>
+                  Hard-link instead of copying: instant and takes no extra space, because the download and the queue are on the same
+                  disk. If a link can't be made, the script copies instead.
+                </span>
+              </label>
+              <p className="text-[11px] text-slate-500">Only this fetcher changes; other fetchers keep their folders.</p>
+              {queueError && <p className="text-rose-300">{queueError}</p>}
+            </div>
+          )}
+          {queueDone && (
+            <div className="space-y-1 rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3">
+              <p className="text-emerald-300">Saved. {status?.name} now copies into:</p>
+              <ul className="font-mono text-[11px]">
+                {queueDone.map((f) => (
+                  <li key={f}>{f}</li>
+                ))}
+              </ul>
+              <p>
+                Next, in Sonarr and Radarr set the Torrent Blackhole client's <strong>Watch Folder</strong> to the matching folder on
+                the shared disk (for example the host folder behind <code>{queueDone.find((f) => /tvqueue/i.test(f)) ?? queueDone[0]}</code>
+                ), then run the check again:
+              </p>
+              <pre className="overflow-x-auto rounded bg-slate-950 p-2 font-mono text-[11px] text-sky-300">{`docker exec -u abc ${plain(container) ? container : '<container>'} ${scriptPath} --check`}</pre>
+            </div>
+          )}
+          {status && <p className="text-[11px] text-slate-500">Copies with <code>{status.copy_cmd}</code>{status.copy_cmd.includes('l') && status.copy_cmd.startsWith('cp') ? ' (hard links)' : ''}.</p>}
         </Step>
 
         <Step n={5} title="Tell Transmission to run the script" state={hookState}>

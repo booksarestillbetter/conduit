@@ -22,6 +22,8 @@ const POLL_INTERVAL_CONNECTED_MS = 30000;
 
 // Global in-memory cache to eliminate loading flashes on route changes
 let globalCachedStats: AggregateStats | null = null;
+/** A torrent the fetcher added within this many seconds counts as new content. */
+const NEW_TORRENT_WINDOW_SECS = 15 * 60;
 let globalCachedTorrents: UnifiedTorrent[] = [];
 
 export function clearTelemetryCache() {
@@ -90,6 +92,29 @@ function mergeTorrentsPreservingRefs(prev: UnifiedTorrent[], incoming: UnifiedTo
   return anyChanged ? merged : prev;
 }
 
+/// Applies a `telemetry_delta`: changed torrents replace (or join) the list, removed ones leave.
+/// Unchanged rows keep their object identity, so memoized rows don't re-render.
+function applyTorrentDelta(prev: UnifiedTorrent[], changed: UnifiedTorrent[], removed: string[]): UnifiedTorrent[] {
+  if (changed.length === 0 && removed.length === 0) return prev;
+  const gone = new Set(removed);
+  const updates = new Map<string, UnifiedTorrent>();
+  for (const t of changed) updates.set(t.compound_id, t);
+  const next: UnifiedTorrent[] = [];
+  for (const old of prev) {
+    if (gone.has(old.compound_id)) continue;
+    const t = updates.get(old.compound_id);
+    if (t) {
+      updates.delete(old.compound_id);
+      // Keep the grab we already had if this update didn't carry one.
+      next.push(t.arr_grab || !old.arr_grab ? t : { ...t, arr_grab: old.arr_grab });
+    } else {
+      next.push(old);
+    }
+  }
+  for (const t of updates.values()) next.push(t);
+  return next;
+}
+
 export function useTelemetry(
   activeNode: string,
   search: string,
@@ -151,6 +176,42 @@ export function useTelemetry(
     };
     window.addEventListener('conduit:session-expired', onSessionExpired);
 
+    // Pipeline, events, Arr stats and engine health: cheap local reads on the backend. Fetched
+    // once for the first paint, then kept current by the WebSocket channels, and fetched again
+    // when the server says this connection missed messages ("resync").
+    // Pop-ups for torrents that are new or just finished. The first list only records what's
+    // already there.
+    const noteArrivals = (list: UnifiedTorrent[]) => {
+      const first = !initialLoadRef.current;
+      initialLoadRef.current = true;
+      for (const t of list) {
+        const prev = knownTorrentsRef.current.get(t.compound_id);
+        const title = t.arr_grab?.title || t.name;
+        if (!first) {
+          const indexer = t.arr_grab?.indexer ? ` • ${t.arr_grab.indexer}` : '';
+          // "New" means the fetcher added it in the last few minutes, not that this page hasn't
+          // seen it yet: after Conduit restarts, or a fetcher reconnects, its whole list shows
+          // up again and must not announce every old torrent.
+          const addedRecently = t.added_date > 0 && Date.now() / 1000 - t.added_date < NEW_TORRENT_WINDOW_SECS;
+          if (!prev && addedRecently) {
+            toast.info(`🐕 Conduit Sniffed: ${title}${indexer}`, 'New Content Intake');
+          } else if (prev && prev.percent_done < 1.0 && t.percent_done >= 1.0) {
+            toast.success(`🐕 Conduit Retrieved: ${title}`, 'Download Complete');
+          }
+        }
+        knownTorrentsRef.current.set(t.compound_id, { percent_done: t.percent_done, status: t.status, title });
+      }
+    };
+
+    const refreshChannelData = () => {
+      Promise.allSettled([
+        fetchPipelineItems({ limit: PIPELINE_ITEMS_CAP }).then((items) => { if (!unmounted && Array.isArray(items)) setPipelineItems(items); }),
+        fetchEvents({ limit: RECENT_EVENTS_CAP }).then((items) => { if (!unmounted && Array.isArray(items)) setRecentEvents(items); }),
+        fetchArrStats().then((s) => { if (!unmounted) setArrStats(s); }),
+        fetchEngineHealth().then((e) => { if (!unmounted && Array.isArray(e)) setEngines(e); }),
+      ]).catch(() => {});
+    };
+
     const connectWs = async () => {
       if (unmounted || stopReconnecting) return;
 
@@ -199,43 +260,43 @@ export function useTelemetry(
               } else if (data.topic === 'platform_health' && Array.isArray(data.data)) {
                 setEngines(data.data as EngineStatus[]);
               }
+            } else if (data.type === 'resync') {
+              // This connection fell behind and missed some updates: reload the lists.
+              refreshChannelData();
             } else if (data.type === 'telemetry') {
               if (data.stats) {
                 globalCachedStats = data.stats;
                 setStats(data.stats);
               }
               if (Array.isArray(data.torrents)) {
-                if (!initialLoadRef.current) {
-                  initialLoadRef.current = true;
-                  for (const t of data.torrents) {
-                    knownTorrentsRef.current.set(t.compound_id, {
-                      percent_done: t.percent_done,
-                      status: t.status,
-                      title: t.arr_grab?.title || t.name,
-                    });
-                  }
-                } else {
-                  for (const t of data.torrents) {
-                    const prev = knownTorrentsRef.current.get(t.compound_id);
-                    const title = t.arr_grab?.title || t.name;
-                    const indexer = t.arr_grab?.indexer ? ` • ${t.arr_grab.indexer}` : '';
-
-                    if (!prev) {
-                      toast.info(`🐕 Conduit Sniffed: ${title}${indexer}`, 'New Content Intake');
-                    } else if (prev.percent_done < 1.0 && t.percent_done >= 1.0) {
-                      toast.success(`🐕 Conduit Retrieved: ${title}`, 'Download Complete');
-                    }
-
-                    knownTorrentsRef.current.set(t.compound_id, {
-                      percent_done: t.percent_done,
-                      status: t.status,
-                      title,
-                    });
-                  }
-                }
-
+                noteArrivals(data.torrents);
                 setAllTorrents((prev) => {
                   const merged = mergeTorrentsPreservingRefs(prev, data.torrents);
+                  globalCachedTorrents = merged;
+                  return merged;
+                });
+              }
+            } else if (data.type === 'telemetry_delta') {
+              // Only the torrents that changed since the last second (the full list came first).
+              if (data.stats) {
+                // A delta carries only the newest chart point; add it to the history we have.
+                const { bandwidth_latest: latest, ...rest } = data.stats;
+                const prevHistory = globalCachedStats?.bandwidth_history ?? [];
+                const history =
+                  latest && (prevHistory.length === 0 || prevHistory[prevHistory.length - 1].time !== latest.time)
+                    ? [...prevHistory, latest].slice(-300)
+                    : prevHistory;
+                const merged = { ...rest, bandwidth_history: history };
+                globalCachedStats = merged;
+                setStats(merged);
+              }
+              const changed: UnifiedTorrent[] = Array.isArray(data.changed) ? data.changed : [];
+              const removed: string[] = Array.isArray(data.removed) ? data.removed : [];
+              noteArrivals(changed);
+              for (const id of removed) knownTorrentsRef.current.delete(id);
+              if (changed.length || removed.length) {
+                setAllTorrents((prev) => {
+                  const merged = applyTorrentDelta(prev, changed, removed);
                   globalCachedTorrents = merged;
                   return merged;
                 });
@@ -304,15 +365,7 @@ export function useTelemetry(
 
     poll(); // Initial poll, then self-schedules based on connection state
 
-    // These four are cheap local-DB/cache reads on the backend (not the live external-API
-    // calls torrents/stats used to require) — same disconnected-only cadence isn't needed, so
-    // fetch once for instant paint and otherwise just rely on the WS channel push above.
-    Promise.allSettled([
-      fetchPipelineItems({ limit: PIPELINE_ITEMS_CAP }).then((items) => { if (!unmounted && Array.isArray(items)) setPipelineItems(items); }),
-      fetchEvents({ limit: RECENT_EVENTS_CAP }).then((items) => { if (!unmounted && Array.isArray(items)) setRecentEvents(items); }),
-      fetchArrStats().then((s) => { if (!unmounted) setArrStats(s); }),
-      fetchEngineHealth().then((e) => { if (!unmounted && Array.isArray(e)) setEngines(e); }),
-    ]).catch(() => {});
+    refreshChannelData();
 
     return () => {
       unmounted = true;

@@ -70,6 +70,9 @@ pub struct HookCheckReport {
     pub watch_dir: Option<String>,
     #[serde(default)]
     pub watch_dir_enabled: Option<bool>,
+    /// Name of the hidden marker file the check left in the watch folder and each queue folder.
+    #[serde(default)]
+    pub marker: Option<String>,
     /// Set by Conduit when the report arrives.
     #[serde(default)]
     pub at: Option<DateTime<Utc>>,
@@ -100,13 +103,24 @@ fn activity_key(node: &str) -> String {
     node.trim().to_lowercase()
 }
 
+/// Reports come from scripts, so the node name is whatever they send: keep at most this many.
+const MAX_ACTIVITY_NODES: usize = 256;
+
+fn activity_entry<'a>(map: &'a mut HashMap<String, NodeHookActivity>, node: &str) -> Option<&'a mut NodeHookActivity> {
+    let key = activity_key(node);
+    if !map.contains_key(&key) && map.len() >= MAX_ACTIVITY_NODES {
+        return None;
+    }
+    Some(map.entry(key).or_default())
+}
+
 /// Called by `/api/sync/classify` (not for dry runs).
 pub fn record_classify(node: &str, name: &str, queue: &str, target_dir: &str) {
     if node.trim().is_empty() {
         return;
     }
-    if let Ok(mut map) = ACTIVITY.lock() {
-        map.entry(activity_key(node)).or_default().run = Some(HookRunInfo {
+    if let Some(entry) = ACTIVITY.lock().ok().as_mut().and_then(|m| activity_entry(m, node)) {
+        entry.run = Some(HookRunInfo {
             at: Utc::now(),
             name: name.to_string(),
             queue: queue.to_string(),
@@ -119,8 +133,7 @@ pub fn record_classify(node: &str, name: &str, queue: &str, target_dir: &str) {
 
 /// Called by `/api/sync/notify-download` once the script has copied a download.
 pub fn record_staged(node: &str, name: &str, copy_ok: bool) {
-    if let Ok(mut map) = ACTIVITY.lock() {
-        let entry = map.entry(activity_key(node)).or_default();
+    if let Some(entry) = ACTIVITY.lock().ok().as_mut().and_then(|m| activity_entry(m, node)) {
         match entry.run.as_mut() {
             Some(run) if run.name == name => {
                 run.staged = true;
@@ -168,17 +181,27 @@ pub fn queue_dirs_for_node(config: &AppConfig, node_key: &str) -> Vec<QueueDirIn
             out.push(QueueDirInfo { media_type: media_type.to_string(), kind: kind.to_string(), dir: dir.to_string() });
         }
     };
-    if let Some(node) = find_node(config, node_key).map(|(_, n)| n) {
-        let mut overrides: Vec<_> = node.media_dir_overrides.iter().collect();
-        overrides.sort();
-        for (media, dir) in overrides {
-            push(media, "node override", dir);
+    let overrides = find_node(config, node_key).map(|(_, n)| n.media_dir_overrides.clone()).unwrap_or_default();
+    let overridden = |key: &str| overrides.get(key).is_some_and(|d| !d.trim().is_empty());
+    let mut sorted: Vec<_> = overrides.iter().collect();
+    sorted.sort();
+    for (key, dir) in sorted {
+        // "tvUHD" is the UHD folder for "tv".
+        match key.strip_suffix("UHD").filter(|m| config.queue_routing.media_types.iter().any(|t| t.id == *m)) {
+            Some(media) => push(media, "uhd node override", dir),
+            None => push(key, "node override", dir),
         }
     }
+    // The classifier uses a node's override for the queue ("tvUHD") or the media type ("tv")
+    // before the global folders, so an overridden global folder is never used by this node.
     for m in &config.queue_routing.media_types {
-        push(&m.id, "standard", &m.default_queue_dir);
+        if !overridden(&m.id) {
+            push(&m.id, "standard", &m.default_queue_dir);
+        }
         if let Some(uhd) = &m.uhd_queue_dir {
-            push(&m.id, "uhd", uhd);
+            if !overridden(&format!("{}UHD", m.id)) && !overridden(&m.id) {
+                push(&m.id, "uhd", uhd);
+            }
         }
     }
     out
@@ -234,6 +257,9 @@ pub fn judge_blackhole(
     watch_folder: &str,
     queue_dirs: &[QueueDirInfo],
     fetcher_watch: Option<(&str, Option<bool>)>,
+    // Whether the Arr app sees the hook's marker file in its torrent folder / import folder
+    // (`None` when there's no marker yet or the app couldn't be asked).
+    seen: (Option<bool>, Option<bool>),
 ) -> (Option<bool>, Option<bool>, Vec<String>) {
     let label = app.label();
     let mut notes = Vec::new();
@@ -242,6 +268,16 @@ pub fn judge_blackhole(
 
     let watch_ok = if watch_folder.trim().is_empty() {
         notes.push(format!("{label}'s download client \"{client_name}\" has no import folder (Watch Folder) set."));
+        Some(false)
+    } else if seen.1 == Some(true) {
+        notes.push(format!("{label} imports from {watch_folder}: confirmed, it sees the marker the hook left in one of Conduit's queue folders."));
+        Some(true)
+    } else if seen.1 == Some(false) {
+        let names: Vec<String> = wanted.iter().map(|d| d.dir.clone()).collect();
+        notes.push(format!(
+            "{label} imports from {watch_folder}, but that isn't the folder the script copies {media} downloads into ({}): {label} can't see the marker the hook left there. Point both at the same folder on disk.",
+            if names.is_empty() { "none set".to_string() } else { names.join(" or ") }
+        ));
         Some(false)
     } else if let Some(hit) = wanted.iter().find(|d| folder_name(&d.dir) == folder_name(watch_folder)) {
         notes.push(format!("{label} imports from {watch_folder}, which matches Conduit's {} folder {}.", hit.media_type, hit.dir));
@@ -267,6 +303,12 @@ pub fn judge_blackhole(
                 if enabled == Some(false) {
                     notes.push(format!("Transmission's watch folder is turned off, so it won't pick up the .torrent files {label} saves to {torrent_folder}. Turn on \"watch-dir-enabled\"."));
                     Some(false)
+                } else if seen.0 == Some(true) {
+                    notes.push(format!("{label} saves .torrent files to {torrent_folder}, and Transmission watches it as {dir}: confirmed the same folder (the hook's marker is there)."));
+                    Some(true)
+                } else if seen.0 == Some(false) {
+                    notes.push(format!("{label} saves .torrent files to {torrent_folder}, but Transmission watches {dir}, a different folder: {label} can't see the marker the hook left there. They must be the same folder on disk."));
+                    Some(false)
                 } else if folder_name(dir) == folder_name(torrent_folder) {
                     notes.push(format!("{label} saves .torrent files to {torrent_folder} and Transmission watches {dir}: these look like the same folder."));
                     Some(true)
@@ -282,6 +324,24 @@ pub fn judge_blackhole(
         }
     };
     (torrent_ok, watch_ok, notes)
+}
+
+/// Does the Arr app see a file called `name` in `folder` (its own path for it)? `None` when it
+/// can't be asked.
+async fn arr_sees_file(app: ArrApp, node: &crate::config::ArrNodeConfig, folder: &str, name: &str) -> Option<bool> {
+    let res = crate::api::shared_http_client()
+        .get(format!("{}/filesystem", api_base(app, node)))
+        .query(&[("path", folder), ("includeFiles", "true"), ("allowFoldersWithoutTrailingSlashes", "true")])
+        .header("X-Api-Key", &node.api_key)
+        .send()
+        .await
+        .ok()?;
+    if !res.status().is_success() {
+        return None;
+    }
+    let body: Value = res.json().await.ok()?;
+    let files = body.get("files")?.as_array()?;
+    Some(files.iter().any(|f| f.get("name").and_then(|n| n.as_str()) == Some(name)))
 }
 
 async fn blackhole_checks(config: &AppConfig, node_key: &str, node_name: &str, check: Option<&HookCheckReport>) -> Vec<BlackholeCheck> {
@@ -357,7 +417,20 @@ async fn blackhole_checks(config: &AppConfig, node_key: &str, node_name: &str, c
                 let name = c.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
                 let torrent_folder = field(c, "torrentFolder");
                 let watch_folder = field(c, "watchFolder");
-                let (t_ok, w_ok, notes) = judge_blackhole(app, &name, &torrent_folder, &watch_folder, &queue_dirs, fetcher_watch);
+                let marker = check.and_then(|c| c.marker.as_deref()).filter(|m| m.starts_with(".conduit-mark-"));
+                let seen = match marker {
+                    Some(m) => {
+                        let t = if torrent_folder.trim().is_empty() { None } else { arr_sees_file(app, inst.node, &torrent_folder, m).await };
+                        // Only folders that already existed got a marker.
+                        let marked = check.is_some_and(|c| {
+                            queue_dirs.iter().filter(|q| q.media_type == media_type_for(app)).any(|q| c.dirs.iter().any(|d| d.dir == q.dir && d.exists && d.writable))
+                        });
+                        let w = if watch_folder.trim().is_empty() || !marked { None } else { arr_sees_file(app, inst.node, &watch_folder, m).await };
+                        (t, w)
+                    }
+                    None => (None, None),
+                };
+                let (t_ok, w_ok, notes) = judge_blackhole(app, &name, &torrent_folder, &watch_folder, &queue_dirs, fetcher_watch, seen);
                 out.push(BlackholeCheck {
                     client: name,
                     torrent_folder: Some(torrent_folder).filter(|s| !s.is_empty()),
@@ -397,6 +470,13 @@ pub struct FetcherSetupStatus {
     pub last_check: Option<HookCheckReport>,
     pub last_run: Option<HookRunInfo>,
     pub blackhole: Vec<BlackholeCheck>,
+    /// The command the hook copies with on this fetcher (`cp -alv` means hard links).
+    pub copy_cmd: String,
+    /// True when some queue folders aren't under the same top folder as Transmission's
+    /// downloads (e.g. `/media/queue/…` on a linuxserver container that only has `/downloads`).
+    pub queue_outside_downloads: bool,
+    /// Where queue folders would go inside the download folder's mount, e.g. `/downloads/queue`.
+    pub suggested_queue_root: Option<String>,
 }
 
 fn not_found() -> Response {
@@ -446,6 +526,9 @@ pub async fn get_setup_status(_admin: RequireAdmin, State(state): State<AppState
         last_check: None,
         last_run: None,
         blackhole: Vec::new(),
+        copy_cmd: config.queue_routing.node_post_cmd.get(&key).cloned().filter(|c| !c.trim().is_empty()).unwrap_or_else(|| config.queue_routing.post_cmd.clone()),
+        queue_outside_downloads: false,
+        suggested_queue_root: None,
     };
 
     match state.fetcher_pool.get_client(&key) {
@@ -468,11 +551,97 @@ pub async fn get_setup_status(_admin: RequireAdmin, State(state): State<AppState
         status.suggested_script_path = format!("{}/{HOOK_FILE_NAME}", dir.trim_end_matches('/'));
     }
 
+    if let Some(dl) = status.download_dir.as_deref() {
+        let top = top_folder(dl);
+        if !top.is_empty() {
+            status.queue_outside_downloads = status.queue_dirs.iter().any(|d| top_folder(&d.dir) != top);
+            status.suggested_queue_root = Some(format!("{top}/queue"));
+        }
+    }
+
     let (check, run) = activity_for(&key, &node_cfg.name);
     status.blackhole = blackhole_checks(&config, &key, &node_cfg.name, check.as_ref()).await;
     status.last_check = check;
     status.last_run = run;
     Json(status).into_response()
+}
+
+/// The first folder of a path: `/downloads/complete` → `/downloads`.
+pub fn top_folder(path: &str) -> String {
+    path.trim().trim_start_matches('/').split('/').next().filter(|s| !s.is_empty()).map(|s| format!("/{s}")).unwrap_or_default()
+}
+
+/// Per-fetcher queue folders under `root`, one per media type (and its UHD folder), keeping
+/// each folder's own name: `/downloads/queue` + `/media/queue/tvQueue/` → `/downloads/queue/tvQueue/`.
+pub fn overrides_under(root: &str, config: &AppConfig) -> HashMap<String, String> {
+    let root = root.trim().trim_end_matches('/');
+    let name = |dir: &str| dir.trim().trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
+    let mut out = HashMap::new();
+    for m in &config.queue_routing.media_types {
+        let n = name(&m.default_queue_dir);
+        if !n.is_empty() {
+            out.insert(m.id.clone(), format!("{root}/{n}/"));
+        }
+        if let Some(uhd) = m.uhd_queue_dir.as_deref().map(name).filter(|n| !n.is_empty()) {
+            out.insert(format!("{}UHD", m.id), format!("{root}/{uhd}/"));
+        }
+    }
+    out
+}
+
+// ── POST /api/fetchers/{node}/queue-folders ─────────────────────────────────
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct QueueFoldersRequest {
+    /// Folder (inside the fetcher) to put this fetcher's queue folders in, e.g. `/downloads/queue`.
+    pub root: String,
+    /// Hard-link instead of copying (`cp -alv`). Needs the downloads and the queue on one disk;
+    /// the hook falls back to a plain copy when a link fails.
+    #[serde(default)]
+    pub hardlink: bool,
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/fetchers/{node}/queue-folders",
+    tag = "File Staging",
+    summary = "Put a fetcher's queue folders under one folder",
+    description = "Sets this fetcher's folder overrides so every media type's queue folder sits under `root` (keeping the folder names), and chooses hard links or copies for its hook. Other fetchers are not changed.",
+    params(("node" = String, Path, description = "Fetcher node key or name")),
+    request_body = QueueFoldersRequest,
+    responses(
+        (status = 200, description = "Saved; returns the new folders"),
+        (status = 400, description = "Not a plain absolute folder"),
+        (status = 404, description = "No such fetcher")
+    )
+)]
+pub async fn set_queue_folders(
+    _admin: RequireAdmin,
+    State(config_mgr): State<ConfigManager>,
+    Path(node): Path<String>,
+    Json(req): Json<QueueFoldersRequest>,
+) -> Response {
+    let root = req.root.trim().trim_end_matches('/').to_string();
+    if !script_path_ok(&root) || root.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "Use a full folder path such as /downloads/queue"}))).into_response();
+    }
+    let mut config = (*config_mgr.get().await).clone();
+    let Some(key) = find_node(&config, &node).map(|(k, _)| k.clone()) else { return not_found() };
+    let overrides = overrides_under(&root, &config);
+    if let Some(n) = config.nodes.get_mut(&key) {
+        n.media_dir_overrides = overrides.clone();
+    }
+    if req.hardlink {
+        config.queue_routing.node_post_cmd.insert(key.clone(), "cp -alv".to_string());
+    } else {
+        config.queue_routing.node_post_cmd.remove(&key);
+    }
+    if let Err(e) = config_mgr.update(config).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Couldn't save the settings: {e}")}))).into_response();
+    }
+    let mut folders: Vec<String> = overrides.into_values().collect();
+    folders.sort();
+    Json(json!({"ok": true, "folders": folders, "hardlink": req.hardlink})).into_response()
 }
 
 // ── POST /api/fetchers/{node}/hook ──────────────────────────────────────────
@@ -600,9 +769,9 @@ pub async fn post_hook_check(
         );
     }
     let ok = failed.is_empty();
-    if let Ok(mut map) = ACTIVITY.lock() {
-        let key = activity_key(&report.node);
-        map.entry(key).or_default().check = Some(report);
+    let node = report.node.clone();
+    if let Some(entry) = ACTIVITY.lock().ok().as_mut().and_then(|m| activity_entry(m, &node)) {
+        entry.check = Some(report);
     }
     Json(json!({"ok": ok})).into_response()
 }
@@ -645,11 +814,18 @@ fn request_key(headers: &HeaderMap) -> Option<String> {
     )
 )]
 pub async fn install_hook_script(
-    _auth: RequireSync,
+    auth: RequireSync,
     State(config_mgr): State<ConfigManager>,
     headers: HeaderMap,
     Query(q): Query<HookInstallQuery>,
 ) -> Response {
+    // The script keeps this key on the fetcher's disk: only a limited API token, never a
+    // sign-in session or a token that can change Conduit's settings.
+    let ctx = &auth.0;
+    let limited = ctx.is_api_token && !ctx.is_admin && ctx.scopes.iter().all(|s| ["sync", "sync:write", "fetcher", "torrents:read", "system:read"].contains(&s.as_str()));
+    if !limited {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "Use an API token made for the hook (Settings → Node Media Routing → Make a key), not a sign-in or an admin token."}))).into_response();
+    }
     let Some(key) = request_key(&headers) else {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Call this with an API token (Authorization: Bearer …) so the script can use it."}))).into_response();
     };
@@ -684,28 +860,61 @@ mod tests {
 
     #[test]
     fn matching_blackhole_folders_pass() {
-        let (t, w, notes) = judge_blackhole(ArrApp::Sonarr, "Blackhole", "/queue/watch/", "/queue/tvQueue/", &dirs(), Some(("/watch", Some(true))));
+        let (t, w, notes) = judge_blackhole(ArrApp::Sonarr, "Blackhole", "/queue/watch/", "/queue/tvQueue/", &dirs(), Some(("/watch", Some(true))), (None, None));
         assert_eq!((t, w), (Some(true), Some(true)), "{notes:?}");
     }
 
     #[test]
     fn mismatches_are_explained() {
-        let (t, w, notes) = judge_blackhole(ArrApp::Radarr, "bh", "/downloads/torrents", "/downloads/films", &dirs(), Some(("/watch", Some(true))));
+        let (t, w, notes) = judge_blackhole(ArrApp::Radarr, "bh", "/downloads/torrents", "/downloads/films", &dirs(), Some(("/watch", Some(true))), (None, None));
         assert_eq!((t, w), (Some(false), Some(false)));
         assert!(notes.iter().any(|n| n.contains("/media/queue/movieQueue/")), "{notes:?}");
         assert!(notes.iter().any(|n| n.contains("Transmission watches /watch")), "{notes:?}");
 
-        let (t, _, notes) = judge_blackhole(ArrApp::Sonarr, "bh", "/watch", "/queue/tvQueue", &dirs(), Some(("/watch", Some(false))));
+        let (t, _, notes) = judge_blackhole(ArrApp::Sonarr, "bh", "/watch", "/queue/tvQueue", &dirs(), Some(("/watch", Some(false))), (None, None));
         assert_eq!(t, Some(false));
         assert!(notes.iter().any(|n| n.contains("turned off")));
 
         // Without a hook check Conduit can't see Transmission's watch folder.
-        let (t, _, _) = judge_blackhole(ArrApp::Sonarr, "bh", "/watch", "/queue/tvQueue", &dirs(), None);
+        let (t, _, _) = judge_blackhole(ArrApp::Sonarr, "bh", "/watch", "/queue/tvQueue", &dirs(), None, (None, None));
         assert_eq!(t, None);
 
         // Lidarr with no music queue folder.
-        let (_, w, _) = judge_blackhole(ArrApp::Lidarr, "bh", "/watch", "/queue/musicQueue", &dirs(), None);
+        let (_, w, _) = judge_blackhole(ArrApp::Lidarr, "bh", "/watch", "/queue/musicQueue", &dirs(), None, (None, None));
         assert_eq!(w, Some(false));
+    }
+
+    #[test]
+    fn queue_folders_move_under_a_new_root() {
+        assert_eq!(top_folder("/downloads/complete"), "/downloads");
+        assert_eq!(top_folder("/media/queue/tvQueue/"), "/media");
+        assert_eq!(top_folder(""), "");
+        let config = AppConfig::default();
+        let o = overrides_under("/downloads/queue/", &config);
+        assert_eq!(o.get("tv").map(String::as_str), Some("/downloads/queue/tvQueue/"));
+        assert_eq!(o.get("tvUHD").map(String::as_str), Some("/downloads/queue/tvUHDqueue/"));
+        assert_eq!(o.get("movie").map(String::as_str), Some("/downloads/queue/movieQueue/"));
+
+        // Once a fetcher has them, its folder list (and the self-check) no longer shows the global ones.
+        let mut config = AppConfig::default();
+        let mut node: FetcherNodeConfig = serde_json::from_value(json!({"name": "box", "host": "127.0.0.1"})).unwrap();
+        node.media_dir_overrides = o;
+        config.nodes.insert("box".into(), node);
+        let dirs = queue_dirs_for_node(&config, "box");
+        assert!(!dirs.is_empty() && dirs.iter().all(|d| d.dir.starts_with("/downloads/queue/")), "{dirs:?}");
+        assert!(dirs.iter().any(|d| d.media_type == "tv" && d.dir.ends_with("/tvUHDqueue/")), "{dirs:?}");
+        let (_, w, _) = judge_blackhole(ArrApp::Sonarr, "bh", "/watch", "/data/queue/tvUHDqueue/", &dirs, None, (None, None));
+        assert_eq!(w, Some(true));
+    }
+
+    #[test]
+    fn the_marker_decides_when_folder_names_differ() {
+        // Radarr's /queue/watchRadarr/ is mounted into Transmission as /watch: the same folder.
+        let (t, _, notes) = judge_blackhole(ArrApp::Radarr, "bh", "/queue/watchRadarr/", "/queue/movieQueue/", &dirs(), Some(("/watch", Some(true))), (Some(true), Some(true)));
+        assert_eq!(t, Some(true), "{notes:?}");
+        // Same last name, but Radarr can't see the marker: different folders.
+        let (t, w, _) = judge_blackhole(ArrApp::Radarr, "bh", "/x/watch", "/x/movieQueue", &dirs(), Some(("/watch", Some(true))), (Some(false), Some(false)));
+        assert_eq!((t, w), (Some(false), Some(false)));
     }
 
     #[test]

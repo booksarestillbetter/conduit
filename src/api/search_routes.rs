@@ -19,7 +19,6 @@ const ARR_LOOKUP_LIMIT: usize = 8;
 /// Live upstream calls on every keystroke (debounced client-side) need to fail fast — a slow or
 /// unreachable Sonarr/Radarr must not make the rest of the search hang with it.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(6);
-const LOOKUP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct UniversalSearchQuery {
@@ -253,11 +252,7 @@ async fn lookup_one(
     term: &str,
     kind: ArrKind,
 ) -> Result<Vec<ArrLookupResult>, String> {
-    let client = crate::net::client_builder()
-        .timeout(LOOKUP_TIMEOUT)
-        .connect_timeout(LOOKUP_CONNECT_TIMEOUT)
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::net::pooled(LOOKUP_TIMEOUT);
     let base = node.base_url.trim_end_matches('/');
 
     let res = client

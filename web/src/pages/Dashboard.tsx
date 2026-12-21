@@ -23,8 +23,10 @@ import {
 import { AggregateStats, ArrStats, EventLogRecord, AppConfig, ArrGrabRecord, SystemHealthOverview, EngineStatus } from '../types';
 import { fetchEvents, fetchArrStats, triggerArrSyncNow, fetchUiConfig, fetchPipelineItems, fetchSystemHealth, fetchEngineHealth, fetchBandwidthHistory } from '../services/api';
 import { BandwidthChart, BandwidthDataPoint } from '../components/BandwidthChart';
-import { HealthPanel } from '../components/HealthPanel';
 import { useToast } from '../context/ToastContext';
+
+// The health tab's panel is large and not the first tab: load it when that tab opens.
+const HealthPanel = React.lazy(() => import('../components/HealthPanel').then((m) => ({ default: m.HealthPanel })));
 import type { PendingFetches, PendingState } from '../utils/pendingFetches';
 import { formatBytes, arrAppLabel } from '../utils/format';
 
@@ -425,6 +427,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
       {/* Cluster & Tracker Health Panel */}
       {tab === 'health' && (
+      <React.Suspense fallback={<div className="p-6 text-sm text-slate-500">Loading…</div>}>
       <HealthPanel
         health={health}
         engines={engines}
@@ -434,6 +437,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
           onNavigate(`/fetchers?tracker=${encodeURIComponent(trackerHost)}`);
         }}
       />
+      </React.Suspense>
       )}
 
       {/* Middle Row: Arr Ecosystems & File Sync Queue */}

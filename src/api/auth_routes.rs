@@ -1,6 +1,6 @@
 // src/api/auth_routes.rs
 use crate::auth::{
-    create_jwt, generate_totp_secret, get_otpauth_url, hash_api_token, hash_password,
+    create_jwt, generate_totp_secret, get_otpauth_url, hash_api_token,
     verify_totp_code_at, AppState, ClientIp, CreatePairTokenResponse, MobilePairRequest,
     MobilePairResponse, RateLimiter, RequireAdmin, RequireAuth, WsTicketStore,
 };
@@ -174,7 +174,7 @@ pub async fn complete_setup(
         return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "Username cannot be empty and password must be at least 12 characters"}))));
     }
 
-    let password_hash = hash_password(&payload.admin_password)
+    let password_hash = crate::auth::hash_password_async(&payload.admin_password).await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
 
     let user = db.create_first_admin(payload.admin_username.trim(), &password_hash)
@@ -182,7 +182,7 @@ pub async fn complete_setup(
         .ok_or_else(|| (StatusCode::BAD_REQUEST, Json(json!({"error": "Setup has already been completed"}))))?;
 
     if let Some(node) = payload.initial_node {
-        let mut cfg = config_mgr.get().await;
+        let mut cfg = (*config_mgr.get().await).clone();
         cfg.nodes.insert(node.name.clone(), node);
         let _ = config_mgr.update(cfg).await;
     }
@@ -461,7 +461,7 @@ pub async fn change_password(
         return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "New password must be at least 12 characters long"}))));
     }
 
-    let new_hash = hash_password(&payload.new_password)
+    let new_hash = crate::auth::hash_password_async(&payload.new_password).await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
 
     db.update_user_password(&auth.0.user_id, &new_hash)
@@ -1031,7 +1031,7 @@ pub async fn create_user_admin(
             Json(json!({"error": "Username required and password must be at least 12 characters"})),
         ));
     }
-    let hash = crate::auth::hash_password(&req.password)
+    let hash = crate::auth::hash_password_async(&req.password).await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
     let user = db
         .create_user_with_role(username, &hash, &req.role)

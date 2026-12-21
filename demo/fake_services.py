@@ -84,6 +84,12 @@ def build_nodes():
     for name, gib, state in library.EXTRA_TORRENTS:
         ids["kennel"] += 1
         nodes["kennel"][ids["kennel"]] = make_torrent(ids["kennel"], name, int(gib * library.GiB), state)
+    # DEMO_FILLER=N adds N extra seeding torrents, for measuring Conduit with a big library.
+    for i in range(int(os.environ.get("DEMO_FILLER", "0") or 0)):
+        node = "kennel4k" if i % 4 == 0 else "kennel"
+        ids[node] += 1
+        name = f"Filler.Show.{i // 10:04d}.S{i % 10 + 1:02d}.1080p.WEB-DL.DDP5.1.H.264-DEMO"
+        nodes[node][ids[node]] = make_torrent(ids[node], name, (2 + i % 30) * library.GiB, "seeding")
     return nodes, ids
 
 
@@ -482,8 +488,8 @@ def base_session(node):
 
 # ── Arr data ────────────────────────────────────────────────────────────────────────────────
 
-FILLER_MOVIES = 1342
-FILLER_SERIES = 187
+FILLER_MOVIES = int(os.environ.get("DEMO_FILLER_MOVIES") or 1342)
+FILLER_SERIES = int(os.environ.get("DEMO_FILLER_SERIES") or 187)
 
 
 def images(base, poster):
@@ -528,6 +534,19 @@ def arr_items(app, zone, base):
             out.append({"id": 10_000 + i, "title": f"Library Series {i}", "monitored": rnd.random() < 0.8,
                         "statistics": {"totalEpisodeCount": eps, "episodeFileCount": int(eps * rnd.uniform(0.7, 1)),
                                        "sizeOnDisk": int(eps * rnd.uniform(1.2, 4) * library.GiB)}})
+    # DEMO_BIG_LIBRARY=1 pads every filler entry with the fields a real Arr app sends (images,
+    # alternate titles, ratings, a long overview), so the list is as heavy as a real one.
+    if os.environ.get("DEMO_BIG_LIBRARY"):
+        for x in out[-n:] if n else []:
+            x.update({
+                "overview": "A made-up overview. " * 30, "genres": ["Drama", "Comedy", "Thriller"],
+                "images": [{"coverType": c, "url": f"/MediaCover/{x['id']}/{c}.jpg", "remoteUrl": f"https://image.example/{x['id']}/{c}.jpg"}
+                           for c in ("poster", "fanart", "banner", "clearlogo")],
+                "alternateTitles": [{"sourceType": "tmdb", "title": f"{x['title']} alt {k}", "sourceId": k} for k in range(12)],
+                "ratings": {"imdb": {"votes": 1234, "value": 6.6, "type": "user"}, "tmdb": {"votes": 321, "value": 7.1, "type": "user"}},
+                "tags": [1, 2], "added": "2024-01-01T00:00:00Z", "qualityProfileId": 4, "path": f"/media/x/{x['title']}",
+                "rootFolderPath": "/media/x", "certification": "PG-13", "studio": "Example Studio", "runtime": 104,
+            })
     return out
 
 
