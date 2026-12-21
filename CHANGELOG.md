@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.32.2] - 2026-12-20
+
+### Fixed
+- Fetchers page: scrolling the torrent list could go black ("Maximum update depth exceeded"). The list guesses the height of rows it hasn't drawn; with tall and short rows mixed (new Radarr grabs next to plain seeding torrents) the guess kept flipping and each flip re-drew the list, forever. The guess now builds on every row it has measured, ignores small changes, and keeps the rows you're looking at in place when it does change.
+- Web app: a page that fails to draw no longer leaves a blank black screen. A tab left open across an update reloads itself once to get the new version; any other error shows what failed with a Reload button.
+
+### Changed
+- Tests and changelog use neutral example names and a made-up Plex account id.
+
 ## [0.32.1] - 2026-12-20
 
 ### Fixed

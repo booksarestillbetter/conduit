@@ -55,15 +55,48 @@ export function useWindowedRows<T extends HTMLElement>(
     };
   }, [recompute, scrollRef]);
 
-  // Learn the real row height from what's on screen (skipping the two spacers).
+  // Learn the real row height from the rows that have been drawn. Every height measured so
+  // far counts (by row position), not just the rows on screen now: averaging only the current
+  // screen let the guess flip between a stretch of tall rows and a stretch of short ones, and
+  // each flip moved the window onto the other stretch. That fed back on itself until React
+  // stopped with "Maximum update depth exceeded" and the page went blank.
+  const measured = useRef(new Map<number, number>());
+  const pending = useRef(0);
   useLayoutEffect(() => {
     const box = measureRef.current;
     if (!box) return;
     const rows = Array.from(box.children).filter((c) => !(c as HTMLElement).dataset.spacer) as HTMLElement[];
     if (rows.length === 0) return;
-    const avg = rows.reduce((sum, r) => sum + r.getBoundingClientRect().height, 0) / rows.length;
-    if (avg > 0 && Math.abs(avg - rowHeight) > 1) setRowHeight(avg);
+    const first = Math.min(range.start, count);
+    rows.forEach((r, i) => {
+      const h = r.getBoundingClientRect().height;
+      if (h > 0) measured.current.set(first + i, h);
+    });
+    let sum = 0;
+    let n = 0;
+    for (const [idx, h] of measured.current) {
+      if (idx >= count) continue;
+      sum += h;
+      n += 1;
+    }
+    if (n === 0) return;
+    const avg = sum / n;
+    // Ignore small drift, and apply the change on the next frame rather than inside this
+    // render, so a change can never chain into another synchronous update.
+    if (Math.abs(avg - rowHeight) <= Math.max(2, rowHeight * 0.03)) return;
+    cancelAnimationFrame(pending.current);
+    pending.current = requestAnimationFrame(() => {
+      const el = scrollRef.current;
+      // Keep the rows you are looking at in place: everything above them moves by the change.
+      if (el && first > 0) el.scrollTop += first * (avg - rowHeight);
+      setRowHeight(avg);
+    });
   });
+  useEffect(() => () => cancelAnimationFrame(pending.current), []);
+  // Positions shift when the list changes length (filters, new torrents): forget stale ones.
+  useEffect(() => {
+    for (const idx of measured.current.keys()) if (idx >= count) measured.current.delete(idx);
+  }, [count]);
 
   const start = Math.min(range.start, count);
   const end = Math.min(Math.max(range.end, start), count);
