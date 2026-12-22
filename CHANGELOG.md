@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.2] - 2026-12-21
+
+### Fixed
+- Searching torrents now matches words across the dots, dashes and underscores in release names: "the man" finds `The.Man.with.the.Bag…`. Before, only a single word or the exact dotted spelling found it. This applies to the Torrents list, the search bar and the mobile app (1.1.1).
+
 ## [0.36.1] - 2026-12-21
 
 ### Changed

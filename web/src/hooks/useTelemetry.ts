@@ -480,8 +480,13 @@ export function useTelemetry(
 
     if (search.trim()) {
       const s = search.toLowerCase();
+      // Release names use dots, dashes or underscores between words, so "the man" should find
+      // The.Man.with.the.Bag: compare word by word, the last word as a prefix.
+      const words = (v: string) => v.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+      const needle = ' ' + words(search).join(' ');
       list = list.filter((t) =>
         t.name.toLowerCase().includes(s) ||
+        (needle.length > 1 && (' ' + words(t.name).join(' ') + ' ').includes(needle)) ||
         t.hash_string.toLowerCase().includes(s) ||
         t.download_dir.toLowerCase().includes(s) ||
         t.tracker_stats.some((tr) => tr.host.toLowerCase().includes(s) || tr.announce.toLowerCase().includes(s))

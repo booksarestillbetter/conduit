@@ -72,7 +72,7 @@ class TorrentsProvider extends ChangeNotifier {
       // Search query
       if (_searchQuery.isNotEmpty) {
         final query = _searchQuery.toLowerCase();
-        final nameMatches = t.name.toLowerCase().contains(query);
+        final nameMatches = t.name.toLowerCase().contains(query) || nameMatchesWords(t.name, query);
         final hashMatches = t.hashString?.toLowerCase().contains(query) ?? false;
         final dirMatches = t.downloadDir?.toLowerCase().contains(query) ?? false;
         return nameMatches || hashMatches || dirMatches;
@@ -174,4 +174,14 @@ class TorrentsProvider extends ChangeNotifier {
     _feed.stop();
     super.dispose();
   }
+}
+
+/// Release names put dots, dashes or underscores between words, so "the man" should find
+/// `The.Man.with.the.Bag`: the search's words must appear in order, the last one as a prefix.
+bool nameMatchesWords(String name, String search) {
+  List<String> words(String v) =>
+      v.toLowerCase().split(RegExp(r'[^\p{L}\p{N}]+', unicode: true)).where((w) => w.isNotEmpty).toList();
+  final want = words(search);
+  if (want.isEmpty) return false;
+  return ' ${words(name).join(' ')} '.contains(' ${want.join(' ')}');
 }

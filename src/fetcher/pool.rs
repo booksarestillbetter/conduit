@@ -647,7 +647,7 @@ impl FetcherPool {
             if let Some(data) = cache.get(&node_name) {
                 for t in &data.torrents {
                     if let Some(ref st) = search_lower {
-                        let name_match = t.name.to_lowercase().contains(st);
+                        let name_match = t.name.to_lowercase().contains(st) || name_matches(&t.name, st);
                         let tracker_match = t.tracker_stats.iter().any(|ts| ts.host.to_lowercase().contains(st));
                         let hash_match = t.hash_string.to_lowercase().contains(st);
                         if !name_match && !tracker_match && !hash_match {
@@ -1463,5 +1463,40 @@ mod tests {
         down.store(false, Ordering::SeqCst);
         pool.poll_node(client).await.unwrap();
         assert!(pool.get_system_health().nodes[0].connected);
+    }
+}
+
+/// Release names separate words with dots, dashes or underscores, so "the man" should find
+/// `The.Man.with.the.Bag`: every word of the search must appear in the name, in that order.
+fn search_words(s: &str) -> Vec<String> {
+    s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect()
+}
+
+fn name_matches(name: &str, search: &str) -> bool {
+    let want = search_words(search);
+    if want.is_empty() {
+        return false;
+    }
+    let joined = format!(" {} ", search_words(name).join(" "));
+    let needle = want.join(" ");
+    // Whole words in order, with the last one allowed to be a prefix ("the man with the ba").
+    joined.contains(&format!(" {needle}"))
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::name_matches;
+
+    #[test]
+    fn spaces_match_the_dots_in_release_names() {
+        let name = "The.Man.with.the.Bag.2026.1080p.AMZN.WEB-DL.DDP5.1.Atmos.H.264-FLUX";
+        assert!(name_matches(name, "the man"));
+        assert!(name_matches(name, "Man with the bag"));
+        assert!(name_matches(name, "the man with the ba"));
+        assert!(name_matches(name, "web dl"));
+        assert!(!name_matches(name, "the bag man"));
+        assert!(!name_matches(name, "an with"));
+        assert!(!name_matches(name, "  "));
+        assert!(name_matches("Show_Name-S01E02", "show name s01"));
     }
 }
