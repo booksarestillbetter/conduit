@@ -1,8 +1,10 @@
 import 'package:material_ui/material_ui.dart';
+import 'package:provider/provider.dart';
 import '../../core/constants/app_colors.dart';
 import '../../core/models/media_grab.dart';
 import '../../core/network/api_client.dart';
 import '../../core/utils/formatters.dart';
+import '../../providers/telemetry_provider.dart';
 import 'poster_image.dart';
 
 class MediaDetailBottomSheet extends StatefulWidget {
@@ -27,6 +29,7 @@ class _MediaDetailBottomSheetState extends State<MediaDetailBottomSheet> with Si
   String? _grabbingGuid;
   String? _actionMessage;
   bool _isReSearching = false;
+  bool _isImporting = false;
 
   @override
   void initState() {
@@ -92,6 +95,20 @@ class _MediaDetailBottomSheetState extends State<MediaDetailBottomSheet> with Si
           _grabbingGuid = null;
         });
       }
+    }
+  }
+
+  /// Asks Conduit to import a download it handled, as the item it was grabbed for.
+  Future<void> _handleImport() async {
+    setState(() => _isImporting = true);
+    try {
+      final message = await ApiClient.importGrab(widget.item.id);
+      if (mounted) setState(() => _actionMessage = message);
+      widget.onRefresh?.call();
+    } catch (e) {
+      if (mounted) setState(() => _actionMessage = e.toString().replaceFirst('Exception: ', ''));
+    } finally {
+      if (mounted) setState(() => _isImporting = false);
     }
   }
 
@@ -333,6 +350,30 @@ class _MediaDetailBottomSheetState extends State<MediaDetailBottomSheet> with Si
         const SizedBox(height: 20),
 
         // Action Buttons
+        if (widget.item.status == 'staged' &&
+            (widget.item.downloadId ?? '').length == 40 &&
+            context.select<TelemetryProvider, bool>((t) => t.overview?.attention?.canFix ?? false)) ...[
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              onPressed: _isImporting ? null : _handleImport,
+              icon: _isImporting
+                  ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Icon(Icons.inventory_2_outlined, size: 18),
+              label: Text(_isImporting ? 'Importing...' : 'Import it'),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: ConduitColors.card,
+                foregroundColor: ConduitColors.successLight,
+                side: const BorderSide(color: ConduitColors.successLight),
+              ),
+            ),
+          ),
+          const Padding(
+            padding: EdgeInsets.only(top: 4, bottom: 10),
+            child: Text('For when the Arr app couldn\'t match the files itself. A real rejection is never forced.',
+                style: TextStyle(color: ConduitColors.textMuted, fontSize: 11)),
+          ),
+        ],
         Row(
           children: [
             Expanded(

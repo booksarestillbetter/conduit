@@ -5,7 +5,9 @@ import '../../core/models/overview.dart';
 import '../../core/utils/formatters.dart';
 import '../../providers/telemetry_provider.dart';
 import '../widgets/bandwidth_chart.dart';
+import '../widgets/notice_bell.dart';
 import '../widgets/turtle_mode_button.dart';
+import 'notices_screen.dart';
 import 'nodes_screen.dart';
 
 /// The first screen: how the whole platform is doing at a glance.
@@ -34,7 +36,7 @@ class HealthScreen extends StatelessWidget {
             _LivePill(connected: telemetry.isConnected),
           ],
         ),
-        actions: const [TurtleModeButton(), SizedBox(width: 8)],
+        actions: const [NoticeBell(), TurtleModeButton(), SizedBox(width: 8)],
       ),
       body: RefreshIndicator(
         color: ConduitColors.brandLight,
@@ -67,6 +69,16 @@ class HealthScreen extends StatelessWidget {
                       icon: Icons.speed,
                       title: 'Turtle mode is on',
                       subtitle: 'Every fetcher is using its slower speed limits. Tap 🐢 to turn it off.',
+                    ),
+                  if ((o.attention?.open ?? 0) > 0)
+                    GestureDetector(
+                      onTap: () => NoticesScreen.open(context),
+                      child: _Banner(
+                        color: ConduitColors.warning,
+                        icon: Icons.notifications_active_outlined,
+                        title: o.attention!.open == 1 ? '1 thing needs you' : '${o.attention!.open} things need you',
+                        subtitle: 'A download no app recognises, an import that was refused, or something that\'s down. Tap to see.',
+                      ),
                     ),
                   _StatusBanner(o: o),
                   const SizedBox(height: 12),

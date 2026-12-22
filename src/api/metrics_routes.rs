@@ -504,6 +504,19 @@ pub struct PlatformOverview {
     pub engines_total: usize,
     /// Engines that are not running normally (degraded or crashed).
     pub engine_problems: Vec<OverviewEngine>,
+    /// What needs attention behind the bell. Only for those who can see the bell (operators
+    /// and admins).
+    pub attention: Option<OverviewAttention>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct OverviewAttention {
+    /// Open problems.
+    pub open: usize,
+    /// Open problems nobody has looked at yet.
+    pub unread: usize,
+    /// Whether this sign-in may pick what a download is, add titles and retry imports (admins).
+    pub can_fix: bool,
 }
 
 #[utoipa::path(
@@ -516,7 +529,7 @@ pub struct PlatformOverview {
         (status = 200, description = "Platform health snapshot", body = PlatformOverview)
     )
 )]
-pub async fn get_overview(_auth: RequireRead, State(state): State<AppState>) -> Result<Json<PlatformOverview>, StatusCode> {
+pub async fn get_overview(auth: RequireRead, State(state): State<AppState>) -> Result<Json<PlatformOverview>, StatusCode> {
     use fetcher_core::models::TorrentStatus as S;
 
     let stats = state.fetcher_pool.get_aggregate_stats();
@@ -603,5 +616,9 @@ pub async fn get_overview(_auth: RequireRead, State(state): State<AppState>) -> 
         circuit_breakers,
         engines_total: engines.len(),
         engine_problems,
+        attention: auth.0.has_any_scope(&["torrents:write", "fetcher"]).then(|| {
+            let open = state.db.notices_open().unwrap_or_default();
+            OverviewAttention { open: open.len(), unread: open.iter().filter(|n| !n.read).count(), can_fix: auth.0.is_admin }
+        }),
     }))
 }

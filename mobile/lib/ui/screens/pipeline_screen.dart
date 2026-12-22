@@ -6,7 +6,9 @@ import '../../core/models/zone.dart';
 import '../../core/utils/formatters.dart';
 import '../../providers/nodes_provider.dart';
 import '../widgets/media_detail_bottom_sheet.dart';
+import '../widgets/notice_bell.dart';
 import '../widgets/poster_image.dart';
+import 'notices_screen.dart';
 
 class PipelineScreen extends StatefulWidget {
   const PipelineScreen({super.key});
@@ -16,7 +18,7 @@ class PipelineScreen extends StatefulWidget {
 }
 
 class _PipelineScreenState extends State<PipelineScreen> {
-  int _selectedView = 0; // 0: Active Pipeline, 1: Ghost Archive
+  int _selectedView = 0; // 0: Active Pipeline, 1: Ghost Archive, 2: Needs attention
   String _archiveFilter = 'all'; // all, imported, fetched, replaced, deleted
   final TextEditingController _searchController = TextEditingController();
 
@@ -73,11 +75,12 @@ class _PipelineScreenState extends State<PipelineScreen> {
       appBar: AppBar(
         title: Row(
           children: [
-            Text(_selectedView == 0 ? '🐾' : '👻', style: const TextStyle(fontSize: 18)),
+            Text(const ['🐾', '👻', '🔔'][_selectedView], style: const TextStyle(fontSize: 18)),
             const SizedBox(width: 8),
-            Text(_selectedView == 0 ? 'Living Pipeline' : 'Ghost Archive'),
+            Text(const ['Living Pipeline', 'Ghost Archive', 'Needs Attention'][_selectedView]),
           ],
         ),
+        actions: const [NoticeBell()],
         bottom: PreferredSize(
           preferredSize: const Size.fromHeight(56),
           child: Padding(
@@ -88,7 +91,8 @@ class _PipelineScreenState extends State<PipelineScreen> {
                   child: SegmentedButton<int>(
                     segments: const [
                       ButtonSegment(value: 0, label: Text('Pipeline', style: TextStyle(fontSize: 12))),
-                      ButtonSegment(value: 1, label: Text('Ghost Archive', style: TextStyle(fontSize: 12))),
+                      ButtonSegment(value: 1, label: Text('Archive', style: TextStyle(fontSize: 12))),
+                      ButtonSegment(value: 2, label: Text('Attention', style: TextStyle(fontSize: 12))),
                     ],
                     selected: {_selectedView},
                     onSelectionChanged: (val) {
@@ -138,7 +142,9 @@ class _PipelineScreenState extends State<PipelineScreen> {
           ),
         ),
       ),
-      body: Column(
+      body: _selectedView == 2
+          ? NoticesView(zone: activeZone, downloadsOnly: true)
+          : Column(
         children: [
           // Filter / Search bar
           Padding(

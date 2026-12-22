@@ -1,3 +1,20 @@
+/// The bell's count. The server leaves it out for accounts that can't see the bell.
+class OverviewAttention {
+  final int open;
+  final int unread;
+
+  /// Whether this account may pick what a download is, add titles and retry imports.
+  final bool canFix;
+
+  const OverviewAttention({this.open = 0, this.unread = 0, this.canFix = false});
+
+  factory OverviewAttention.fromJson(Map<String, dynamic> j) => OverviewAttention(
+        open: (j['open'] as num?)?.toInt() ?? 0,
+        unread: (j['unread'] as num?)?.toInt() ?? 0,
+        canFix: j['can_fix'] == true,
+      );
+}
+
 /// The server's small health snapshot (`GET /api/system/overview`).
 class OverviewCounts {
   final int total, downloading, seeding, active, idle, queued, checking, paused, errors;
@@ -122,6 +139,7 @@ class PlatformOverview {
   final List<OverviewBreaker> circuitBreakers;
   final int enginesTotal;
   final List<OverviewEngine> engineProblems;
+  final OverviewAttention? attention;
 
   const PlatformOverview({
     this.overallStatus = 'unknown',
@@ -136,6 +154,7 @@ class PlatformOverview {
     this.circuitBreakers = const [],
     this.enginesTotal = 0,
     this.engineProblems = const [],
+    this.attention,
   });
 
   int get onlineNodes => nodes.where((n) => n.connected).length;
@@ -156,6 +175,7 @@ class PlatformOverview {
       circuitBreakers: list('circuit_breakers', OverviewBreaker.fromJson),
       enginesTotal: (j['engines_total'] as num?)?.toInt() ?? 0,
       engineProblems: list('engine_problems', OverviewEngine.fromJson),
+      attention: j['attention'] is Map<String, dynamic> ? OverviewAttention.fromJson(j['attention']) : null,
     );
   }
 }

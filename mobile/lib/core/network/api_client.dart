@@ -12,6 +12,7 @@ import '../models/peer.dart';
 import '../models/overview.dart';
 import '../models/search_result.dart';
 import '../models/cluster_stats.dart';
+import '../models/notice.dart';
 
 class ReleaseCandidate {
   final String guid;
@@ -579,4 +580,116 @@ class ApiClient {
     }
     return UniversalSearchResult.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
   }
+
+  // --- Notices (the bell) and saying what a download is ---
+
+  /// The error text in a failed response, or a plain fallback.
+  static String _errorText(http.Response r, String fallback) {
+    try {
+      final e = jsonDecode(r.body);
+      if (e is Map) {
+        final text = e['error'] ?? e['message'];
+        if (text != null && text.toString().isNotEmpty && text != 'Forbidden') return text.toString();
+        if (r.statusCode == 403) return 'Your account isn\'t allowed to do that.';
+      }
+    } catch (_) {}
+    return '$fallback (${r.statusCode})';
+  }
+
+  static Future<Uri> _uri(String path, [Map<String, String>? query]) async {
+    final baseUrl = await SessionManager.getServerUrl();
+    if (baseUrl == null) throw Exception('No server configured');
+    return Uri.parse('$baseUrl$path').replace(queryParameters: query);
+  }
+
+  /// Runs an action that answers `{success, message}`. Returns the message; throws with the
+  /// reason when it didn't work.
+  static Future<String> _action(String path, {Object? body, Duration timeout = _timeout}) async {
+    final response = await _http
+        .post(await _uri(path), headers: await _getHeaders(), body: body == null ? null : jsonEncode(body))
+        .timeout(timeout);
+    if (response.statusCode != 200) throw Exception(_errorText(response, 'That didn\'t work'));
+    final data = jsonDecode(response.body);
+    final message = data is Map ? (data['message']?.toString() ?? 'Done') : 'Done';
+    if (data is Map && data['success'] == false) throw Exception(message);
+    return message;
+  }
+
+  /// What needs attention, and what happened.
+  static Future<NoticeList> getNotices() async {
+    final response = await _http.get(await _uri('/api/notices'), headers: await _getHeaders()).timeout(_timeout);
+    if (response.statusCode != 200) throw Exception(_errorText(response, 'Couldn\'t load notifications'));
+    return NoticeList.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+  }
+
+  static Future<void> markNoticesRead() async {
+    await _http.post(await _uri('/api/notices/read'), headers: await _getHeaders()).timeout(_timeout);
+  }
+
+  static Future<String> dismissNotice(int id) => _action('/api/notices/$id/dismiss');
+
+  static Future<String> retryNoticeImport(int id) => _action('/api/notices/$id/import', timeout: const Duration(seconds: 60));
+
+  /// Says which movie or episodes a download or file is. With [addCatalogId], the title is
+  /// added to the library first, without a search.
+  static Future<String> matchNotice(
+    int id, {
+    required String app,
+    String? zoneId,
+    int? libraryId,
+    int? addCatalogId,
+    int? qualityProfileId,
+    String? rootFolder,
+    int? season,
+    List<int> episodes = const [],
+  }) =>
+      _action(
+        '/api/notices/$id/match',
+        body: {
+          'app': app,
+          'zone_id': zoneId,
+          if (addCatalogId != null)
+            'add': {'catalog_id': addCatalogId, 'quality_profile_id': qualityProfileId ?? 0, 'root_folder': rootFolder ?? ''}
+          else
+            'id': libraryId ?? 0,
+          'season': season,
+          'episodes': episodes,
+        },
+        timeout: const Duration(seconds: 60),
+      );
+
+  /// Titles in an instance's library.
+  static Future<List<LibraryItem>> searchArrLibrary(String app, String? zoneId, String query) async {
+    final response = await _http
+        .get(await _uri('/api/dlclient/library', {'app': app, 'zone': zoneId ?? '', 'q': query}), headers: await _getHeaders())
+        .timeout(const Duration(seconds: 30));
+    if (response.statusCode != 200) throw Exception(_errorText(response, 'Couldn\'t search the library'));
+    final data = jsonDecode(response.body);
+    return data is List ? data.whereType<Map<String, dynamic>>().map(LibraryItem.fromJson).toList() : [];
+  }
+
+  /// Titles an instance could add, and its quality profiles and library folders.
+  static Future<Catalog> searchArrCatalog(String app, String? zoneId, String query) async {
+    final response = await _http
+        .get(await _uri('/api/dlclient/catalog', {'app': app, 'zone': zoneId ?? '', 'q': query}), headers: await _getHeaders())
+        .timeout(const Duration(seconds: 30));
+    if (response.statusCode != 200) throw Exception(_errorText(response, 'Couldn\'t search for new titles'));
+    return Catalog.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+  }
+
+  /// The Radarr and Sonarr instances Conduit downloads for.
+  static Future<List<PickTarget>> getPickTargets() async {
+    final response = await _http.get(await _uri('/api/dlclient/instances'), headers: await _getHeaders()).timeout(_timeout);
+    if (response.statusCode != 200) return [];
+    final data = jsonDecode(response.body);
+    if (data is! List) return [];
+    return data
+        .whereType<Map<String, dynamic>>()
+        .where((i) => (i['app'] == 'radarr' || i['app'] == 'sonarr') && i['config'] is Map && i['config']['arr_client_id'] != null)
+        .map((i) => PickTarget(i['app'].toString(), i['zone_id']?.toString(), i['name']?.toString() ?? i['app'].toString()))
+        .toList();
+  }
+
+  /// Imports a download Conduit handled as the item it was grabbed for.
+  static Future<String> importGrab(String grabId) => _action('/api/arr/pipeline/${Uri.encodeComponent(grabId)}/import', timeout: const Duration(seconds: 60));
 }

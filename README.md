@@ -99,7 +99,8 @@ go to Mattermost, Discord, Pushover or any webhook, once.
 
 ### 📱 Web and mobile
 The web app updates live over one WebSocket. The Flutter mobile app ([`mobile/`](mobile/README.md)) pairs by QR code
-and shows health at a glance, torrents, the pipeline and search.
+and shows health at a glance, torrents, the pipeline, search and the bell, where you can say what a download is (and
+add the title) from your phone.
 
 ### 🔒 Secure by default
 Users with roles (admin, operator, requester, viewer) and SSO through OIDC, two-factor sign-in, Argon2id

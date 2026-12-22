@@ -9,6 +9,7 @@ import '../../providers/nodes_provider.dart';
 import '../widgets/torrent_card.dart';
 import '../widgets/turtle_mode_button.dart';
 import 'torrent_detail_screen.dart';
+import '../widgets/notice_bell.dart';
 
 class DashboardScreen extends StatefulWidget {
   const DashboardScreen({super.key});
@@ -42,6 +43,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       appBar: AppBar(
         title: const Text('Torrents', style: TextStyle(fontWeight: FontWeight.w800)),
         actions: [
+          const NoticeBell(),
           if (zones.isNotEmpty)
             PopupMenuButton<String?>(
               initialValue: activeZone,

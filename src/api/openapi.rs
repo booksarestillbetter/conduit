@@ -255,6 +255,7 @@ use utoipa::OpenApi;
             super::metrics_routes::OverviewNode,
             super::metrics_routes::OverviewTracker,
             super::metrics_routes::OverviewEngine,
+            super::metrics_routes::OverviewAttention,
             crate::engines::registry::EngineState,
             crate::config::AppConfig,
             crate::config::SystemConfig,

@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.1] - 2026-12-21
+
+### Changed
+- Android release builds of the mobile app are signed with your own key when `mobile/android/key.properties` exists, so every build can upgrade the app in place; without it they use the debug key as before. The mobile README explains how to make the key.
+
+## [0.36.0] - 2026-12-21
+
+### Added
+- The mobile app (1.1.0) has the bell: a count on the Health, Torrents and Pipeline screens, a card on Health when something needs you, and a Notifications screen with what needs attention and the history. **Pick what it is** works from the phone, including adding a title that isn't in Radarr or Sonarr yet, and so do **Try importing again**, **Open its queue** and **Dismiss**.
+- Mobile: the Pipeline has a **Needs attention** view, and a download Conduit handled can be imported from its details.
+- `GET /api/system/overview` includes the bell's count (`attention`: open, unread, and whether the account may fix things) for operators and admins, so the app shows it without another request.
+
 ## [0.35.2] - 2026-12-21
 
 ### Changed

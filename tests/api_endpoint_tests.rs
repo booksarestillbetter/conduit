@@ -1112,6 +1112,14 @@ async fn overview_needs_a_session_and_is_small() {
     }
     // No torrent list: the point of this endpoint is to stay small.
     assert!(body.get("torrents").is_none());
+    // The bell's count, for those who can see the bell.
+    assert_eq!(body["attention"], json!({"open": 0, "unread": 0, "can_fix": true}), "{body}");
+
+    let resp = send_request(&ctx.router, Method::POST, "/api/auth/tokens", Some(&ctx.admin_token), Some(json!({"name": "viewer", "scopes": ["torrents:read"]}))).await;
+    let viewer = response_json(resp).await["raw_token"].as_str().unwrap().to_string();
+    let resp = send_request(&ctx.router, Method::GET, "/api/system/overview", Some(&viewer), None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(response_json(resp).await["attention"].is_null());
 }
 
 #[tokio::test]
