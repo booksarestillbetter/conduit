@@ -16,6 +16,8 @@
 	<string>Conduit</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Conduit uses the camera to scan QR codes for quick pairing with your Conduit server.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Conduit uses Face ID to unlock the app when you turn that on.</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

@@ -667,6 +667,9 @@ export interface AppConfig {
     auto_trigger_media_replacer: boolean;
   };
   tracker_circuit_breaker?: TrackerCircuitBreakerConfig;
+  grab_watch?: GrabWatchConfig;
+  quality_watch?: QualityWatchConfig;
+  weekly_summary?: WeeklySummaryConfig;
   zones?: ZoneConfig[];
   influx: InfluxConfig;
   ip_asn: IpAsnConfig;
@@ -762,7 +765,7 @@ export interface IpAsnConfig {
 
 /** The fixed set of event categories a NotificationTarget may subscribe to. An empty
  * `categories` array on a target means "every category". */
-export const NOTIFICATION_CATEGORIES = ['grab', 'download', 'replacement', 'health', 'error', 'autopurge', 'sync', 'scrobble'] as const;
+export const NOTIFICATION_CATEGORIES = ['grab', 'download', 'replacement', 'health', 'error', 'autopurge', 'sync', 'scrobble', 'summary'] as const;
 export type NotificationCategory = typeof NOTIFICATION_CATEGORIES[number];
 
 export interface MattermostChannelConfig {
@@ -1047,6 +1050,109 @@ export interface WatchFolder {
   path: string;
   zone: string | null;
   app: string | null;
+}
+
+/** How long each step of a grab may take before the bell says it stopped there. */
+export interface GrabWatchConfig {
+  enabled: boolean;
+  start_mins: number;
+  stalled_hours: number;
+  gone_mins: number;
+  replace_hours: number;
+  had_mins: number;
+  copy_mins: number;
+  import_hours: number;
+  plex_hours: number;
+}
+
+export interface QualityWatchConfig {
+  enabled: boolean;
+  uhd_in_regular: boolean;
+  odd_profile: boolean;
+  /** Times bigger than usual; 0 is off. */
+  size_factor: number;
+}
+
+export interface WeeklySummaryConfig {
+  enabled: boolean;
+  /** 0 is Monday. */
+  weekday: number;
+  hour: number;
+}
+
+export interface WeeklySummary {
+  from: string;
+  to: string;
+  added: { instance: string; what: string; count: number; titles: string[]; failed: number; no_answer: boolean }[];
+  replaced: number;
+  problems: number;
+  still_open: number;
+  indexers: { name: string; grabbed: number; failed: number }[];
+  downloaded_bytes: number;
+  uploaded_bytes: number;
+  downloaded_before: number;
+  uploaded_before: number;
+  disks: { node: string; free_bytes: number; used_more_bytes: number | null; full_in_days: number | null }[];
+}
+
+export interface TitleStep {
+  step: 'grabbed' | 'fetcher' | 'downloaded' | 'queued' | 'imported' | 'plex';
+  done: boolean;
+  at: string | null;
+}
+
+export interface TitleDownload {
+  download_id: string | null;
+  release: string;
+  what: string;
+  quality: string | null;
+  size_bytes: number | null;
+  indexer: string | null;
+  active: boolean;
+  replaced_at: string | null;
+  steps: TitleStep[];
+  torrent: { compound_id: string; node: string; percent_done: number } | null;
+}
+
+export interface TitleEpisode {
+  season: number;
+  episode: number;
+  title: string;
+  air_date: string | null;
+  aired: boolean;
+  monitored: boolean;
+  has_file: boolean;
+  in_plex: boolean;
+}
+
+export interface TitleCopy {
+  app: string;
+  zone_id: string | null;
+  instance: string;
+  answered: boolean;
+  in_library: boolean;
+  has_file: boolean;
+  monitored: boolean;
+  quality: string | null;
+  quality_profile: string | null;
+  size_bytes: number;
+  open_url: string | null;
+  plex: 'yes' | 'no' | 'partly' | 'unknown' | 'none';
+  episodes: TitleEpisode[];
+  downloads: TitleDownload[];
+  older_downloads: number;
+}
+
+export interface TitlePage {
+  kind: 'movie' | 'series';
+  title: string;
+  year: number | null;
+  overview: string | null;
+  poster_url: string | null;
+  tmdb_id: number | null;
+  tvdb_id: number | null;
+  requests: { by: string; status: string; at: string }[];
+  copies: TitleCopy[];
 }
 
 export interface IntakeConfig {

@@ -5,10 +5,11 @@
 // a license/account. Format: tab-separated `range_start range_end AS_number country_code
 // AS_description`, one row per allocated range (IPv4 and IPv6 combined in one file).
 //
-// The whole database (~717K rows) is parsed once into two sorted-by-range-start in-memory
-// vectors (IPv4/IPv6 kept separate to avoid needing a shared 128-bit address space with
-// collision handling) and looked up via binary search — cheap enough to run per-peer on every
-// torrent-detail request rather than needing its own cache layer on top.
+// The whole database (~717K rows) is parsed once into compact sorted-by-range-start arrays
+// (IPv4 and IPv6 kept separate, with IPv6 stored in parallel arrays to avoid 16-byte struct
+// alignment padding and AS names/countries stored in flat contiguous string arenas to avoid
+// ~84K separate heap allocations) and looked up via binary search — cheap enough to run
+// per-peer on every torrent-detail request rather than needing its own cache layer on top.
 use serde::Serialize;
 use std::io::Read as _;
 use std::net::IpAddr;
@@ -24,51 +25,94 @@ pub struct AsnInfo {
     pub as_name: String,
 }
 
-/// One address range. AS names and countries are shared through `AsnDb::names` and
-/// `AsnDb::countries` (each stored once, not once per range: ~700k ranges share ~84k names and
-/// ~250 country values).
+/// Shared metadata per address range. AS names and countries are interned into `AsnDb::names`
+/// and `AsnDb::countries` (each stored once, not once per range: ~700k ranges share ~84k names
+/// and ~250 country values).
 #[derive(Debug, Clone, Copy)]
-struct Range<T> {
-    start: T,
-    end: T,
+struct RangeMeta {
     asn: u32,
     name: u32,
     country: u16,
 }
 
-#[derive(Debug, Default)]
-pub struct AsnDb {
-    v4: Vec<Range<u32>>,
-    v6: Vec<Range<u128>>,
-    names: Vec<Box<str>>,
-    countries: Vec<Box<str>>,
+#[derive(Debug, Clone, Copy)]
+struct RangeV4 {
+    start: u32,
+    end: u32,
+    meta: RangeMeta,
 }
 
-/// Index of `value` in `table`, adding it the first time it's seen.
-fn intern(table: &mut Vec<Box<str>>, ids: &mut std::collections::HashMap<Box<str>, u32>, value: &str) -> u32 {
-    if let Some(&id) = ids.get(value) {
-        return id;
+/// Contiguous string storage with `u32` byte offsets — replaces `Vec<Box<str>>` to avoid tens
+/// of thousands of individual heap allocations and allocator headers.
+#[derive(Debug, Default)]
+struct StringArena {
+    buf: String,
+    /// Byte start offsets; when non-empty, length is `count + 1` with sentinel `buf.len()` at end.
+    offsets: Vec<u32>,
+}
+
+impl StringArena {
+    fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
     }
-    let id = table.len() as u32;
-    table.push(value.into());
-    ids.insert(value.into(), id);
-    id
+
+    fn push(&mut self, s: &str) -> Option<u32> {
+        if self.offsets.is_empty() {
+            self.offsets.push(0);
+        }
+        let id = u32::try_from(self.len()).ok()?;
+        let new_end = u32::try_from(self.buf.len().checked_add(s.len())?).ok()?;
+        self.buf.push_str(s);
+        self.offsets.push(new_end);
+        Some(id)
+    }
+
+    fn get(&self, idx: usize) -> Option<&str> {
+        let start = *self.offsets.get(idx)? as usize;
+        let end = *self.offsets.get(idx + 1)? as usize;
+        self.buf.get(start..end)
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.buf.shrink_to_fit();
+        self.offsets.shrink_to_fit();
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct AsnDb {
+    v4: Vec<RangeV4>,
+    v6_starts: Vec<u128>,
+    v6_ends: Vec<u128>,
+    v6_meta: Vec<RangeMeta>,
+    names: StringArena,
+    countries: StringArena,
+}
+
+/// Index of `value` in `arena`, adding it the first time it's seen.
+fn intern(arena: &mut StringArena, ids: &mut std::collections::HashMap<String, u32>, value: &str) -> Option<u32> {
+    if let Some(&id) = ids.get(value) {
+        return Some(id);
+    }
+    let id = arena.push(value)?;
+    ids.insert(value.to_owned(), id);
+    Some(id)
 }
 
 impl AsnDb {
     pub fn len(&self) -> usize {
-        self.v4.len() + self.v6.len()
+        self.v4.len() + self.v6_starts.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.v4.is_empty() && self.v6.is_empty()
+        self.v4.is_empty() && self.v6_starts.is_empty()
     }
 
-    fn info<T>(&self, r: &Range<T>) -> AsnInfo {
+    fn info(&self, meta: RangeMeta) -> AsnInfo {
         AsnInfo {
-            country_code: self.countries.get(r.country as usize).map(|c| c.to_string()).unwrap_or_default(),
-            asn: r.asn,
-            as_name: self.names.get(r.name as usize).map(|n| n.to_string()).unwrap_or_default(),
+            country_code: self.countries.get(meta.country as usize).unwrap_or_default().to_owned(),
+            asn: meta.asn,
+            as_name: self.names.get(meta.name as usize).unwrap_or_default().to_owned(),
         }
     }
 
@@ -86,13 +130,18 @@ impl AsnDb {
                 let target = u32::from(v4);
                 let idx = self.v4.partition_point(|r| r.start <= target);
                 let r = self.v4[idx.saturating_sub(LOOK_BACK)..idx].iter().rev().find(|r| target <= r.end)?;
-                Some(self.info(r))
+                Some(self.info(r.meta))
             }
             IpAddr::V6(v6) => {
                 let target = u128::from(v6);
-                let idx = self.v6.partition_point(|r| r.start <= target);
-                let r = self.v6[idx.saturating_sub(LOOK_BACK)..idx].iter().rev().find(|r| target <= r.end)?;
-                Some(self.info(r))
+                let idx = self.v6_starts.partition_point(|&s| s <= target);
+                let lo = idx.saturating_sub(LOOK_BACK);
+                for i in (lo..idx).rev() {
+                    if target <= self.v6_ends[i] {
+                        return Some(self.info(self.v6_meta[i]));
+                    }
+                }
+                None
             }
         }
     }
@@ -110,8 +159,9 @@ pub fn parse_tsv_gz(bytes: &[u8]) -> anyhow::Result<AsnDb> {
     let mut reader = std::io::BufReader::new(decoder.take(MAX_UNPACKED + 1));
 
     let mut db = AsnDb::default();
-    let mut name_ids: std::collections::HashMap<Box<str>, u32> = std::collections::HashMap::new();
-    let mut country_ids: std::collections::HashMap<Box<str>, u32> = std::collections::HashMap::new();
+    let mut v6_tmp: Vec<(u128, u128, RangeMeta)> = Vec::new();
+    let mut name_ids: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    let mut country_ids: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     let mut line = String::new();
     let mut total: u64 = 0;
 
@@ -139,20 +189,37 @@ pub fn parse_tsv_gz(bytes: &[u8]) -> anyhow::Result<AsnDb> {
         let (Ok(start_ip), Ok(end_ip)) = (start_s.parse::<IpAddr>(), end_s.parse::<IpAddr>()) else {
             continue;
         };
-        let name = intern(&mut db.names, &mut name_ids, name);
-        let Ok(country) = u16::try_from(intern(&mut db.countries, &mut country_ids, country)) else { continue };
+        let Some(name) = intern(&mut db.names, &mut name_ids, name) else { continue };
+        let Some(country_u32) = intern(&mut db.countries, &mut country_ids, country) else { continue };
+        let Ok(country) = u16::try_from(country_u32) else { continue };
+        let meta = RangeMeta { asn, name, country };
 
         match (start_ip, end_ip) {
-            (IpAddr::V4(s), IpAddr::V4(e)) => db.v4.push(Range { start: u32::from(s), end: u32::from(e), asn, name, country }),
-            (IpAddr::V6(s), IpAddr::V6(e)) => db.v6.push(Range { start: u128::from(s), end: u128::from(e), asn, name, country }),
+            (IpAddr::V4(s), IpAddr::V4(e)) => db.v4.push(RangeV4 { start: u32::from(s), end: u32::from(e), meta }),
+            (IpAddr::V6(s), IpAddr::V6(e)) => v6_tmp.push((u128::from(s), u128::from(e), meta)),
             _ => {}
         }
     }
 
-    db.v4.sort_by_key(|r| r.start);
-    db.v6.sort_by_key(|r| r.start);
+    drop(name_ids);
+    drop(country_ids);
+
+    db.v4.sort_unstable_by_key(|r| r.start);
+    v6_tmp.sort_unstable_by_key(|r| r.0);
+
+    db.v6_starts = Vec::with_capacity(v6_tmp.len());
+    db.v6_ends = Vec::with_capacity(v6_tmp.len());
+    db.v6_meta = Vec::with_capacity(v6_tmp.len());
+    for (s, e, meta) in v6_tmp {
+        db.v6_starts.push(s);
+        db.v6_ends.push(e);
+        db.v6_meta.push(meta);
+    }
+
     db.v4.shrink_to_fit();
-    db.v6.shrink_to_fit();
+    db.v6_starts.shrink_to_fit();
+    db.v6_ends.shrink_to_fit();
+    db.v6_meta.shrink_to_fit();
     db.names.shrink_to_fit();
     db.countries.shrink_to_fit();
     Ok(db)
@@ -196,6 +263,27 @@ mod tests {
         let v6 = db.lookup("2001:db8::10".parse().unwrap()).unwrap();
         assert_eq!((v6.country_code.as_str(), v6.as_name.as_str()), ("Unknown", "EXAMPLE-V6"));
         assert_eq!(db.lookup("::ffff:1.0.0.7".parse().unwrap()).unwrap().asn, 13335);
+    }
+
+    #[test]
+    fn handles_empty_db_and_nested_v4_v6_ranges() {
+        let empty = AsnDb::default();
+        assert!(empty.is_empty());
+        assert!(empty.lookup("1.1.1.1".parse().unwrap()).is_none());
+        assert!(empty.lookup("2001:db8::1".parse().unwrap()).is_none());
+
+        let db = parse_tsv_gz(&gz(
+            "10.0.0.0\t10.0.255.255\t100\tUS\tOUTER-V4\n\
+             10.0.1.0\t10.0.1.255\t101\tCA\tINNER-V4\n\
+             2001:db8::\t2001:db8:ffff::\t200\tDE\tOUTER-V6\n\
+             2001:db8:1::\t2001:db8:1::ffff\t201\tFR\tINNER-V6\n",
+        ))
+        .unwrap();
+
+        assert_eq!(db.lookup("10.0.1.42".parse().unwrap()).unwrap().as_name, "INNER-V4");
+        assert_eq!(db.lookup("10.0.2.42".parse().unwrap()).unwrap().as_name, "OUTER-V4");
+        assert_eq!(db.lookup("2001:db8:1::42".parse().unwrap()).unwrap().as_name, "INNER-V6");
+        assert_eq!(db.lookup("2001:db8:2::42".parse().unwrap()).unwrap().as_name, "OUTER-V6");
     }
 
     /// Compares against the real database when it's present (`CONDUIT_ASN_TSV=path/to/ip2asn-combined.tsv`).

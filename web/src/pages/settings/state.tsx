@@ -457,6 +457,7 @@ export function useSettingsState(guide?: SettingsGuide) {
     autopurge: 'Auto-Purge / Disk Cleanup',
     sync: 'Arr Sync Completed',
     scrobble: 'Plex Playback / Scrobbles',
+    summary: 'Weekly Summary',
   };
 
   // Pipeline Regex Evaluation Simulator

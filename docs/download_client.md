@@ -120,6 +120,8 @@ operators see it.
 | The Arr app won't import it | Try importing again, or pick what it is. A real rejection is never forced. |
 | Stuck in an Arr app's queue (not sent through Conduit) | Finish it in that app; the notice links to its queue. |
 | A file in a queue folder that nothing is tracking (after about two hours) | Import it as something, or dismiss it. Conduit never deletes it. When a zone has its own Radarr or Sonarr, the 4K folders are checked only for that zone's instance. |
+| A grab stopped on its way to the library or Plex | The notice says where; see below. |
+| A grab in a surprising quality | Remove it from the app's queue if you don't want it, or dismiss it. |
 | A fetcher or app can't be reached | It clears itself when it's back. |
 
 A dismissed problem comes back only if it goes away and happens again. New problems with downloads are also sent
@@ -127,6 +129,49 @@ to your notification channels once, together in one message.
 
 When a leftover file's name says nothing at all, Radarr and Sonarr can't run their checks on it. Conduit then
 imports it only if the library has no file yet for what you picked.
+
+## Grabs that don't make it
+
+Conduit follows every new grab, however it was sent, until it's imported and in Plex. If one stops on the way, the
+bell says where. It only tells you: Conduit doesn't need to see the download folders, so this works for a remote
+fetcher or seedbox too. Every limit can be changed in Settings → Arr Stack → **Grabs that don't make it**.
+
+| It stopped at | Told after (default) |
+|---|---|
+| Never showed up on a fetcher | 30 minutes |
+| No download progress | 24 hours |
+| Vanished: it was on a fetcher, now it's on none | 15 minutes (6 hours when Conduit removed it as unregistered and searched again) |
+| The fetcher had already finished it before the grab, so its done-hook won't run | 15 minutes |
+| Finished, not copied to the queue folder (only fetchers whose done-hook reports to Conduit) | 1 hour |
+| Not imported, or only some of its episodes. This leaves time for a sync from another machine | 6 hours |
+| Imported, but not in Plex | 2 hours |
+
+Before it says something wasn't imported, Conduit checks the Arr app's own history. A newer grab of the same thing
+replaces the older one, and deleting the title from the Arr app stops following it. Downloads Conduit can't see on a
+fetcher, such as Usenet, are only checked for the import and Plex. Music isn't checked in Plex. Grabs from before
+this was added aren't followed, and one that nobody acts on is dropped after 30 days.
+
+## The title page
+
+Search for a movie or show and pick it, or use **Title page** on a pipeline item or torrent, or **See the whole story**
+in the bell. The page shows who requested it, the copy in each Radarr or Sonarr, what Plex has, and every download with
+the time of each step. A show also gets a grid of its episodes. Times are only known for steps Conduit saw: older
+downloads can show a step as done without one. "In the queue folder" is only listed when the fetcher's done-hook reported it.
+
+## Quality surprises
+
+When a movie or episode is grabbed in a quality you probably didn't mean, the bell says so right away, while you can
+still remove it from the Arr app's queue. Conduit never stops a download for this. It looks for:
+
+- **4K for the regular library**, when a zone with 4K or UHD in its name or id has its own Radarr or Sonarr. A title
+  that already got 4K there isn't reported again.
+- **Another quality profile than most of the library**, the first time a title is grabbed. At least 60% of the library
+  has to share a profile for it to count as the usual one.
+- **Much bigger than usual**: 2.5 times the middle size of earlier grabs of the same resolution, for its length. It
+  needs ten of those to compare with, and files under 4 GB never count.
+
+A notice goes away when the title is grabbed again or deleted, or after 14 days. The checks and the size are in
+Settings → Arr Stack → **Quality surprises**. Music isn't checked.
 
 ## When an import doesn't happen by itself
 

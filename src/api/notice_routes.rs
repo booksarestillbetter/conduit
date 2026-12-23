@@ -50,7 +50,7 @@ pub async fn list(_auth: RequireTorrentsWrite, State(state): State<AppState>) ->
         .into_iter()
         .map(|n| {
             let inst = n.app.as_deref().and_then(ArrApp::from_key).map(|app| Instance { app, zone: n.zone_id.clone() });
-            let link = inst.as_ref().filter(|_| n.kind == "queue").and_then(|i| {
+            let link = inst.as_ref().filter(|_| matches!(n.kind.as_str(), "queue" | "quality") || (n.kind == "incomplete" && !n.key.ends_with(":plex"))).and_then(|i| {
                 let node = config.arr_for_zone(i.app, i.zone.as_deref())?;
                 Some(format!("{}/activity/queue", node.base_url.trim_end_matches('/')))
             });

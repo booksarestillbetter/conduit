@@ -66,6 +66,14 @@ pub struct AppConfig {
     /// `/api/dlclient/intake`.
     #[serde(default)]
     pub intake: IntakeConfig,
+    /// Following every grab until it's in the library and in Plex.
+    #[serde(default)]
+    pub grab_watch: GrabWatchConfig,
+    /// Telling when a grab has a quality nobody expects.
+    #[serde(default)]
+    pub quality_watch: QualityWatchConfig,
+    #[serde(default)]
+    pub weekly_summary: WeeklySummaryConfig,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
@@ -323,6 +331,71 @@ pub struct ArrNodeConfig {
 }
 
 fn default_arr_version() -> u32 { 3 }
+
+/// How long each step of a grab may take before the bell says it stopped there.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
+#[serde(default)]
+pub struct GrabWatchConfig {
+    pub enabled: bool,
+    /// Minutes from the grab to showing up on a fetcher.
+    pub start_mins: i64,
+    /// Hours a download may go without any progress.
+    pub stalled_hours: i64,
+    /// Minutes a torrent must be missing from its fetcher before it counts as vanished.
+    pub gone_mins: i64,
+    /// Hours a replacement may take to be grabbed, after Conduit removed an unregistered torrent.
+    pub replace_hours: i64,
+    /// Minutes to wait when the fetcher had already finished the torrent before the grab.
+    pub had_mins: i64,
+    /// Minutes from finished to copied into the queue folder, on fetchers whose done-hook reports.
+    pub copy_mins: i64,
+    /// Hours from there to imported. Leaves room for a sync between machines.
+    pub import_hours: i64,
+    /// Hours from imported to showing up in Plex.
+    pub plex_hours: i64,
+}
+
+impl Default for GrabWatchConfig {
+    fn default() -> Self {
+        Self { enabled: true, start_mins: 30, stalled_hours: 24, gone_mins: 15, replace_hours: 6, had_mins: 15, copy_mins: 60, import_hours: 6, plex_hours: 2 }
+    }
+}
+
+/// What counts as a surprising quality.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
+#[serde(default)]
+pub struct QualityWatchConfig {
+    pub enabled: bool,
+    /// 4K grabbed for the regular library, when a 4K zone has its own instance of the app.
+    pub uhd_in_regular: bool,
+    /// A new title on another quality profile than most of the library.
+    pub odd_profile: bool,
+    /// This many times bigger than usual for its quality and length. 0 turns it off.
+    pub size_factor: f64,
+}
+
+impl Default for QualityWatchConfig {
+    fn default() -> Self {
+        Self { enabled: true, uhd_in_regular: true, odd_profile: true, size_factor: 2.5 }
+    }
+}
+
+/// A message about how the last seven days went.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
+#[serde(default)]
+pub struct WeeklySummaryConfig {
+    pub enabled: bool,
+    /// 0 is Monday, 6 is Sunday.
+    pub weekday: u32,
+    /// In the server's own time zone.
+    pub hour: u32,
+}
+
+impl Default for WeeklySummaryConfig {
+    fn default() -> Self {
+        Self { enabled: true, weekday: 0, hour: 9 }
+    }
+}
 
 /// Torrents that don't come from an Arr app.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema, PartialEq)]
@@ -1410,6 +1483,17 @@ impl AppConfig {
             if let Err(e) = crate::engines::file_sync::validate_copy_command(cmd, &["cp", "ln", "rsync", "mv"]) {
                 problems.push(format!("Copy command for fetcher {node}: {e}"));
             }
+        }
+        let w = &self.grab_watch;
+        if [w.start_mins, w.gone_mins, w.had_mins, w.copy_mins].iter().any(|m| !(5..=10_080).contains(m)) || [w.stalled_hours, w.replace_hours, w.import_hours, w.plex_hours].iter().any(|h| !(1..=720).contains(h)) {
+            problems.push("Following grabs: minutes must be 5 to 10080 (a week), and hours 1 to 720 (30 days).".into());
+        }
+        let factor = self.quality_watch.size_factor;
+        if factor != 0.0 && !(1.2..=20.0).contains(&factor) {
+            problems.push("Quality surprises: the size must be 1.2 to 20 times the usual, or 0 to turn it off.".into());
+        }
+        if self.weekly_summary.weekday > 6 || self.weekly_summary.hour > 23 {
+            problems.push("Weekly summary: pick a day of the week and an hour from 0 to 23.".into());
         }
         let secret = self.system.jwt_secret.trim();
         if secret.is_empty() || secret == SECRET_MASK {

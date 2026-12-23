@@ -230,21 +230,39 @@ pub async fn run_pipeline_loop(
             None => continue,
         };
 
-        let torrents = fetcher_pool.get_torrents(None, None, None);
-
-        // 0. Auto-enrich ONLY actively downloading or recently added intake torrents (last 15m) that haven't been checked yet
+        // 0. Auto-enrich ONLY actively downloading or recently added intake torrents (last 15m)
+        // that haven't been checked yet, and scan for unregistered torrents in one pass without
+        // cloning the entire torrent pool.
         let now_ts = chrono::Utc::now().timestamp();
         let mut candidates = Vec::new();
-        for t in &torrents {
+        let mut totals: HashMap<String, usize> = HashMap::new();
+        let mut unregistered: HashMap<String, usize> = HashMap::new();
+        let mut matched = Vec::new();
+        let mut name_counts: HashMap<String, usize> = HashMap::new();
+
+        fetcher_pool.for_each_torrent(|t| {
             let is_recent_or_downloading = (now_ts - t.added_date) < 900 || t.percent_done < 1.0;
             if is_recent_or_downloading && !checked_enrichment_hashes.contains(&t.hash_string) {
-                checked_enrichment_hashes.insert(t.hash_string.clone());
-                candidates.push(t.clone());
-                if candidates.len() >= 2 {
-                    break;
-                }
+                candidates.push((t.added_date, t.name.clone(), t.hash_string.clone(), t.node.clone(), t.total_size));
             }
-        }
+
+            *totals.entry(t.node.clone()).or_default() += 1;
+            *name_counts.entry(t.name.clone()).or_default() += 1;
+            let announces = t.tracker_stats.iter().map(|ts| ts.last_announce_result.as_str());
+            // Another tracker still serving the torrent means it isn't dead.
+            if another_tracker_works(&t.tracker_stats, regex) {
+                return;
+            }
+            if let Some(reason) = unregistered_reason(t.error, &t.error_string, announces, regex) {
+                *unregistered.entry(t.node.clone()).or_default() += 1;
+                matched.push((t.clone(), reason));
+            }
+        });
+
+        // Two at a time, the newest first.
+        candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
+        candidates.truncate(2);
+        checked_enrichment_hashes.extend(candidates.iter().map(|c| c.2.clone()));
 
         if checked_enrichment_hashes.len() > 10000 {
             checked_enrichment_hashes.clear();
@@ -254,38 +272,20 @@ pub async fn run_pipeline_loop(
             let config_clone = config.clone();
             let db_clone = db.clone();
             tokio::spawn(async move {
-                for t in candidates {
-                    let exists = db_clone.find_arr_grab_by_hash_or_name(&t.hash_string, &t.name).ok().flatten().is_some();
+                for (_, name, hash_string, node, total_size) in candidates {
+                    let exists = db_clone.find_arr_grab_by_hash_or_name(&hash_string, &name).ok().flatten().is_some();
                     if !exists {
                         let _ = crate::api::torrent_routes::perform_enrichment_for_torrent(
                             &config_clone,
                             &db_clone,
-                            &t.name,
-                            &t.hash_string,
-                            &t.node,
-                            t.total_size,
+                            &name,
+                            &hash_string,
+                            &node,
+                            total_size,
                         ).await;
                     }
                 }
             });
-        }
-
-        let mut totals: HashMap<String, usize> = HashMap::new();
-        let mut unregistered: HashMap<String, usize> = HashMap::new();
-        let mut matched = Vec::new();
-        let mut name_counts: HashMap<String, usize> = HashMap::new();
-        for t in torrents {
-            *totals.entry(t.node.clone()).or_default() += 1;
-            *name_counts.entry(t.name.clone()).or_default() += 1;
-            let announces = t.tracker_stats.iter().map(|ts| ts.last_announce_result.as_str());
-            // Another tracker still serving the torrent means it isn't dead.
-            if another_tracker_works(&t.tracker_stats, regex) {
-                continue;
-            }
-            if let Some(reason) = unregistered_reason(t.error, &t.error_string, announces, regex) {
-                *unregistered.entry(t.node.clone()).or_default() += 1;
-                matched.push((t, reason));
-            }
         }
 
         let mut halted_now: HashMap<String, String> = HashMap::new();

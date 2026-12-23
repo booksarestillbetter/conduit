@@ -46,10 +46,12 @@ pub async fn run_arr_stats_poller_loop(config_mgr: ConfigManager, db: Database, 
         crate::events::publish(&bus, crate::events::TOPIC_ARR_STATS, &stats);
 
         let config = config_mgr.get().await;
-        let mut zone_stats = HashMap::with_capacity(config.zones.len());
-        for zone in &config.zones {
-            zone_stats.insert(zone.id.clone(), compute_zone_arr_stats(&db, zone).await);
-        }
+        let zone_entries = futures_util::future::join_all(config.zones.iter().map(|zone| {
+            let db = &db;
+            async move { (zone.id.clone(), compute_zone_arr_stats(db, zone).await) }
+        }))
+        .await;
+        let zone_stats: HashMap<String, ArrStatsResponse> = zone_entries.into_iter().collect();
 
         // Report degraded (not just "alive") when an enabled+configured app failed to respond —
         // this shows up distinctly from a plain crash in the Platform Health panel. Each error

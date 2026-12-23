@@ -4,6 +4,7 @@ import { AlertTriangle, Bell, CheckCircle2, ExternalLink, Info, Loader2, Package
 import type { Catalog, CatalogItem, LibraryItem, Notice, NoticeList as NoticeListData } from '../types';
 import { dismissNotice, fetchDownloadClients, fetchNotices, markNoticesRead, matchNotice, retryNoticeImport, searchArrCatalog, searchArrLibrary } from '../services/api';
 import { getEffectivePoster } from '../utils/mediaParser';
+import { openTitle } from '../utils/openTitle';
 import { safeHttpUrl } from '../utils/safeUrl';
 
 interface NoticesState {
@@ -76,6 +77,8 @@ const OpenNotice: React.FC<{ n: Notice; onMatch: (n: Notice) => void }> = ({ n, 
   };
   const canMatch = isAdmin && ['match', 'import', 'file'].includes(n.kind) && n.app !== 'lidarr';
   const link = safeHttpUrl(n.link ?? undefined);
+  // Only once it's known what it is; on the title's own page there's nowhere to go.
+  const about = ['incomplete', 'quality', 'import'].includes(n.kind) && n.app !== 'lidarr' && /^[0-9a-f]{40}$/i.test(n.target ?? '') && !window.location.pathname.startsWith('/title');
   return (
     <li className="space-y-2 rounded-xl border border-amber-500/30 bg-amber-500/5 p-3">
       <div className="flex items-start space-x-2.5">
@@ -95,6 +98,11 @@ const OpenNotice: React.FC<{ n: Notice; onMatch: (n: Notice) => void }> = ({ n, 
         {isAdmin && n.kind === 'import' && (
           <button type="button" disabled={busy} onClick={() => run(() => retryNoticeImport(n.id))} className={`${btn} border-emerald-500/30 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20`}>
             <PackageCheck className="h-3 w-3" /><span>Try importing again</span>
+          </button>
+        )}
+        {about && (
+          <button type="button" onClick={() => openTitle({ download: n.target })} className={`${btn} border-sky-500/30 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20`}>
+            <Info className="h-3 w-3" /><span>See the whole story</span>
           </button>
         )}
         {link && (
@@ -143,7 +151,9 @@ export const NotificationBell: React.FC = () => {
     };
     window.addEventListener('keydown', onKey);
     window.addEventListener('mousedown', onClick);
-    return () => { window.removeEventListener('keydown', onKey); window.removeEventListener('mousedown', onClick); };
+    const onLeave = () => setShown(false);
+    window.addEventListener('popstate', onLeave);
+    return () => { window.removeEventListener('popstate', onLeave); window.removeEventListener('keydown', onKey); window.removeEventListener('mousedown', onClick); };
   }, [shown]);
   if (!enabled) return null;
   const count = data.open.length;

@@ -1,6 +1,6 @@
 [package]
 name = "conduit"
-version = "0.36.2"
+version = "0.38.0"
 edition = "2021"
 authors = ["Conduit Team"]
 description = "Conduit - Unified Media Fetching Commander, Media Replacer & Staging Sync Daemon"
@@ -61,6 +61,7 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1.13", features = ["v4", "serde"] }
 
 # Utilities
+bytes = "1"
 flate2 = "1.0"
 regex = "1.11"
 urlencoding = "2.1"
@@ -86,6 +87,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 # Unprefixed: jemalloc also serves malloc() for the C code (SQLCipher, crypto), so SQLite's
 # memory is handed back too, not kept in glibc's heap.
 tikv-jemallocator = { version = "0.6", features = ["unprefixed_malloc_on_supported_platforms"] }
+libc = "0.2"
 
 [features]
 default = ["synapse", "transmission", "qbittorrent", "deluge"]
@@ -98,3 +100,8 @@ deluge = ["dep:fetcher-deluge"]
 
 [dev-dependencies]
 tempfile = "3.17"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1

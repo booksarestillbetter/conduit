@@ -7,13 +7,14 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
+use bytes::Bytes;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 
 const MAX_POSTER_BYTES: usize = 5 * 1024 * 1024;
@@ -27,7 +28,7 @@ pub struct PosterQuery {
 
 #[derive(Clone)]
 struct CachedPoster {
-    bytes: Arc<Vec<u8>>,
+    bytes: Bytes,
     content_type: &'static str,
     etag: String,
 }
@@ -217,7 +218,7 @@ fn build_poster_response(
         .header(header::ETAG, poster.etag.as_str())
         .header("X-Poster-Cache", cache_status)
         .header("X-Content-Type-Options", "nosniff")
-        .body(Body::from(poster.bytes.as_ref().clone()))
+        .body(Body::from(poster.bytes.clone()))
         .unwrap()
 }
 
@@ -279,7 +280,7 @@ pub async fn get_poster(
     if let Ok(bytes) = tokio::fs::read(&file_path).await {
         if let Some(ct) = detect_image_mime(&bytes) {
             let cached = CachedPoster {
-                bytes: Arc::new(bytes),
+                bytes: Bytes::from(bytes),
                 content_type: ct,
                 etag,
             };
@@ -325,8 +326,8 @@ pub async fn get_poster(
 
     // Best-effort persist to disk cache: written to a temp file and renamed, so a half-written
     // file is never served, then the cache is trimmed to its size limit.
-    let bytes_arc = Arc::new(bytes);
-    let write_bytes = bytes_arc.clone();
+    let bytes = Bytes::from(bytes);
+    let write_bytes = bytes.clone();
     let write_path = file_path.clone();
     tokio::spawn(async move {
         if tokio::fs::create_dir_all(&dir).await.is_ok() {
@@ -334,7 +335,7 @@ pub async fn get_poster(
             static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let tmp = write_path.with_extension(format!("{}.{n}.part", std::process::id()));
-            if tokio::fs::write(&tmp, write_bytes.as_slice()).await.is_ok() && tokio::fs::rename(&tmp, &write_path).await.is_err() {
+            if tokio::fs::write(&tmp, write_bytes.as_ref()).await.is_ok() && tokio::fs::rename(&tmp, &write_path).await.is_err() {
                 let _ = tokio::fs::remove_file(&tmp).await;
             }
             let _ = tokio::task::spawn_blocking(move || trim_disk_cache(&dir, MAX_DISK_CACHE_BYTES)).await;
@@ -342,7 +343,7 @@ pub async fn get_poster(
     });
 
     let cached = CachedPoster {
-        bytes: bytes_arc,
+        bytes,
         content_type: ct,
         etag,
     };

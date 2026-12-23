@@ -33,6 +33,7 @@ import { ArrGrabRecord } from '../types';
 import { getEffectivePoster, getPosterPlaceholder } from '../utils/mediaParser';
 import { GrabHistoryTimeline } from './GrabHistoryTimeline';
 import { tmdbUrl } from '../utils/format';
+import { openTitle } from '../utils/openTitle';
 import { useEscape } from '../hooks/useEscape';
 
 interface MediaDetailModalProps {
@@ -236,6 +237,11 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
               {/* Title & Media Metadata */}
               <div className="flex-1 min-w-0 space-y-2">
                 <div className="flex items-center space-x-2 flex-wrap gap-y-1.5">
+                  {!isMusic && (
+                    <button type="button" onClick={() => { onClose(); openTitle({ grab: item.id }); }} className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-sky-600 text-white hover:bg-sky-500">
+                      Title page
+                    </button>
+                  )}
                   <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30 flex items-center space-x-1">
                     <span>🐕</span>
                     <span>Conduit Scent Tracked</span>

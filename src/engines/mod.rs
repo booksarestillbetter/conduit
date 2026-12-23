@@ -5,6 +5,9 @@ pub mod attention;
 pub mod backup;
 pub mod circuit_breaker;
 pub mod file_sync;
+pub mod grab_watch;
+pub mod quality_watch;
+pub mod weekly_summary;
 pub mod hardlink_checker;
 pub mod health_monitor;
 pub mod influx_pusher;
@@ -62,9 +65,17 @@ pub fn start_all_engines(
 
     // What needs a person (the bell)
     {
-        let (config_mgr, db, registry) = (config_mgr.clone(), db.clone(), registry.clone());
+        let (config_mgr, pool, db, registry) = (config_mgr.clone(), pool.clone(), db.clone(), registry.clone());
         spawn_supervised("attention", registry.clone(), shutdown_rx.clone(), move || {
-            attention::run_attention_loop(config_mgr.clone(), db.clone(), TaskHandle::new(registry.clone(), "attention"))
+            attention::run_attention_loop(config_mgr.clone(), pool.clone(), db.clone(), TaskHandle::new(registry.clone(), "attention"))
+        });
+    }
+
+    // How the week went
+    {
+        let (config_mgr, pool, db, registry) = (config_mgr.clone(), pool.clone(), db.clone(), registry.clone());
+        spawn_supervised("weekly_summary", registry.clone(), shutdown_rx.clone(), move || {
+            weekly_summary::run_loop(config_mgr.clone(), pool.clone(), db.clone(), TaskHandle::new(registry.clone(), "weekly_summary"))
         });
     }
 

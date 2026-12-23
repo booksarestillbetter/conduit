@@ -5,6 +5,8 @@ import 'package:provider/provider.dart';
 import '../../core/constants/app_colors.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/telemetry_provider.dart';
+import '../../providers/app_lock_provider.dart';
+import '../widgets/app_lock_card.dart';
 import 'qr_scanner_screen.dart';
 import '../../core/app_version.dart';
 
@@ -125,6 +127,10 @@ class SettingsScreen extends StatelessWidget {
 
           const SizedBox(height: 12),
 
+          const AppLockCard(),
+
+          const SizedBox(height: 12),
+
           // Disconnect Session Button
           Card(
             child: ListTile(
@@ -145,9 +151,11 @@ class SettingsScreen extends StatelessWidget {
                       ),
                       ElevatedButton(
                         style: ElevatedButton.styleFrom(backgroundColor: ConduitColors.error),
-                        onPressed: () {
+                        onPressed: () async {
                           Navigator.pop(ctx);
-                          context.read<AuthProvider>().logout();
+                          final lock = context.read<AppLockProvider>();
+                          await context.read<AuthProvider>().logout();
+                          await lock.reset();
                         },
                         child: const Text('Disconnect'),
                       ),

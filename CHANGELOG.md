@@ -9,6 +9,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.38.0] - 2026-12-23
+
+### Changed
+- **Lower memory usage on multi-core servers:** Conduit now caps its async worker pool (2–6 threads by default, overridable with `CONDUIT_WORKER_THREADS`), caps container Nginx workers to 2 by default (overridable with `CONDUIT_NGINX_WORKERS`), tunes jemalloc for fewer arenas and faster page return, and disables Linux Transparent Huge Pages for the Conduit process so large hosts no longer hold hundreds of megabytes of idle memory.
+- **Much smaller binary and container image:** Embedded placeholder poster images are resized to thumbnail resolution (~1.6 MB total instead of ~71 MB) and release binaries strip debug symbols with thin LTO.
+- **Less idle CPU and browser traffic:** Open dashboard tabs no longer load the whole torrent list again every 30 seconds while live updates are coming in. If those stop for 15 seconds, as after a laptop sleeps, the page notices, loads the list itself and reconnects. On the backend, telemetry ticks skip re-serializing all torrents when nothing changed, tracker passkey redaction is cached per snapshot, poster memory-cache hits are zero-copy, and background engines (pipeline, circuit breaker, transfer history) read torrents without cloning the entire pool.
+- **Parallel Arr checks:** Zone stats polling and fetcher blackhole checks now query Arr instances concurrently instead of one at a time.
+- **Leaner memory and database growth:** The in-memory grab lookup cache drops detail-only fields (overview, genres, episode IDs), the optional IP-to-ASN database uses packed string arenas and parallel IPv6 arrays, SQLite read connections are sized to 2 with explicit page cache limits, and clearing old history gives unused space back to the disk once the database has been compacted.
+- **Raw webhook data is no longer kept for every step in a grab's history.** Only the latest event's data stays with each item. Nothing in Conduit showed the older ones, but the first start of this version removes them for good, so back up the database first if you want to keep them.
+
+## [0.37.1] - 2026-12-22
+
+### Fixed
+- A notification that can't be delivered is now tried again for about 15 minutes. Before, Conduit tried twice within a second, so an alert was lost if Mattermost, Discord, Pushover or your webhook was away for a moment. An older card update never replaces a newer one.
+- **Title page:** some older downloads showed an import from before the grab. Old records can share one ID between several downloads; a time that belongs to another download is now left out.
+
+## [0.37.0] - 2026-12-22
+
+### Added
+- Conduit follows every new grab until it's imported and in Plex, and the bell says where it stopped if it doesn't get there: it never reached a fetcher, stopped downloading, vanished, wasn't copied to the queue folder, wasn't imported (or only some episodes were), or isn't in Plex. This covers grabs sent through Conduit, Blackhole and Usenet, and torrents you added yourself.
+- It also says when a fetcher had already finished a torrent before it was grabbed. Its done-hook won't run again, so the download would otherwise wait forever without a word.
+- Settings → Arr Stack → **Grabs that don't make it**: how long each step may take, or turn it off. It only tells you, and needs no access to the download folders, so remote fetchers and seedboxes work too.
+- **Quality surprises:** the bell says so at grab time when 4K is grabbed for the regular library, a new title is on another quality profile than most of the library, or a file is much bigger than usual for its length. You can still remove it then; Conduit never stops one. Choose what counts in Settings → Arr Stack.
+- **Weekly summary:** what each app added, what went wrong, which indexers gave trouble, how much was downloaded and uploaded, and how full the fetchers' disks are. It's sent on the day and hour you pick in Settings → Notifications, to targets with the new **Weekly Summary** category, and the last 7 days are on the Stats page. The forecast of when a disk is full starts after two days of measurements.
+- **Title page:** one page per movie or show, from the request to Plex. It shows each library side by side (the regular one and 4K), every download with the time of each step and where it's stuck, and for a show which episodes you have, which are missing and which are in Plex. Open it from search, a pipeline item, a torrent or the bell. Step times start with this version; older downloads show what Conduit already knew.
+- **Mobile app 1.2.0:** lock the app with your fingerprint or face, a PIN, or both. Pick how long after leaving the app it locks. After five wrong PINs you have to wait, longer each time. If you can't unlock it, signing out turns the lock off.
+
 ## [0.36.2] - 2026-12-21
 
 ### Fixed

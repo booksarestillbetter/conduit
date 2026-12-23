@@ -28,7 +28,7 @@ struct ReadPool {
 
 impl ReadPool {
     /// Number of read connections.
-    const SIZE: usize = 4;
+    const SIZE: usize = 2;
 
     fn open(path: &Path, key: Option<&str>) -> anyhow::Result<Self> {
         let mut conns = Vec::with_capacity(Self::SIZE);
@@ -38,7 +38,7 @@ impl ReadPool {
             if let Some(k) = key {
                 c.pragma_update(None, "key", k)?;
             }
-            c.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON; PRAGMA foreign_keys = ON;")?;
+            c.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON; PRAGMA foreign_keys = ON; PRAGMA cache_size = -1024;")?;
             // Fails here, not on first use, when the key is wrong.
             c.query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(()))?;
             conns.push(Mutex::new(c));
@@ -63,8 +63,12 @@ impl ReadPool {
 /// runtime the worker hands its other tasks to the rest of the pool first (`block_in_place`),
 /// which does for every database call what `spawn_blocking` would, without changing callers.
 mod dlclient;
+pub mod grab_watch;
+pub mod insights;
 mod notices;
 pub use dlclient::DlItem;
+pub use grab_watch::{GrabWatch, WatchItem};
+pub use insights::PastGrab;
 pub use notices::{NewNotice, Notice};
 
 fn blocking<R>(f: impl FnOnce() -> R) -> R {
@@ -361,6 +365,35 @@ pub struct OmbiRequestRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Compact projection of a torrent's cumulative transfer counters, used so background history
+/// sampling doesn't clone full `UnifiedTorrent` structs.
+#[derive(Debug, Clone)]
+pub struct TorrentTransferSample {
+    pub hash_string: String,
+    pub node: String,
+    pub name: String,
+    pub total_size: i64,
+    pub uploaded_ever: i64,
+    pub downloaded_ever: i64,
+    pub upload_ratio: f64,
+    pub added_date: i64,
+}
+
+impl From<&crate::fetcher::UnifiedTorrent> for TorrentTransferSample {
+    fn from(t: &crate::fetcher::UnifiedTorrent) -> Self {
+        Self {
+            hash_string: t.hash_string.clone(),
+            node: t.node.clone(),
+            name: t.name.clone(),
+            total_size: t.total_size,
+            uploaded_ever: t.uploaded_ever,
+            downloaded_ever: t.downloaded_ever,
+            upload_ratio: t.upload_ratio,
+            added_date: t.added_date,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct RekeyDbRequest {
     pub new_key: String,
@@ -383,11 +416,19 @@ impl Database {
             conn.pragma_update(None, "key", key)?;
         }
 
+        // Brand-new databases can enable incremental auto_vacuum immediately before any tables
+        // are created; existing databases adopt it the next time a VACUUM runs below.
+        let initial_pages: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap_or(0);
+        if initial_pages == 0 {
+            let _ = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;");
+        }
+
         conn.execute_batch("
             PRAGMA journal_mode = WAL;
             -- After a checkpoint, cut the -wal file back to 64 MB instead of leaving it at its
             -- largest size ever (a VACUUM or a big purge can grow it to the database's size).
             PRAGMA journal_size_limit = 67108864;
+            PRAGMA cache_size = -4096;
             PRAGMA busy_timeout = 5000;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
@@ -463,6 +504,15 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_notices_active ON notices(active, key);
             CREATE INDEX IF NOT EXISTS idx_notices_status ON notices(status);
+
+            -- One row per grab, followed until it's in the library and in Plex (see db/grab_watch.rs).
+            CREATE TABLE IF NOT EXISTS grab_watch (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                grabbed_at TEXT NOT NULL,
+                closed_at TEXT,
+                data TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_grab_watch_closed ON grab_watch(closed_at);
 
             CREATE TABLE IF NOT EXISTS pipeline_rules (
                 id TEXT PRIMARY KEY,
@@ -829,6 +879,18 @@ impl Database {
             tx.commit()?;
             tracing::info!("Database data fixes applied (schema version 2): kept {kept} unsent Plex play(s), removed stored Plex payloads");
         }
+        if version < 3 {
+            // Each history row kept the raw webhook body it came from, which nothing reads. The
+            // latest one per item stays on arr_grabs.payload_json; the earlier ones go for good.
+            let tx = conn.unchecked_transaction()?;
+            let cleared = tx.execute(
+                "UPDATE arr_grab_history SET payload_json = NULL WHERE payload_json IS NOT NULL",
+                [],
+            )?;
+            tx.execute_batch("PRAGMA user_version = 3")?;
+            tx.commit()?;
+            tracing::info!("Database data fixes applied (schema version 3): removed the raw webhook data from {cleared} grab history row(s)");
+        }
         // Start with an empty -wal file (it keeps its old size otherwise).
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
         // Give the space back when at least a quarter of the file is unused (after the cleanup
@@ -840,6 +902,8 @@ impl Database {
         if pages > 25_000 && free * 4 > pages {
             tracing::info!("Compacting the database: {free} of {pages} pages are unused. This can take a minute.");
             let started = std::time::Instant::now();
+            // Switch existing databases into incremental auto_vacuum as part of this VACUUM.
+            let _ = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL");
             // Build the compacted copy in a temporary file, not in memory.
             let _ = conn.execute_batch("PRAGMA temp_store = FILE");
             let vacuum = conn.execute_batch("VACUUM");
@@ -1717,12 +1781,14 @@ impl Database {
                     record.indexer.as_deref(),
                     record.download_client.as_deref(),
                     record.download_id.as_deref(),
-                    Some(record.payload_json.as_str()),
+                    None,
                 )?;
             }
 
             Ok::<_, anyhow::Error>(target_id)
         })?;
+        // Rebuilt on next use, not patched with `record`: the saved row merges it with what was
+        // there, may drop an older download id, and rows are indexed oldest first.
         self.invalidate_grab_cache();
 
         // Push the new/updated grab straight to subscribed WebSocket clients (Dashboard's and
@@ -2022,11 +2088,47 @@ impl Database {
         Ok(affected)
     }
 
+    /// Current generation of the in-memory `arr_grabs` lookup cache. Bumped on every write to
+    /// `arr_grabs` so the telemetry publisher can skip re-enriching torrents on quiet ticks.
+    pub fn grab_cache_generation(&self) -> u64 {
+        self.arr_grabs_cache.read().generation
+    }
+
     /// Drops the cached lookup map after a change to `arr_grabs`.
     fn invalidate_grab_cache(&self) {
         let mut c = self.arr_grabs_cache.write();
         c.map = None;
         c.generation = c.generation.wrapping_add(1);
+    }
+
+    fn index_grab_in_map(map: &mut std::collections::HashMap<String, Arc<ArrGrabRecord>>, row: Arc<ArrGrabRecord>) {
+        const EXTS: [&str; 6] = [".mkv", ".mp4", ".avi", ".ts", ".flac", ".mp3"];
+        fn index(map: &mut std::collections::HashMap<String, Arc<ArrGrabRecord>>, key: String, row: &Arc<ArrGrabRecord>) {
+            let stems: Vec<String> = EXTS.iter().filter_map(|e| key.strip_suffix(e).map(str::to_string)).collect();
+            map.insert(key, Arc::clone(row));
+            for stem in stems {
+                map.insert(stem, Arc::clone(row));
+            }
+        }
+        if let Some(ref did) = row.download_id {
+            let did_clean = did.trim().to_lowercase();
+            if !did_clean.is_empty() {
+                map.insert(did_clean.clone(), Arc::clone(&row));
+                // "<client>_<filename>_<timestamp>": also index the inner file name.
+                let parts: Vec<&str> = did_clean.split('_').collect();
+                if parts.len() >= 3 {
+                    index(map, parts[1..parts.len() - 1].join("_"), &row);
+                }
+            }
+        }
+        let scene_clean = row.scene_name.trim().to_lowercase();
+        if !scene_clean.is_empty() {
+            index(map, scene_clean, &row);
+        }
+        let rel_clean = row.release_title.trim().to_lowercase();
+        if !rel_clean.is_empty() {
+            index(map, rel_clean, &row);
+        }
     }
 
     pub fn get_arr_grabs_lookup_map(&self) -> ArrGrabsLookupMap {
@@ -2044,17 +2146,18 @@ impl Database {
         };
 
         // The query runs without holding the cache lock (no lock-order inversion with writers).
-        // `payload_json` (the raw webhook body, often several KB) is left out: nothing that
-        // uses this map shows it.
+        // Heavy detail-only fields (`overview`, `genres`, `episode_ids`, `mattermost_post_id`,
+        // `payload_json`) are left out of the list/telemetry cache; detail routes load full rows
+        // directly via `find_arr_grab_by_hash_or_name`.
         let map = self.with_read(|conn| {
             let mut map: std::collections::HashMap<String, Arc<ArrGrabRecord>> = std::collections::HashMap::new();
             let Ok(mut stmt) = conn.prepare_cached(
                 "SELECT id, scene_name, release_title, event_type, item_type,
-                        series_id, movie_id, season_number, episode_numbers, episode_ids,
+                        series_id, movie_id, season_number, episode_numbers, NULL AS episode_ids,
                         indexer, download_client, download_id, status, re_searched,
-                        re_search_count, title, year, overview, poster_url, genres,
+                        re_search_count, title, year, NULL AS overview, poster_url, NULL AS genres,
                         quality, size_bytes, imdb_id, tmdb_id, tvdb_id, runtime_mins, rating,
-                        mattermost_post_id, '' AS payload_json, created_at, updated_at, artist_id, album_id, zone_id
+                        NULL AS mattermost_post_id, '' AS payload_json, created_at, updated_at, artist_id, album_id, zone_id
                  FROM arr_grabs
                  ORDER BY created_at ASC",
             ) else {
@@ -2063,37 +2166,8 @@ impl Database {
             let Ok(rows) = stmt.query_map([], Self::map_arr_grab_row) else {
                 return map;
             };
-            const EXTS: [&str; 6] = [".mkv", ".mp4", ".avi", ".ts", ".flac", ".mp3"];
-            // A name and its stem without a media extension. Later grabs replace earlier ones
-            // under the same key (rows come oldest first).
-            fn index(map: &mut std::collections::HashMap<String, Arc<ArrGrabRecord>>, key: String, row: &Arc<ArrGrabRecord>) {
-                let stems: Vec<String> = EXTS.iter().filter_map(|e| key.strip_suffix(e).map(str::to_string)).collect();
-                map.insert(key, Arc::clone(row));
-                for stem in stems {
-                    map.insert(stem, Arc::clone(row));
-                }
-            }
             for row in rows.flatten() {
-                let row = Arc::new(row);
-                if let Some(ref did) = row.download_id {
-                    let did_clean = did.trim().to_lowercase();
-                    if !did_clean.is_empty() {
-                        map.insert(did_clean.clone(), Arc::clone(&row));
-                        // "<client>_<filename>_<timestamp>": also index the inner file name.
-                        let parts: Vec<&str> = did_clean.split('_').collect();
-                        if parts.len() >= 3 {
-                            index(&mut map, parts[1..parts.len() - 1].join("_"), &row);
-                        }
-                    }
-                }
-                let scene_clean = row.scene_name.trim().to_lowercase();
-                if !scene_clean.is_empty() {
-                    index(&mut map, scene_clean, &row);
-                }
-                let rel_clean = row.release_title.trim().to_lowercase();
-                if !rel_clean.is_empty() {
-                    index(&mut map, rel_clean, &row);
-                }
+                Self::index_grab_in_map(&mut map, Arc::new(row));
             }
             map
         });
@@ -2710,12 +2784,41 @@ impl Database {
         })
     }
 
+    /// Reclaims up to `pages` free pages back to the OS when `auto_vacuum = INCREMENTAL`.
+    /// No-op on databases still in `NONE` auto_vacuum mode until their next full `VACUUM`.
+    pub fn incremental_vacuum(&self, pages: usize) {
+        if pages == 0 {
+            return;
+        }
+        let freed = self.with_write(|conn| -> anyhow::Result<()> {
+            // Each step frees one page, so it has to be stepped to the end.
+            let mut stmt = conn.prepare(&format!("PRAGMA incremental_vacuum({pages})"))?;
+            let mut rows = stmt.query([])?;
+            while rows.next()?.is_some() {}
+            Ok(())
+        });
+        if let Err(e) = freed {
+            tracing::warn!("Could not give unused database space back: {e}");
+        }
+    }
+
     /// Records per-torrent cumulative totals and hourly upload/download deltas from the current
     /// in-memory `FetcherPool` snapshot. Prunes hourly buckets older than 31 days.
     pub fn record_torrent_transfer_samples(
         &self,
         now_ms: i64,
         torrents: &[crate::fetcher::UnifiedTorrent],
+    ) -> anyhow::Result<()> {
+        let samples: Vec<TorrentTransferSample> = torrents.iter().map(TorrentTransferSample::from).collect();
+        self.record_torrent_transfer_sample_rows(now_ms, &samples)
+    }
+
+    /// Compact variant of `record_torrent_transfer_samples` accepting pre-extracted sample rows
+    /// so background loops don't have to clone full `UnifiedTorrent` structs.
+    pub fn record_torrent_transfer_sample_rows(
+        &self,
+        now_ms: i64,
+        torrents: &[TorrentTransferSample],
     ) -> anyhow::Result<()> {
         if torrents.is_empty() {
             return Ok(());
@@ -3845,7 +3948,7 @@ mod tests {
         }
         let db = Database::init(path_str, None).unwrap();
         let v: i64 = db.with_read(|c| -> anyhow::Result<i64> { Ok(c.query_row("PRAGMA user_version", [], |r| r.get(0))?) }).unwrap();
-        assert_eq!(v, 2);
+        assert!(v >= 2);
         let rows: Vec<(String, Option<i64>, String)> = db
             .with_read(|c| -> anyhow::Result<_> {
                 let mut st = c.prepare("SELECT id, account_id, raw_json FROM plex_scrobbles ORDER BY id")?;
@@ -3931,6 +4034,136 @@ mod tests {
         let ep2_match = map.get("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
         assert_eq!(ep2_match.id, "ep2-id");
         assert_eq!(ep2_match.episode_numbers.as_deref(), Some("[2]"));
+    }
+
+    #[test]
+    fn grab_cache_is_slim_and_bumps_generation() {
+        let db = Database::init(":memory:", None).unwrap();
+        let gen0 = db.grab_cache_generation();
+        // Built before the save, so the save has to replace it.
+        assert!(db.get_arr_grabs_lookup_map().is_empty());
+
+        let mut g = sample_series_grab(
+            "slim-1",
+            "Test.Show.S01E01.1080p.WEB-DL",
+            1,
+            Some("[1]"),
+            "1111111111111111111111111111111111111111",
+            "fetched",
+        );
+        g.overview = Some("Long plot summary kept in SQLite only".into());
+        g.genres = Some("Drama, Sci-Fi".into());
+        g.payload_json = r#"{"eventType":"Grab","raw":true}"#.into();
+        db.save_arr_grab(&g).unwrap();
+
+        assert!(db.grab_cache_generation() > gen0);
+
+        // Lookup map immediately sees the new grab without overview/genres/payload_json.
+        let map = db.get_arr_grabs_lookup_map();
+        let cached = map.get("1111111111111111111111111111111111111111").unwrap();
+        assert_eq!(cached.id, "slim-1");
+        assert_eq!(cached.overview, None);
+        assert_eq!(cached.genres, None);
+        assert!(cached.payload_json.is_empty());
+
+        // Detail lookup still returns the full record from SQLite.
+        let full = db
+            .find_arr_grab_by_hash_or_name("1111111111111111111111111111111111111111", &g.scene_name)
+            .unwrap()
+            .unwrap();
+        assert_eq!(full.overview.as_deref(), Some("Long plot summary kept in SQLite only"));
+        assert_eq!(full.genres.as_deref(), Some("Drama, Sci-Fi"));
+        assert_eq!(full.payload_json, r#"{"eventType":"Grab","raw":true}"#);
+
+        // History rows no longer keep the raw payload.
+        let history = db.list_grab_history("slim-1").unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].payload_json, None);
+    }
+
+    #[test]
+    fn a_warm_grab_cache_matches_a_fresh_one() {
+        const A: &str = "1111111111111111111111111111111111111111";
+        const B: &str = "2222222222222222222222222222222222222222";
+        let mut first = sample_series_grab("g1", "Show.S01E01.720p", 1, Some("[1]"), A, "imported");
+        first.title = Some("Good Show".into());
+        first.poster_url = Some("/p.jpg".into());
+        first.created_at = Utc::now() - chrono::Duration::days(9);
+        // The same download again, from an event that says less.
+        let mut again = first.clone();
+        again.title = None;
+        again.poster_url = None;
+        let upgrade = sample_series_grab("g2", "Show.S01E01.1080p", 1, Some("[1]"), B, "fetched");
+
+        for saves in [vec![&first, &again], vec![&first, &upgrade]] {
+            let db = Database::init(":memory:", None).unwrap();
+            for s in saves {
+                db.get_arr_grabs_lookup_map();
+                db.save_arr_grab(s).unwrap();
+            }
+            let seen = |m: ArrGrabsLookupMap| {
+                let mut v: Vec<_> = m.iter().map(|(k, g)| (k.clone(), g.id.clone(), g.title.clone(), g.poster_url.clone(), g.download_id.clone())).collect();
+                v.sort();
+                v
+            };
+            let warm = seen(db.get_arr_grabs_lookup_map());
+            db.invalidate_grab_cache();
+            assert_eq!(warm, seen(db.get_arr_grabs_lookup_map()));
+            assert!(warm.iter().all(|w| w.3.as_deref() == Some("/p.jpg")), "details from the first event are kept");
+        }
+    }
+
+    #[test]
+    fn incremental_vacuum_frees_every_page_asked_for() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Database::init(tmp.path(), Some("secret")).unwrap();
+        for i in 0..1000 {
+            db.log_event("x", "info", &format!("{i} {}", "y".repeat(1500)), None).unwrap();
+        }
+        let free = || db.with_read(|c| c.query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0))).unwrap();
+        db.with_write(|c| c.execute("DELETE FROM event_logs", [])).unwrap();
+        let before = free();
+        db.incremental_vacuum(200);
+        assert_eq!(before - free(), 200);
+    }
+
+    #[test]
+    fn schema_v3_clears_history_payloads() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        {
+            let db = Database::init(tmp.path(), None).unwrap();
+            let mut g = sample_series_grab(
+                "v3-1",
+                "Old.Grab.S01E01.1080p",
+                1,
+                Some("[1]"),
+                "2222222222222222222222222222222222222222",
+                "fetched",
+            );
+            g.payload_json = r#"{"keep":"on_arr_grabs"}"#.into();
+            db.save_arr_grab(&g).unwrap();
+            // A database from before v3 has payloads in arr_grab_history.
+            db.with_write(|conn| {
+                conn.execute(
+                    "UPDATE arr_grab_history SET payload_json = '{\"dup\":true}' WHERE grab_id = 'v3-1'",
+                    [],
+                )?;
+                conn.execute_batch("PRAGMA user_version = 2")?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .unwrap();
+        }
+
+        let reopened = Database::init(tmp.path(), None).unwrap();
+        let history = reopened.list_grab_history("v3-1").unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].payload_json, None);
+
+        let full = reopened
+            .find_arr_grab_by_hash_or_name("2222222222222222222222222222222222222222", "Old.Grab.S01E01.1080p")
+            .unwrap()
+            .unwrap();
+        assert_eq!(full.payload_json, r#"{"keep":"on_arr_grabs"}"#);
     }
 }
 

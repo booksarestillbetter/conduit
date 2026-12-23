@@ -21,12 +21,13 @@ use std::time::Duration;
 fn enriched_torrents(pool: &FetcherPool, db: &Database) -> Vec<crate::fetcher::models::UnifiedTorrent> {
     let mut torrents = pool.get_torrents(None, None, None);
     let grab_map = db.get_arr_grabs_lookup_map();
+    let mut redact_cache = std::collections::HashMap::new();
     for t in &mut torrents {
         if let Some(grab) = Database::match_grab_in_map(&grab_map, &t.hash_string, &t.name) {
             t.arr_grab = Some(grab.clone());
         }
         // This stream goes to every signed-in user, so tracker passkeys are never in it.
-        t.redact_trackers();
+        t.redact_trackers_cached(&mut redact_cache);
     }
     torrents
 }
@@ -50,6 +51,8 @@ struct DeltaState {
     last: std::collections::HashMap<String, u64>,
     /// Reused for every torrent's JSON, so a quiet tick allocates almost nothing.
     buf: Vec<u8>,
+    /// `(pool_generation, grab_cache_generation)` of the last full torrent diff.
+    last_gen: Option<(u64, u64)>,
 }
 
 fn fingerprint(bytes: &[u8]) -> u64 {
@@ -60,6 +63,31 @@ fn fingerprint(bytes: &[u8]) -> u64 {
 }
 
 impl DeltaState {
+    /// Emits a `telemetry_delta` frame carrying only updated stats when neither the fetcher
+    /// pool nor the grab lookup cache changed since the previous tick.
+    fn stats_only_frame(&self, stats: &impl serde::Serialize) -> String {
+        format!(
+            r#"{{"type":"telemetry_delta","stats":{},"changed":[],"removed":[]}}"#,
+            serde_json::to_string(stats).unwrap_or_else(|_| "null".into()),
+        )
+    }
+
+    /// Runs `frame` only when `(pool_gen, grab_gen)` changed; otherwise emits `stats_only_frame`
+    /// without visiting or serializing any torrents.
+    fn frame_for_gen(
+        &mut self,
+        gen: (u64, u64),
+        stats: &impl serde::Serialize,
+        torrents: impl FnOnce(&mut dyn FnMut(&crate::fetcher::models::UnifiedTorrent)),
+    ) -> String {
+        if self.last_gen == Some(gen) {
+            return self.stats_only_frame(stats);
+        }
+        let frame = self.frame(stats, torrents);
+        self.last_gen = Some(gen);
+        frame
+    }
+
     /// `{"type":"telemetry_delta","stats":..,"changed":[whole torrents],"removed":[compound ids]}`.
     /// A changed torrent is sent whole, so a client never has to combine field-level changes.
     /// `torrents` visits each torrent once, already enriched and redacted.
@@ -102,12 +130,13 @@ impl DeltaState {
 /// time, so the full list is never copied.
 fn visit_enriched(pool: &FetcherPool, db: &Database, f: &mut dyn FnMut(&crate::fetcher::models::UnifiedTorrent)) {
     let grab_map = db.get_arr_grabs_lookup_map();
+    let mut redact_cache = std::collections::HashMap::new();
     pool.for_each_torrent(|t| {
         let mut t = t.clone();
         if let Some(grab) = Database::match_grab_in_map(&grab_map, &t.hash_string, &t.name) {
             t.arr_grab = Some(grab.clone());
         }
-        t.redact_trackers();
+        t.redact_trackers_cached(&mut redact_cache);
         f(&t);
     });
 }
@@ -131,7 +160,8 @@ pub async fn run_telemetry_publisher(pool: Arc<FetcherPool>, db: Database, bus: 
     loop {
         if bus.receiver_count() > 0 {
             let stats = delta_stats(pool.get_aggregate_stats_recent(1));
-            let frame = state.frame(&stats, |f| visit_enriched(&pool, &db, f));
+            let gen = (pool.generation(), db.grab_cache_generation());
+            let frame = state.frame_for_gen(gen, &stats, |f| visit_enriched(&pool, &db, f));
             events::publish_frame(&bus, TOPIC_TELEMETRY, frame);
         } else {
             // Nobody listening: the next listener starts from a full snapshot anyway.
@@ -173,6 +203,34 @@ mod tests {
         assert_eq!(moved["changed"][0]["compound_id"], "a:1");
         assert_eq!(moved["removed"], serde_json::json!(["a:2"]));
         assert_eq!(moved["type"], "telemetry_delta");
+    }
+
+    #[test]
+    fn unchanged_generation_skips_visiting_torrents() {
+        let mut st = DeltaState::default();
+        let v = |f: String| serde_json::from_str::<serde_json::Value>(&f).unwrap();
+        let mut visits = 0usize;
+        let first = v(st.frame_for_gen((1, 1), &1, |f| {
+            visits += 1;
+            f(&torrent("a:1", 0));
+        }));
+        assert_eq!(visits, 1);
+        assert_eq!(first["changed"].as_array().unwrap().len(), 1);
+
+        let quiet = v(st.frame_for_gen((1, 1), &2, |_| {
+            visits += 1;
+        }));
+        assert_eq!(visits, 1, "unchanged generation must not visit torrents");
+        assert_eq!(quiet["stats"], 2);
+        assert_eq!(quiet["changed"].as_array().unwrap().len(), 0);
+        assert_eq!(quiet["removed"].as_array().unwrap().len(), 0);
+
+        let next = v(st.frame_for_gen((2, 1), &3, |f| {
+            visits += 1;
+            f(&torrent("a:1", 100));
+        }));
+        assert_eq!(visits, 2);
+        assert_eq!(next["changed"].as_array().unwrap().len(), 1);
     }
 
     #[test]

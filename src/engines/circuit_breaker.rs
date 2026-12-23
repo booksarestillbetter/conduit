@@ -3,23 +3,35 @@ use crate::config::ConfigManager;
 use crate::db::Database;
 use crate::engines::registry::{heartbeat_sleep, TaskHandle};
 use crate::notify::NotificationManager;
-use crate::fetcher::{ActiveCircuitBreaker, FetcherPool, UnifiedTorrent};
+use crate::fetcher::{ActiveCircuitBreaker, FetcherPool};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info, warn};
 
+/// Lightweight per-tracker projection of a torrent so the circuit breaker doesn't clone every
+/// `UnifiedTorrent` (tags, grab metadata, all trackers) on every check tick.
+struct CbTorrent {
+    compound_id: String,
+    id: i64,
+    node: String,
+    name: String,
+    raw_status: i64,
+    last_announce_result: String,
+    last_announce_succeeded: bool,
+}
+
 /// True if every node touching this tracker host runs its own native breaker — Conduit
 /// hands off management entirely rather than double-managing it externally. Empty
 /// candidate lists are never "all passive" (nothing to hand off to).
-fn is_host_all_passive(pool: &FetcherPool, t_list: &[UnifiedTorrent]) -> bool {
+fn is_host_all_passive(pool: &FetcherPool, t_list: &[CbTorrent]) -> bool {
     !t_list.is_empty() && t_list.iter().all(|t| pool.is_passive_mode(&t.node))
 }
 
 /// Ensures the canary probe is running, then reports whether its most recent announce to
 /// `tracker_host` succeeded. A missing canary (removed/completed) is treated as recovered,
 /// matching this engine's long-standing "nothing left to watch, stop blocking" behavior.
-async fn check_canary_recovered(pool: &FetcherPool, tracker_host: &str, canary_id: &str, canary_opt: Option<&UnifiedTorrent>) -> bool {
+async fn check_canary_recovered(pool: &FetcherPool, canary_id: &str, canary_opt: Option<&CbTorrent>) -> bool {
     let Some(canary) = canary_opt else {
         // Gone because its node is offline says nothing about the tracker: keep waiting.
         let node = canary_id.split_once(':').map(|(n, _)| n).unwrap_or("");
@@ -30,22 +42,17 @@ async fn check_canary_recovered(pool: &FetcherPool, tracker_host: &str, canary_i
             let _ = client.start_torrents(&[canary.id], false).await;
         }
     }
-    for ts in &canary.tracker_stats {
-        if ts.host == *tracker_host {
-            let result = ts.last_announce_result.trim().to_lowercase();
-            return ts.last_announce_succeeded
-                || result.contains("success")
-                || result == "ok"
-                || result.starts_with("ok ")
-                || result.ends_with(" ok");
-        }
-    }
-    false
+    let result = canary.last_announce_result.trim().to_lowercase();
+    canary.last_announce_succeeded
+        || result.contains("success")
+        || result == "ok"
+        || result.starts_with("ok ")
+        || result.ends_with(" ok")
 }
 
 /// Stops the running torrents among `candidates` (except the canary) with one request per
 /// node, returning the compound ids that were stopped.
-async fn stop_running(pool: &FetcherPool, candidates: &[UnifiedTorrent], canary_id: &str) -> Vec<String> {
+async fn stop_running(pool: &FetcherPool, candidates: &[CbTorrent], canary_id: &str) -> Vec<String> {
     let mut by_node: HashMap<&str, Vec<i64>> = HashMap::new();
     for t in candidates.iter().filter(|t| t.compound_id != canary_id && t.raw_status != 0) {
         by_node.entry(t.node.as_str()).or_default().push(t.id);
@@ -93,20 +100,27 @@ pub async fn run_circuit_breaker_loop(
         let cb_cfg = config.tracker_circuit_breaker.clone();
 
         if cb_cfg.enabled {
-            let torrents = pool.get_torrents(None, None, None);
-
-            // Group torrents by tracker announce host
-            let mut tracker_map: HashMap<String, Vec<UnifiedTorrent>> = HashMap::new();
-            for t in torrents {
+            // Group lightweight torrent projections by tracker announce host without cloning
+            // the full torrent list.
+            let mut tracker_map: HashMap<String, Vec<CbTorrent>> = HashMap::new();
+            pool.for_each_torrent(|t| {
                 // Once per host, even when a torrent lists the same tracker twice.
                 let mut seen = std::collections::HashSet::new();
                 for ts in &t.tracker_stats {
-                    let host = ts.host.clone();
-                    if !host.is_empty() && host != "DHT" && host != "PEX" && host != "LPD" && seen.insert(host.clone()) {
-                        tracker_map.entry(host).or_default().push(t.clone());
+                    let host = &ts.host;
+                    if !host.is_empty() && host != "DHT" && host != "PEX" && host != "LPD" && seen.insert(host.as_str()) {
+                        tracker_map.entry(host.clone()).or_default().push(CbTorrent {
+                            compound_id: t.compound_id.clone(),
+                            id: t.id,
+                            node: t.node.clone(),
+                            name: t.name.clone(),
+                            raw_status: t.raw_status,
+                            last_announce_result: ts.last_announce_result.clone(),
+                            last_announce_succeeded: ts.last_announce_succeeded,
+                        });
                     }
                 }
-            }
+            });
 
             let now = chrono::Utc::now().timestamp();
             let active_breakers = pool.get_active_breakers();
@@ -174,7 +188,7 @@ pub async fn run_circuit_breaker_loop(
                     // Ramp-up phase: any failure aborts immediately with doubled backoff;
                     // otherwise stagger resumption across the ramp window and graduate once
                     // both the window has elapsed and enough consecutive successes landed.
-                    let recovered_this_tick = check_canary_recovered(&pool, tracker_host, &breaker.canary_compound_id, canary_opt).await;
+                    let recovered_this_tick = check_canary_recovered(&pool, &breaker.canary_compound_id, canary_opt).await;
 
                     if !recovered_this_tick {
                         let prev_backoff = if breaker.backoff_secs > 0 { breaker.backoff_secs } else { cb_cfg.initial_backoff_secs };
@@ -298,7 +312,7 @@ pub async fn run_circuit_breaker_loop(
                         continue;
                     }
 
-                    let recovered_this_tick = check_canary_recovered(&pool, tracker_host, &breaker.canary_compound_id, canary_opt).await;
+                    let recovered_this_tick = check_canary_recovered(&pool, &breaker.canary_compound_id, canary_opt).await;
 
                     if recovered_this_tick {
                         info!(
@@ -366,25 +380,18 @@ pub async fn run_circuit_breaker_loop(
                 let mut failing_error: Option<String> = None;
 
                 for t in t_list {
-                    for ts in &t.tracker_stats {
-                        if ts.host == *tracker_host {
-                            let full_err = ts.last_announce_result.trim();
-                            if !full_err.is_empty() {
-                                let mut matched = false;
-                                for pat in &cb_cfg.error_patterns {
-                                    if full_err.to_lowercase().contains(&pat.to_lowercase()) {
-                                        matched = true;
-                                        break;
-                                    }
-                                }
-                                if matched {
-                                    failing_count += 1;
-                                    if failing_error.is_none() {
-                                        failing_error = Some(full_err.to_string());
-                                    }
-                                }
+                    let full_err = t.last_announce_result.trim();
+                    if !full_err.is_empty() {
+                        let full_err_lower = full_err.to_lowercase();
+                        let matched = cb_cfg
+                            .error_patterns
+                            .iter()
+                            .any(|pat| full_err_lower.contains(&pat.to_lowercase()));
+                        if matched {
+                            failing_count += 1;
+                            if failing_error.is_none() {
+                                failing_error = Some(full_err.to_string());
                             }
-                            break;
                         }
                     }
                 }

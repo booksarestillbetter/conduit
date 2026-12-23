@@ -23,12 +23,15 @@ pub async fn run_stats_history_loop(pool: Arc<FetcherPool>, db: Database, handle
         tick_count += 1;
 
         if tick_count == 1 || tick_count.is_multiple_of(STATS_SNAPSHOT_EVERY_TICKS) {
-            let torrents = pool.get_torrents(None, None, None);
-            if !torrents.is_empty() {
+            let mut samples = Vec::new();
+            pool.for_each_torrent(|t| {
+                samples.push(crate::db::TorrentTransferSample::from(t));
+            });
+            if !samples.is_empty() {
                 let db_clone = db.clone();
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _ = db_clone.record_torrent_transfer_samples(now_ms, &torrents);
+                    let _ = db_clone.record_torrent_transfer_sample_rows(now_ms, &samples);
                 })
                 .await;
             }

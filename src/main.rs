@@ -52,18 +52,57 @@ struct Args {
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-/// jemalloc settings: a background thread returns memory that has been free for ~2 s to the
-/// system, so a burst (a big Arr library list, many clients connecting) doesn't stay resident.
+/// jemalloc settings: cap arenas and tcache, disable THP in jemalloc, and return freed pages
+/// quickly via a background thread so bursts (large Arr library lists, telemetry spikes) don't
+/// stay resident on multi-core servers.
+#[cfg(target_os = "linux")]
+const MALLOC_CONF: &[u8] = b"narenas:4,tcache_max:16384,background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0,thp:never,metadata_thp:disabled,oversize_threshold:2097152\0";
+
 #[cfg(target_os = "linux")]
 #[allow(non_upper_case_globals)]
 #[export_name = "malloc_conf"]
-pub static malloc_conf: Option<&'static [u8; 63]> = Some(b"background_thread:true,dirty_decay_ms:2000,muzzy_decay_ms:2000\0");
+pub static malloc_conf: Option<&'static [u8; MALLOC_CONF.len()]> = Some(
+    match MALLOC_CONF.first_chunk::<{ MALLOC_CONF.len() }>() {
+        Some(arr) => arr,
+        None => unreachable!(),
+    },
+);
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     // Two TLS crypto backends are compiled in (the HTTPS listener's and the HTTP client's), so
     // rustls can't pick one by itself: choose it once, before anything uses TLS.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    // Prevent the Linux kernel (khugepaged on THP=[always] hosts) from promoting 4 KiB heap
+    // extents into 2 MiB transparent huge pages. Must run before Tokio spawns worker threads
+    // so all threads inherit the setting.
+    #[cfg(target_os = "linux")]
+    // SAFETY: PR_SET_THP_DISABLE takes a single boolean flag (1 = disable) and has no
+    // memory-safety invariants.
+    unsafe {
+        libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
+    }
+
+    let worker_threads = std::env::var("CONDUIT_WORKER_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .map(|n| n.clamp(1, 64))
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 6))
+                .unwrap_or(4)
+        });
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .max_blocking_threads(32)
+        .enable_all()
+        .build()?;
+    rt.block_on(async_main(worker_threads))
+}
+
+async fn async_main(worker_threads: usize) -> anyhow::Result<()> {
     let args = Args::parse();
 
     let config_path = args.config;
@@ -92,7 +131,11 @@ async fn main() -> anyhow::Result<()> {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
-    info!("Starting Conduit v{}", env!("CARGO_PKG_VERSION"));
+    info!(
+        "Starting Conduit v{} ({} runtime worker threads)",
+        env!("CARGO_PKG_VERSION"),
+        worker_threads
+    );
 
     // Ensure data dir exists
     if let Some(parent) = std::path::Path::new(&config_path).parent() {

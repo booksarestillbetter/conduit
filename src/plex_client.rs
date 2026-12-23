@@ -512,6 +512,8 @@ struct LibraryItemsContainer {
 
 #[derive(Debug, Deserialize)]
 struct LibraryItem {
+    #[serde(default)]
+    title: String,
     #[serde(rename = "ratingKey")]
     rating_key: String,
     #[serde(rename = "viewCount", default)]
@@ -565,6 +567,34 @@ impl LibraryIndex {
         }
         found
     }
+}
+
+/// Copies of a title on this server, asking only for titles that contain it. `None`: the server
+/// has no library of this type. One that Plex hasn't matched to anything counts by its name.
+pub async fn find_title(base_url: &str, token: &str, client_identifier: &str, section_type: &str, title: &str, guids: &[String]) -> anyhow::Result<Option<Vec<PlexItem>>> {
+    let sections = fetch_sections(base_url, token, client_identifier).await?;
+    let mut any = false;
+    let mut found = Vec::new();
+    for section in sections.iter().filter(|s| s.section_type == section_type) {
+        any = true;
+        let url = format!("{}/library/sections/{}/all", base_url.trim_end_matches('/'), section.key);
+        let res = identity_headers(http_client().get(&url), client_identifier)
+            .header("X-Plex-Token", token)
+            .query(&[("includeGuids", "1"), ("title", title)])
+            .send()
+            .await?
+            .error_for_status()?;
+        let items: LibraryItemsResponse = res.json().await?;
+        found.extend(
+            items
+                .media_container
+                .metadata
+                .into_iter()
+                .filter(|i| if i.guid.is_empty() { i.title.eq_ignore_ascii_case(title) } else { i.guid.iter().any(|g| guids.contains(&g.id)) })
+                .map(|i| PlexItem { rating_key: i.rating_key, watched: i.view_count > 0 }),
+        );
+    }
+    Ok(any.then_some(found))
 }
 
 /// Reads all of a server's `section_type` ("movie" or "show") libraries once, so that matching

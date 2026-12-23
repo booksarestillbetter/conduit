@@ -278,6 +278,20 @@ impl UnifiedTorrent {
             t.announce = redact_announce(&t.announce);
         }
     }
+
+    /// Removes tracker passkeys using a shared per-snapshot cache so each distinct announce
+    /// URL is parsed once across the whole torrent list.
+    pub fn redact_trackers_cached(&mut self, cache: &mut std::collections::HashMap<String, String>) {
+        for t in &mut self.tracker_stats {
+            if let Some(redacted) = cache.get(&t.announce) {
+                t.announce = redacted.clone();
+            } else {
+                let redacted = redact_announce(&t.announce);
+                cache.insert(t.announce.clone(), redacted.clone());
+                t.announce = redacted;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

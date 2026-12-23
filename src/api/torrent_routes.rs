@@ -85,12 +85,13 @@ pub async fn list_torrents(
 
     let grab_map = db.get_arr_grabs_lookup_map();
     let can_write = auth.0.has_any_scope(&["torrents:write"]);
+    let mut redact_cache = HashMap::new();
     for t in &mut torrents {
         if let Some(grab) = Database::match_grab_in_map(&grab_map, &t.hash_string, &t.name) {
             t.arr_grab = Some(grab.clone());
         }
         if !can_write {
-            t.redact_trackers();
+            t.redact_trackers_cached(&mut redact_cache);
         }
     }
 

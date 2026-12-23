@@ -4,6 +4,7 @@ import { Search, X, Tv, Film, Ghost, Eye, Inbox, ExternalLink, AlertTriangle, Lo
 import { universalSearch } from '../services/api';
 import { ArrGrabRecord, ArrLookupResult, OmbiRequestRecord, PlexScrobbleRecord, UnifiedTorrent, UniversalSearchResponse } from '../types';
 import { getEffectivePoster } from '../utils/mediaParser';
+import { openTitle } from '../utils/openTitle';
 import { safeHttpUrl } from '../utils/safeUrl';
 
 const DEBOUNCE_MS = 250;
@@ -97,7 +98,7 @@ function ArrRow({ r }: { r: ArrLookupResult }) {
             {r.title}
             {r.year ? <span className="text-slate-500"> ({r.year})</span> : null}
           </span>
-          <ExternalLink className="h-3 w-3 shrink-0 text-slate-500" />
+          {!r.in_library && <ExternalLink className="h-3 w-3 shrink-0 text-slate-500" />}
         </div>
         <div className="flex items-center space-x-2 text-[11px] text-slate-500">
           <span
@@ -195,17 +196,22 @@ export const UniversalSearch: React.FC<UniversalSearchProps> = ({ isOpen, onClos
           break;
         case 'sonarr':
         case 'radarr':
-          {
+          if (item.data.in_library && (item.kind === 'radarr' ? item.data.tmdb_id : item.data.tvdb_id)) {
+            openTitle(item.kind === 'radarr' ? { tmdb: item.data.tmdb_id } : { tvdb: item.data.tvdb_id });
+          } else {
             const url = safeHttpUrl(item.data.open_url);
             if (url) window.open(url, '_blank', 'noopener,noreferrer');
           }
           break;
         case 'grab':
-          onNavigate('/archive');
+          if (item.data.item_type === 'music') onNavigate('/archive');
+          else openTitle({ grab: item.data.id });
+          break;
+        case 'ombi':
+          openTitle(item.data.media_type === 'movie' ? { tmdb: item.data.tmdb_id } : { tvdb: item.data.tvdb_id });
           break;
         case 'scrobble':
-        case 'ombi':
-          // No dedicated page to send these to yet — showing the match here already answers
+          // Doesn't say which title it is; showing the match here already answers
           // "have we seen this before", so there's nothing further to do on select.
           break;
       }

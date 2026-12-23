@@ -51,7 +51,8 @@ picked up the same way.
 
 ### 🔔 Tells you what needs you, and nothing else
 The bell at the top right lists what needs a person: a download no app recognises, an import the app refused, a
-file nobody is tracking, an app or fetcher that's down. Each stays at the top until it's fixed or dismissed, with
+file nobody is tracking, an app or fetcher that's down. It also follows every grab until it's in Plex, and says where
+one got stuck or vanished on the way, and warns you when one is grabbed in a quality you probably didn't mean. Each stays at the top until it's fixed or dismissed, with
 a history below of what Conduit did by itself. The dashboard and Pipeline page show the same list, and new problems
 go to Mattermost, Discord, Pushover or any webhook, once.
 
@@ -93,6 +94,8 @@ go to Mattermost, Discord, Pushover or any webhook, once.
   fetchers, and tracker and engine health.
 - **Stats:** totals and 24h/7d/30d trends by fetcher, tracker and media type, top torrents, and which peer clients
   connect to you.
+- **Title page:** one page per movie or show, from the request to Plex, with every library side by side and where a download is stuck.
+- **Weekly summary:** what was added, what went wrong, which indexers gave trouble and how full your disks are.
 - **System Log:** what Conduit did and why, including outages and recoveries in plain words.
 - **Platform Health:** every background engine's state; a crashed one restarts by itself and you can see it.
 - Prometheus `/metrics` and an InfluxDB v2 pusher.
@@ -100,7 +103,7 @@ go to Mattermost, Discord, Pushover or any webhook, once.
 ### 📱 Web and mobile
 The web app updates live over one WebSocket. The Flutter mobile app ([`mobile/`](mobile/README.md)) pairs by QR code
 and shows health at a glance, torrents, the pipeline, search and the bell, where you can say what a download is (and
-add the title) from your phone.
+add the title) from your phone. You can lock it with your fingerprint or face, a PIN, or both.
 
 ### 🔒 Secure by default
 Users with roles (admin, operator, requester, viewer) and SSO through OIDC, two-factor sign-in, Argon2id

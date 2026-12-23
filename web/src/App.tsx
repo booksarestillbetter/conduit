@@ -25,6 +25,7 @@ const Settings = React.lazy(() => import('./pages/Settings').then((m) => ({ defa
 const EventsLog = React.lazy(() => import('./pages/EventsLog').then((m) => ({ default: m.EventsLog })));
 const Docs = React.lazy(() => import('./pages/Docs').then((m) => ({ default: m.Docs })));
 const PipelineBrowserLazy = React.lazy(() => import('./pages/PipelineBrowser').then((m) => ({ default: m.PipelineBrowser })));
+const TitlePageLazy = React.lazy(() => import('./pages/TitlePage').then((m) => ({ default: m.TitlePage })));
 const StatsLazy = React.lazy(() => import('./pages/Stats').then((m) => ({ default: m.Stats })));
 const StackSetupLazy = React.lazy(() => import('./pages/StackSetup').then((m) => ({ default: m.StackSetup })));
 const DaemonSettingsLazy = React.lazy(() => import('./pages/DaemonSettings').then((m) => ({ default: m.DaemonSettings })));
@@ -62,6 +63,7 @@ export const App: React.FC = () => {
 
   // Client-side URL Routing State
   const [currentRoute, setCurrentRoute] = useState(() => window.location.pathname || '/dashboard');
+  const [pageQuery, setPageQuery] = useState(() => window.location.search);
   const [activeNode, setActiveNode] = useState(() => {
     const params = new URLSearchParams(window.location.search);
     return params.get('node') || 'all';
@@ -89,6 +91,7 @@ export const App: React.FC = () => {
     window.history.pushState(null, '', pathWithQuery);
     const [path, queryString] = pathWithQuery.split('?');
     setCurrentRoute(path || '/dashboard');
+    setPageQuery(queryString ? `?${queryString}` : '');
     if (queryString) {
       const params = new URLSearchParams(queryString);
       if (params.has('node')) {
@@ -107,6 +110,7 @@ export const App: React.FC = () => {
       const path = window.location.pathname || '/dashboard';
       const params = new URLSearchParams(window.location.search);
       setCurrentRoute(path);
+      setPageQuery(window.location.search);
       setActiveNode(params.get('node') || 'all');
       setTrackerFilter(params.get('tracker') || 'all');
     };
@@ -388,6 +392,7 @@ export const App: React.FC = () => {
 
   const isFetchersView = currentRoute.startsWith('/fetchers');
   const isStatsView = currentRoute.startsWith('/stats');
+  const isTitleView = currentRoute.startsWith('/title');
   const isPipelineView = currentRoute.startsWith('/pipeline');
   const isArchiveView = currentRoute.startsWith('/archive');
   const isDashboardView = currentRoute === '/' || currentRoute.startsWith('/dashboard');
@@ -473,7 +478,7 @@ export const App: React.FC = () => {
             </React.Suspense>
           )}
 
-          {(isPipelineView || isFetcherSettingsView || isSettingsView || isLogsView || isDocsView || isStatsView || isSetupView) && (
+          {(isPipelineView || isFetcherSettingsView || isSettingsView || isLogsView || isDocsView || isStatsView || isSetupView || isTitleView) && (
             <React.Suspense fallback={<PageLoadingFallback />}>
               {isPipelineView && (
                 <PipelineBrowserLazy
@@ -488,6 +493,7 @@ export const App: React.FC = () => {
               {isDocsView && <Docs />}
               {isSetupView && <StackSetupLazy onDone={() => navigate('/dashboard')} />}
               {isStatsView && <StatsLazy />}
+              {isTitleView && <TitlePageLazy key={pageQuery} query={pageQuery} onViewTorrent={handleViewTorrentDetails} />}
             </React.Suspense>
           )}
 

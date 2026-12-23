@@ -149,6 +149,25 @@ pub fn record_match(db: &Database, inst: &Instance, item: &DlItem, m: &Match) {
     g.poster_url = m.poster_url.clone().or(g.poster_url);
     g.updated_at = Utc::now();
     let _ = db.save_arr_grab(&g);
+    follow(db, inst, item, m);
+}
+
+/// Follows it to the library like something the Arr app grabbed itself.
+fn follow(db: &Database, inst: &Instance, item: &DlItem, m: &Match) {
+    let episodes: Vec<_> = m.episode_ids.iter().zip(&m.episode_numbers).map(|(id, n)| serde_json::json!({"id": id, "seasonNumber": m.season, "episodeNumber": n})).collect();
+    let mut p = serde_json::json!({"downloadId": item.hash, "release": {"releaseTitle": item.name}});
+    match inst.app {
+        ArrApp::Radarr => p["movie"] = serde_json::json!({"id": m.movie_id, "title": m.title, "year": m.year, "tmdbId": m.tmdb_id}),
+        ArrApp::Sonarr => {
+            p["series"] = serde_json::json!({"id": m.series_id, "title": m.title, "tvdbId": m.tvdb_id});
+            p["episodes"] = episodes.into();
+        }
+        ArrApp::Lidarr => {
+            p["artist"] = serde_json::json!({"id": m.artist_id, "name": ""});
+            p["albums"] = serde_json::json!([{"id": m.album_id, "title": m.title}]);
+        }
+    }
+    crate::engines::grab_watch::on_arr_event(db, inst.app, inst.zone.as_deref(), "Grab", &p);
 }
 
 // ── Torrents added straight on a fetcher ────────────────────────────────────────────────
@@ -522,6 +541,9 @@ pub struct LibraryItem {
     pub quality_profile_id: Option<i64>,
     #[serde(default, skip_serializing)]
     pub path: Option<String>,
+    /// Minutes (per episode, for a show).
+    #[serde(default, skip_serializing)]
+    pub runtime: Option<i64>,
 }
 
 type Library = (DateTime<Utc>, Arc<Vec<LibraryItem>>);
@@ -532,7 +554,7 @@ fn library_cache() -> &'static Mutex<HashMap<Instance, Library>> {
 }
 
 /// An instance's titles, kept for ten minutes: a big Radarr library is tens of MB of JSON.
-async fn library(config: &AppConfig, inst: &Instance) -> Result<Arc<Vec<LibraryItem>>, String> {
+pub(crate) async fn library(config: &AppConfig, inst: &Instance) -> Result<Arc<Vec<LibraryItem>>, String> {
     let cached = library_cache().lock().get(inst).filter(|(at, _)| Utc::now() - *at < Duration::minutes(10)).map(|(_, l)| l.clone());
     Ok(match cached {
         Some(l) => l,
@@ -607,7 +629,7 @@ fn catalog_id(app: ArrApp, v: &serde_json::Value) -> Option<i64> {
     v[if app == ArrApp::Sonarr { "tvdbId" } else { "tmdbId" }].as_i64().filter(|i| *i > 0)
 }
 
-fn most_common<T: std::hash::Hash + Eq + Ord>(items: impl Iterator<Item = T>) -> Option<T> {
+pub(crate) fn most_common<T: std::hash::Hash + Eq + Ord>(items: impl Iterator<Item = T>) -> Option<T> {
     let mut counts: HashMap<T, usize> = HashMap::new();
     items.for_each(|i| *counts.entry(i).or_default() += 1);
     counts.into_iter().max_by(|a, b| (a.1, &b.0).cmp(&(b.1, &a.0))).map(|(i, _)| i)

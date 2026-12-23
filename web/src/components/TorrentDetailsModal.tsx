@@ -31,6 +31,7 @@ import {
   ArrowRightLeft,
 } from 'lucide-react';
 import { DetailedTorrent, TorrentStatus } from '../types';
+import { openTitle } from '../utils/openTitle';
 import { fetchTorrentDetails, enrichTorrent, setSequentialDownload, renameTorrentPath, fetchNodes, migrateTorrent } from '../services/api';
 import { useNodeCapabilities } from '../hooks/useNodeCapabilities';
 import { BandwidthChart, BandwidthDataPoint } from './BandwidthChart';
@@ -331,6 +332,16 @@ export const TorrentDetailsModal: React.FC<TorrentDetailsModalProps> = ({ compou
             </div>
           </div>
           <div className="flex items-center space-x-2">
+            {torrent?.arr_grab && torrent.arr_grab.item_type !== 'music' && (
+              <button
+                onClick={() => { onClose(); openTitle({ grab: torrent.arr_grab!.id }); }}
+                className="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-500/30 text-xs font-semibold transition-colors"
+                title="This title from request to Plex, in every library"
+              >
+                <Film className="h-3.5 w-3.5" />
+                <span>Title page</span>
+              </button>
+            )}
             {!torrent?.arr_grab && (
               <button
                 onClick={handleEnrich}

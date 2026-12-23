@@ -33,6 +33,9 @@ pub struct NodeBreakdown {
     pub size_bytes: i64,
     pub rate_download: i64,
     pub rate_upload: i64,
+    /// Free space where it downloads to (0: not known).
+    #[serde(default)]
+    pub free_bytes: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -113,6 +116,7 @@ pub fn compute_stats_snapshot(pool: &FetcherPool, db: &Database) -> StatsSnapsho
             size_bytes: 0,
             rate_download: n.rate_download,
             rate_upload: n.rate_upload,
+            free_bytes: if n.connected { n.free_space_bytes } else { 0 },
         });
     }
 
@@ -130,6 +134,7 @@ pub fn compute_stats_snapshot(pool: &FetcherPool, db: &Database) -> StatsSnapsho
             size_bytes: 0,
             rate_download: 0,
             rate_upload: 0,
+            free_bytes: 0,
         });
         node_entry.torrents += 1;
         node_entry.size_bytes += t.total_size;

@@ -1,5 +1,5 @@
 // web/src/services/api.ts
-import { Catalog, IntakeConfig, LibraryItem, NoticeList,
+import { Catalog, IntakeConfig, WeeklySummary, TitlePage, LibraryItem, NoticeList,
   AggregateStats,
   AppConfig,
   ApiTokenRecord,
@@ -1521,5 +1521,20 @@ export async function fetchIntake(): Promise<{ config: IntakeConfig; problems: s
 export async function saveIntake(config: IntakeConfig): Promise<{ config: IntakeConfig; problems: string[] }> {
   const res = await apiFetch(`${API_BASE}/api/dlclient/intake`, { method: 'PUT', headers: getAuthHeaders(), body: JSON.stringify(config) });
   if (!res.ok) return failWith(res, 'Could not save the watch folders');
+  return res.json();
+}
+
+/** How the last days went. `send` also sends it to the notification targets. */
+export async function fetchSummary(send = false): Promise<WeeklySummary> {
+  const res = await apiFetch(`${API_BASE}/api/stats/summary${send ? '/send' : ''}`, { method: send ? 'POST' : 'GET', headers: getAuthHeaders() });
+  if (!res.ok) throw new Error(send ? 'Could not send the summary' : 'Could not load the summary');
+  return res.json();
+}
+
+/** Everything about one movie or show. `query` is the page's own, like `?tmdb=1`. */
+export async function fetchTitle(query: string): Promise<TitlePage> {
+  const res = await apiFetch(`${API_BASE}/api/title${query}`, { headers: getAuthHeaders() });
+  if (res.status === 404) throw new Error("Conduit doesn't know this title");
+  if (!res.ok) throw new Error('Could not load this title');
   return res.json();
 }

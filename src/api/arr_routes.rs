@@ -1250,7 +1250,7 @@ fn distinct_in_flight_download(existing_id: Option<&str>, existing_status: &str,
 /// Plex servers an Arr instance's changes belong to: the zone's own servers, or, for the global
 /// instances and zones without their own, the servers no zone has claimed (all of them if every
 /// server belongs to a zone).
-fn zone_scoped_plex_nodes(config: &crate::config::AppConfig, zone_id: Option<&str>, plex: &crate::config::PlexConfig) -> Vec<crate::config::PlexNodeConfig> {
+pub(crate) fn zone_scoped_plex_nodes(config: &crate::config::AppConfig, zone_id: Option<&str>, plex: &crate::config::PlexConfig) -> Vec<crate::config::PlexNodeConfig> {
     if let Some(zone) = zone_id.and_then(|id| config.zones.iter().find(|z| z.id == id)) {
         if !zone.plex_node_names.is_empty() {
             return plex.nodes.iter().filter(|n| zone.plex_node_names.contains(&n.name)).cloned().collect();
@@ -1390,6 +1390,8 @@ pub async fn process_sonarr_inbound_direct(
         return Ok(Json(json!({"status": "ok", "message": "Sonarr test connection verified"})));
     }
     crate::dlclient::on_arr_event(&state, event_type, &payload);
+    crate::engines::grab_watch::on_arr_event(&state.db, crate::config::ArrApp::Sonarr, zone_id.as_deref(), event_type, &payload);
+    crate::engines::quality_watch::on_arr_event(&state, crate::config::ArrApp::Sonarr, zone_id.as_deref(), event_type, &payload);
     schedule_plex_update(&state, crate::config::ArrApp::Sonarr, event_type, &payload, zone_id.as_deref()).await;
     if event_type.eq_ignore_ascii_case("Health") || event_type.eq_ignore_ascii_case("HealthRestored") {
         return handle_arr_health_event(&state, "sonarr", &payload, zone_id.as_deref()).await;
@@ -1801,6 +1803,8 @@ pub async fn process_radarr_inbound_direct(
         return Ok(Json(json!({"status": "ok", "message": "Radarr test connection verified"})));
     }
     crate::dlclient::on_arr_event(&state, event_type, &payload);
+    crate::engines::grab_watch::on_arr_event(&state.db, crate::config::ArrApp::Radarr, zone_id.as_deref(), event_type, &payload);
+    crate::engines::quality_watch::on_arr_event(&state, crate::config::ArrApp::Radarr, zone_id.as_deref(), event_type, &payload);
     schedule_plex_update(&state, crate::config::ArrApp::Radarr, event_type, &payload, zone_id.as_deref()).await;
     if event_type.eq_ignore_ascii_case("Health") || event_type.eq_ignore_ascii_case("HealthRestored") {
         return handle_arr_health_event(&state, "radarr", &payload, zone_id.as_deref()).await;
@@ -2166,6 +2170,7 @@ pub async fn process_lidarr_inbound_direct(
         return Ok(Json(json!({"status": "ok", "message": "Lidarr test connection verified"})));
     }
     crate::dlclient::on_arr_event(&state, event_type, &payload);
+    crate::engines::grab_watch::on_arr_event(&state.db, crate::config::ArrApp::Lidarr, zone_id.as_deref(), event_type, &payload);
     if event_type.eq_ignore_ascii_case("Health") || event_type.eq_ignore_ascii_case("HealthRestored") {
         return handle_arr_health_event(&state, "lidarr", &payload, zone_id.as_deref()).await;
     }

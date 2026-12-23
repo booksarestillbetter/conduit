@@ -1,16 +1,20 @@
 //! Finds what needs a person and keeps the bell's list of it current: downloads that are stuck,
-//! downloads an Arr app won't import, and files left in the queue folders that nothing tracks.
+//! downloads an Arr app won't import, files left in the queue folders that nothing tracks, and grabs
+//! that never made it to the library or Plex (`grab_watch`).
 //! Problems close themselves once they're gone. Nothing here changes or deletes anything.
 
 use crate::config::{AppConfig, ArrApp, ConfigManager};
 use crate::db::{Database, NewNotice};
 use crate::dlclient::{is_hidden, is_hidden_entry, setup, Instance};
 use crate::engines::arr_sync::api_base;
+use crate::engines::grab_watch;
 use crate::engines::registry::{heartbeat_sleep, TaskHandle};
+use crate::fetcher::FetcherPool;
 use crate::notify::NotificationManager;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::debug;
 
@@ -48,6 +52,8 @@ pub fn sync_downloads(config: &AppConfig, db: &Database) -> Vec<NewNotice> {
         match item.status.as_str() {
             "held" if now - item.added_at < ChronoDuration::minutes(HELD_AFTER_MINS) => {}
             "held" => push("held", message),
+            // Following the grab already said why it won't be copied.
+            "added" if db.grab_reported(&item.hash) => {}
             "added" => push("stage", message),
             "staged" => push("visible", message),
             _ => push("import", message),
@@ -169,16 +175,21 @@ fn folder_entries(listing: &Value, dir: &str) -> Vec<(String, String, bool)> {
         .collect()
 }
 
-pub async fn run_attention_loop(config_mgr: ConfigManager, db: Database, handle: TaskHandle) {
+pub async fn run_attention_loop(config_mgr: ConfigManager, pool: Arc<FetcherPool>, db: Database, handle: TaskHandle) {
     let mut first_seen: HashMap<String, DateTime<Utc>> = HashMap::new();
+    let mut grabs = grab_watch::Memory::default();
     let mut passes: u64 = 0;
     loop {
         heartbeat_sleep(&handle, INTERVAL).await;
         let config = config_mgr.get().await;
         pass(&config, &db, &mut first_seen).await;
+        // After the others, so nothing is reported twice.
+        tell(&config, grab_watch::pass(&config, &pool, &db, &mut grabs).await);
         passes += 1;
         if passes.is_multiple_of(700) {
             let _ = db.notices_prune(60);
+            let _ = db.grab_watch_prune(30);
+            let _ = db.notices_expire(super::quality_watch::PREFIX, 14);
         }
     }
 }

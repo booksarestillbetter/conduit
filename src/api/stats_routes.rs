@@ -2,6 +2,8 @@
 use crate::auth::{AppState, RequireRead};
 use crate::db::Database;
 use crate::stats::{self, PeerClientSnapshot, StatsSnapshot, TopTorrentEntry, TopTorrentsPeriod, TopTorrentsSort};
+use crate::auth::RequireAdmin;
+use crate::engines::weekly_summary::{self, Summary};
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::Json;
@@ -110,4 +112,30 @@ pub async fn get_top_torrents(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(entries))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/stats/summary",
+    tag = "Stats",
+    summary = "How the last seven days went",
+    description = "What each Arr app added, what failed, which indexers gave trouble, how much was transferred, and how full the fetchers' disks are, over the last seven days. At most ten minutes old.",
+    responses((status = 200, body = Summary), (status = 401, description = "Unauthorized"))
+)]
+pub async fn get_summary(_auth: RequireRead, State(state): State<AppState>) -> Json<Summary> {
+    let config = state.config.get().await;
+    Json(weekly_summary::recent(&config, &state.fetcher_pool, &state.db).await)
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/stats/summary/send",
+    tag = "Stats",
+    summary = "Send the weekly summary now",
+    description = "Sends it to every notification target that gets summaries, and adds it to the bell's history.",
+    responses((status = 200, body = Summary), (status = 403, description = "Admins only"))
+)]
+pub async fn send_summary(_admin: RequireAdmin, State(state): State<AppState>) -> Json<Summary> {
+    let config = state.config.get().await;
+    Json(weekly_summary::send(&config, &state.fetcher_pool, &state.db).await)
 }

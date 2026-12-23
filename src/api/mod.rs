@@ -10,6 +10,7 @@ pub mod op_error;
 pub mod notice_routes;
 pub mod openapi;
 pub mod poster_routes;
+pub mod title_routes;
 pub mod search_routes;
 pub mod security;
 pub mod plex_oauth_routes;
@@ -84,6 +85,7 @@ pub fn build_api_router(state: AppState) -> Router {
 
         // Universal Search (torrents + Sonarr/Radarr catalog lookup + history)
         .route("/api/search", get(search_routes::universal_search))
+        .route("/api/title", get(title_routes::get_title))
         .route("/api/posters", get(poster_routes::get_poster))
 
         // Nodes & Fetcher Sessions
@@ -205,6 +207,8 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/api/stats/history", get(stats_routes::get_stats_history))
         .route("/api/stats/peer-clients/history", get(stats_routes::get_peer_client_history))
         .route("/api/stats/top-torrents", get(stats_routes::get_top_torrents))
+        .route("/api/stats/summary", get(stats_routes::get_summary))
+        .route("/api/stats/summary/send", post(stats_routes::send_summary))
 
         // Metrics & System
         .route("/metrics", get(metrics_routes::prometheus_metrics))

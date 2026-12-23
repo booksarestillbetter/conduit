@@ -391,6 +391,8 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/qualityprofile":
             names = ["HD-1080p", "Ultra-HD", "Any"] if zone is None else ["Ultra-HD", "Remux-2160p"]
             return self.send_json([{"id": n + 1, "name": name} for n, name in enumerate(names)])
+        if p == "/history/since":
+            return self.send_json(history_for(app, mine, int(q.get("eventType", 0))))
         if p in ("/tag", "/history", "/calendar", "/metadataprofile"):
             return self.send_json({"records": [], "totalRecords": 0} if p == "/history" else [])
         if p == "/release" and method == "GET":
@@ -557,7 +559,24 @@ def episodes_for(mine, series_id):
             continue
         for e, eid in zip(it["episodes"], it["episode_ids"]):
             out.append({"id": eid, "seriesId": series_id, "seasonNumber": it["season"], "episodeNumber": e,
-                        "title": f"Episode {e}", "hasFile": it["state"] == "seeding", "monitored": True})
+                        "title": f"Episode {e}", "hasFile": it["state"] == "seeding", "monitored": True,
+                        "airDateUtc": "2024-01-01T00:00:00Z"})
+    return out
+
+
+def history_for(app, mine, event):
+    """The last week's grabs (1), imports (3) and failed downloads (4)."""
+    out = []
+    for n, it in enumerate(mine[:9]):
+        base = {"downloadId": it["hash"].upper(), "data": {"indexer": ("BarkBay", "Fetchlight")[n % 2]}}
+        ids = {"movieId": it["arr_id"]} if app == "radarr" else {"episodeId": it["arr_id"] * 100}
+        owner = {"movie" if app == "radarr" else "series": {"title": it["title"]}}
+        if event == 1:
+            out.append({**base, **ids, "eventType": "grabbed"})
+        elif event == 3 and n % 4 != 3:
+            out.append({**base, **ids, **owner, "eventType": "downloadFolderImported"})
+        elif event == 4 and n % 4 == 3:
+            out.append({**base, **ids, "eventType": "downloadFailed"})
     return out
 
 

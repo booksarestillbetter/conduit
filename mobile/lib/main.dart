@@ -2,12 +2,14 @@ import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 import 'core/theme/conduit_theme.dart';
+import 'providers/app_lock_provider.dart';
 import 'providers/auth_provider.dart';
 import 'providers/telemetry_provider.dart';
 import 'providers/torrents_provider.dart';
 import 'providers/nodes_provider.dart';
 import 'ui/screens/setup_wizard_screen.dart';
 import 'ui/screens/main_navigation_screen.dart';
+import 'ui/screens/lock_screen.dart';
 import 'core/network/cert_pins.dart';
 
 Future<void> main() async {
@@ -25,6 +27,8 @@ class ConduitApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MultiProvider(
       providers: [
+        // Not lazy: it has to hear the back button and the app being left before anything else.
+        ChangeNotifierProvider(lazy: false, create: (_) => AppLockProvider()..load()),
         ChangeNotifierProvider(create: (_) => AuthProvider()..checkAuth()),
         ChangeNotifierProvider(create: (_) => TelemetryProvider()),
         ChangeNotifierProvider(create: (_) => TorrentsProvider()),
@@ -34,6 +38,7 @@ class ConduitApp extends StatelessWidget {
         title: 'Conduit Mobile',
         debugShowCheckedModeBanner: false,
         theme: ConduitTheme.darkTheme,
+        builder: (_, child) => AppLockGate(child: child ?? const SizedBox.shrink()),
         home: const AuthGate(),
       ),
     );

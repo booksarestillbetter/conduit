@@ -565,6 +565,39 @@ export const Docs: React.FC = () => {
             </div>
 
             <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-3">
+              <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">Grabs that don't make it</h3>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                Conduit follows every new grab until it's imported and in Plex. If one never reaches a fetcher, gets stuck, vanishes, isn't copied or imported, imports only some episodes, or doesn't show up in
+                Plex, the bell says where it stopped. It only tells you, and it doesn't need to see the download folders, so remote fetchers work too. Set how long each step may take in Settings → Arr Stack →{' '}
+                <strong>Grabs that don't make it</strong>; give <strong>Imported</strong> more time if a sync brings your files over.
+              </p>
+            </div>
+
+            <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-3">
+              <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">The title page</h3>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                Where's my movie? Search for it and pick it, or use <strong>Title page</strong> on a pipeline item or torrent. One page shows who asked for it, the copy in each library, every download with the time of
+                each step and where it's stuck, and what Plex has. A show also gets a grid of its episodes. Times are only known for steps Conduit saw, so older downloads can show a step as done without one.
+              </p>
+            </div>
+
+            <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-3">
+              <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">Quality surprises</h3>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                The bell also tells you when a movie or episode is grabbed in a quality you probably didn't mean: 4K for the regular library, another quality profile than most of the library, or a file much
+                bigger than usual for its length. It says so at grab time, so you can still remove it. Conduit never stops one itself. Choose what counts in Settings → Arr Stack → <strong>Quality surprises</strong>.
+              </p>
+            </div>
+
+            <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-3">
+              <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">Weekly summary</h3>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                Once a week Conduit sends what was added, what went wrong, which indexers gave trouble, how much moved, and how full the fetchers' disks are. Pick the day and hour in Settings → Notifications, and tick{' '}
+                <strong>Weekly Summary</strong> on the targets that should get it. The last 7 days are always on the Stats page.
+              </p>
+            </div>
+
+            <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-3">
               <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">When it doesn't import by itself</h3>
               <p className="text-xs text-slate-400 leading-relaxed">
                 After 20 minutes, if the Arr app's queue says the download needs help, Conduit does what you'd do in its Manual Import screen: it fills in the movie or episodes from the grab,

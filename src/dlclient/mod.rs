@@ -423,12 +423,12 @@ pub fn on_arr_event(state: &AppState, event_type: &str, payload: &serde_json::Va
 }
 
 /// The Arr instance for an item, and its API base.
-fn arr_for(config: &AppConfig, app: ArrApp, zone: Option<&str>) -> Option<(String, String)> {
+pub(crate) fn arr_for(config: &AppConfig, app: ArrApp, zone: Option<&str>) -> Option<(String, String)> {
     let node = config.arr_for_zone(app, zone)?;
     Some((crate::engines::arr_sync::api_base(app, node), node.api_key.clone()))
 }
 
-async fn arr_get(client: &reqwest::Client, base: &str, key: &str, path: &str) -> Result<serde_json::Value, String> {
+pub(crate) async fn arr_get(client: &reqwest::Client, base: &str, key: &str, path: &str) -> Result<serde_json::Value, String> {
     let res = client.get(format!("{base}{path}")).header("X-Api-Key", key).send().await.map_err(|e| crate::net::error_text(&e))?;
     let status = res.status();
     if !status.is_success() {
@@ -441,16 +441,90 @@ async fn arr_get(client: &reqwest::Client, base: &str, key: &str, path: &str) ->
 /// download from the client right after importing it, which can be the first Conduit hears of the
 /// import when the instance doesn't send its webhooks here.
 pub async fn imported_per_history(config: &AppConfig, app: ArrApp, zone: Option<&str>, hash: &str) -> bool {
-    let Some((base, key)) = arr_for(config, app, zone) else { return false };
-    let path = format!("/history?page=1&pageSize=50&downloadId={}", hash.to_ascii_uppercase());
-    let Ok(v) = arr_get(crate::api::shared_http_client(), &base, &key, &path).await else { return false };
-    v.get("records").and_then(|r| r.as_array()).is_some_and(|records| {
+    history_of(config, app, zone, hash).await.is_some_and(|records| {
         records.iter().any(|r| {
             let event = r.get("eventType").and_then(|e| e.as_str()).unwrap_or("").to_ascii_lowercase();
-            let same = r.get("downloadId").and_then(|d| d.as_str()).is_some_and(|d| d.eq_ignore_ascii_case(hash));
-            same && event.contains("imported") && !event.contains("failed")
+            event.contains("imported") && !event.contains("failed")
         })
     })
+}
+
+/// What the Arr app's history says about one download. `None`: it didn't answer.
+pub async fn history_of(config: &AppConfig, app: ArrApp, zone: Option<&str>, download_id: &str) -> Option<Vec<serde_json::Value>> {
+    let (base, key) = arr_for(config, app, zone)?;
+    // Arr apps keep an infohash in capitals, and compare it as it is.
+    let id = if download_id.bytes().all(|b| b.is_ascii_hexdigit()) { download_id.to_ascii_uppercase() } else { download_id.to_string() };
+    let path = format!("/history?page=1&pageSize=500&downloadId={}", urlencoding::encode(&id));
+    let v = arr_get(crate::api::shared_http_client(), &base, &key, &path).await.ok()?;
+    let records = v.get("records")?.as_array()?;
+    Some(records.iter().filter(|r| r.get("downloadId").and_then(|d| d.as_str()).is_some_and(|d| d.eq_ignore_ascii_case(download_id))).cloned().collect())
+}
+
+/// What's used of an Arr history record. A week of Lidarr's can be 90 MB, nearly all of it things
+/// like retagged files, so only the wanted events are asked for and the rest of each is dropped.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HistoryRecord {
+    pub event_type: String,
+    pub download_id: Option<String>,
+    pub movie_id: Option<i64>,
+    pub episode_id: Option<i64>,
+    pub track_id: Option<i64>,
+    pub data: HistoryData,
+    pub movie: Option<HistoryOwner>,
+    pub series: Option<HistoryOwner>,
+    pub artist: Option<HistoryOwner>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct HistoryData {
+    pub indexer: Option<String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct HistoryOwner {
+    #[serde(alias = "artistName")]
+    pub title: String,
+}
+
+/// An Arr app's grabs, imports and failed downloads since then. `None`: it didn't answer.
+pub async fn history_since(config: &AppConfig, inst: &Instance, from: DateTime<Utc>) -> Option<Vec<HistoryRecord>> {
+    let (base, key) = arr_for(config, inst.app, inst.zone.as_deref())?;
+    let include = match inst.app {
+        ArrApp::Radarr => "includeMovie",
+        ArrApp::Sonarr => "includeSeries",
+        ArrApp::Lidarr => "includeArtist",
+    };
+    let get = |event: u8, include: String| {
+        let url = format!("{base}/history/since?date={}&eventType={event}{include}", from.format("%Y-%m-%dT%H:%M:%SZ"));
+        let request = crate::api::shared_http_client().get(url).header("X-Api-Key", &key);
+        async move {
+            let res = request.send().await.ok()?.error_for_status().ok()?;
+            serde_json::from_slice::<Vec<HistoryRecord>>(&res.bytes().await.ok()?).ok()
+        }
+    };
+    // The same numbers in all three apps: 1 grabbed, 3 imported, 4 failed.
+    let (grabbed, imported, failed) = tokio::join!(get(1, String::new()), get(3, format!("&{include}=true")), get(4, String::new()));
+    let mut all = grabbed?;
+    all.extend(imported?);
+    all.extend(failed?);
+    Some(all)
+}
+
+/// One movie or series, as the Arr app has it now.
+pub(crate) async fn library_entry(config: &AppConfig, inst: &Instance, id: i64) -> Option<intake::LibraryItem> {
+    let (base, key) = arr_for(config, inst.app, inst.zone.as_deref())?;
+    let kind = if inst.app == ArrApp::Sonarr { "series" } else { "movie" };
+    let v = arr_get(crate::api::shared_http_client(), &base, &key, &format!("/{kind}/{id}")).await.ok()?;
+    serde_json::from_value(v).ok()
+}
+
+pub(crate) async fn quality_profiles(config: &AppConfig, inst: &Instance) -> Option<Vec<intake::QualityProfile>> {
+    let (base, key) = arr_for(config, inst.app, inst.zone.as_deref())?;
+    let v = arr_get(crate::api::shared_http_client(), &base, &key, "/qualityprofile").await.ok()?;
+    Some(v.as_array()?.iter().filter_map(|p| Some(intake::QualityProfile { id: p["id"].as_i64()?, name: p["name"].as_str()?.to_string() })).collect())
 }
 
 fn rejections(file: &serde_json::Value) -> Vec<String> {

@@ -203,12 +203,18 @@ else
 fi
 
 # 5. Generate Dynamic Nginx Configuration
+NGINX_WORKERS="${CONDUIT_NGINX_WORKERS:-2}"
+if [ "$NGINX_WORKERS" != "auto" ] && ! [[ "$NGINX_WORKERS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "[CONDUIT] Invalid CONDUIT_NGINX_WORKERS='${NGINX_WORKERS}', falling back to 2."
+    NGINX_WORKERS=2
+fi
+
 mkdir -p /etc/nginx/conf.d /etc/nginx/sites-enabled /var/log/nginx /var/cache/nginx
 rm -f /etc/nginx/conf.d/*.conf /etc/nginx/sites-enabled/* /etc/nginx/sites-available/*
 
 cat << 'EOF' > /etc/nginx/nginx.conf
 user www-data;
-worker_processes auto;
+worker_processes __CONDUIT_NGINX_WORKERS__;
 pid /run/nginx.pid;
 # Logs go to the container's output (docker logs), not to files that grow inside the container.
 error_log /dev/stderr warn;
@@ -258,6 +264,7 @@ http {
     include /etc/nginx/conf.d/*.conf;
 }
 EOF
+sed -i "s/__CONDUIT_NGINX_WORKERS__/${NGINX_WORKERS}/" /etc/nginx/nginx.conf
 
 # Build Server Block
 if [ "$USE_SSL" = "true" ]; then

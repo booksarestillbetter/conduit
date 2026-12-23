@@ -86,6 +86,9 @@ pub struct FetcherPool {
     /// cache write lock; looking the kind up through `clients` there deadlocks the two. This is a
     /// leaf lock: nothing else is ever acquired while holding it.
     node_kinds: RwLock<HashMap<String, RetrieverClientType>>,
+    /// Monotonic counter bumped on every cache or active circuit-breaker mutation so the
+    /// telemetry publisher can skip diffing when nothing changed since the previous tick.
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl Default for FetcherPool {
@@ -107,7 +110,16 @@ impl FetcherPool {
             capabilities: RwLock::new(HashMap::new()),
             native_breakers: RwLock::new(HashMap::new()),
             node_kinds: RwLock::new(HashMap::new()),
+            generation: std::sync::atomic::AtomicU64::new(1),
         }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn bump_generation(&self) {
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     pub fn sync_nodes_from_config(&self, config: &AppConfig) {
@@ -150,6 +162,7 @@ impl FetcherPool {
         self.capabilities.write().retain(|n, _| keep(n));
         self.native_breakers.write().retain(|n, _| keep(n));
         self.slow_info.write().retain(|n, _| keep(n));
+        self.bump_generation();
 
         // Add or update nodes only when config actually changed or client missing
         for (name, node_cfg) in &config.nodes {
@@ -480,6 +493,7 @@ impl FetcherPool {
                     return Ok(());
                 }
                 self.cache.write().insert(node_name, cached);
+                self.bump_generation();
                 Ok(())
             }
             Err(e) => {
@@ -502,6 +516,7 @@ impl FetcherPool {
 
                 warn!("Failed to poll fetcher node {}: {}", node_name, e);
                 let mut cache_write = self.cache.write();
+                self.bump_generation();
                 if let Some(cached) = cache_write.get_mut(&node_name) {
                     cached.last_error = Some(e.to_string());
                     // A single slow or dropped poll on a busy daemon isn't an outage: keep
@@ -594,6 +609,7 @@ impl FetcherPool {
         // `clients` then `cache`, so taking them the other way round here could deadlock.
         let client_type = self.get_client(node_name).map(|c| c.client_type()).unwrap_or_default();
         let mut cache_write = self.cache.write();
+        self.bump_generation();
         cache_write.insert(
             node_name.to_string(),
             CachedNodeData {
@@ -987,10 +1003,12 @@ impl FetcherPool {
 
     pub fn set_active_breaker(&self, host: String, breaker: ActiveCircuitBreaker) {
         self.active_breakers.write().insert(host, breaker);
+        self.bump_generation();
     }
 
     pub fn remove_active_breaker(&self, host: &str) {
         self.active_breakers.write().remove(host);
+        self.bump_generation();
     }
 
     /// Fast hash lookup across cached nodes without cloning or sorting all torrents.

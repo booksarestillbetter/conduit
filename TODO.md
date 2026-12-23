@@ -44,19 +44,20 @@ Conduit provides a unified, multi-daemon control plane, real-time telemetry hub,
   - Native mobile alerts for downloads staged, torrents broken/recovered, and kibble requests.
 - [ ] **Interactive Bandwidth Charts & Contributor Breakdown**:
   - Touch-interactive live bandwidth history on mobile with pinch-to-zoom.
-- [ ] **Biometric Unlock (FaceID / Fingerprint)**:
+- [x] **Biometric Unlock (FaceID / Fingerprint)**:
   - Secure biometric app lock for stored pairing credentials.
 
 ### 🔒 5. Enterprise Security, SSO & Authentication
-- [ ] **OIDC / OAuth2 SSO Integration**:
+- [x] **OIDC / OAuth2 SSO Integration**:
   - Support SSO login via Authentik, Authelia, Keycloak, and Google OAuth.
-- [ ] **Role-Based Access Control (RBAC)**:
+- [x] **Role-Based Access Control (RBAC)**:
   - Multi-user support with `Admin`, `Operator`, `Viewer`, and `Requester` permission tiers.
-- [ ] **Automated S3 / WebDAV Off-site Encrypted Backup**:
+- [x] **Automated S3 / WebDAV Off-site Encrypted Backup**:
   - Scheduled daily/weekly database and configuration backups pushed to S3/Backblaze B2/WebDAV.
 
 ### 🩺 6. Diagnostics, Observability & Hardening
-- [ ] **Hardlink & Symlink Staging Health Checker**:
+- [x] **Hardlink & Symlink Staging Health Checker**:
   - Background daemon to verify file integrity and detect broken links between download store and library.
-- [ ] **Packaged Grafana Dashboards & Prometheus Alerts**:
-  - Ready-to-import Grafana dashboard templates for cluster bandwidth, swarm health, and Arr pipeline throughput.
+- [x] **Packaged Grafana Dashboard** (`deploy/monitoring/`)
+- [ ] **Prometheus Alerts**:
+  - Ready-made alert rules to go with the dashboard.

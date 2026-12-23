@@ -14,11 +14,14 @@ const PIPELINE_ITEMS_CAP = 150;
 
 const WS_RECONNECT_MIN_MS = 1000;
 const WS_RECONNECT_MAX_MS = 30000;
-// True fallback cadence while the WS is down; once connected this backs way off since the WS
-// already pushes updates roughly every second — polling on top of that at the same rate was
-// pure duplicate traffic for no freshness benefit.
+// True fallback cadence while the WS is down. Once connected, the WS pushes telemetry deltas
+// directly, so we stop polling `/api/torrents` entirely until disconnect, resync, or long idle.
 const POLL_INTERVAL_DISCONNECTED_MS = 2000;
-const POLL_INTERVAL_CONNECTED_MS = 30000;
+const VISIBILITY_RESYNC_MS = 5 * 60 * 1000;
+// The server sends something every second. Silence this long means the connection is dead even if
+// the browser still calls it open (a laptop that slept, a network that changed).
+const WS_SILENT_MS = 15000;
+const WS_WATCH_MS = 5000;
 
 // Global in-memory cache to eliminate loading flashes on route changes
 let globalCachedStats: AggregateStats | null = null;
@@ -29,6 +32,36 @@ let globalCachedTorrents: UnifiedTorrent[] = [];
 export function clearTelemetryCache() {
   globalCachedStats = null;
   globalCachedTorrents = [];
+}
+
+function arrGrabUnchanged(a?: ArrGrabRecord | null, b?: ArrGrabRecord | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.id === b.id &&
+    a.title === b.title &&
+    a.year === b.year &&
+    a.poster_url === b.poster_url &&
+    a.indexer === b.indexer &&
+    a.quality === b.quality &&
+    a.item_type === b.item_type &&
+    a.status === b.status &&
+    a.re_searched === b.re_searched &&
+    a.re_search_count === b.re_search_count &&
+    a.updated_at === b.updated_at &&
+    a.tmdb_id === b.tmdb_id &&
+    a.tvdb_id === b.tvdb_id &&
+    a.imdb_id === b.imdb_id &&
+    a.series_id === b.series_id &&
+    a.movie_id === b.movie_id &&
+    a.artist_id === b.artist_id &&
+    a.album_id === b.album_id &&
+    a.zone_id === b.zone_id &&
+    a.season_number === b.season_number &&
+    a.episode_numbers === b.episode_numbers &&
+    a.release_title === b.release_title &&
+    a.scene_name === b.scene_name
+  );
 }
 
 function torrentRowUnchanged(a: UnifiedTorrent, b: UnifiedTorrent): boolean {
@@ -68,7 +101,7 @@ function torrentRowUnchanged(a: UnifiedTorrent, b: UnifiedTorrent): boolean {
     ) &&
     // Enrichment fills in titles, posters and IDs after the grab is linked; any change
     // to the linked record must re-render the row.
-    JSON.stringify(a.arr_grab ?? null) === JSON.stringify(b.arr_grab ?? null)
+    arrGrabUnchanged(a.arr_grab, b.arr_grab)
   );
 }
 
@@ -215,6 +248,52 @@ export function useTelemetry(
       ]).catch(() => {});
     };
 
+    let pollTimeout: ReturnType<typeof setTimeout> | undefined;
+    let hiddenAt: number | null = null;
+    // Counts live updates; an answer that was asked for before the last one is out of date.
+    let liveUpdates = 0;
+    let lastMessageAt = Date.now();
+
+    const fetchOnce = async () => {
+      const asOf = liveUpdates;
+      try {
+        const [st, tr] = await Promise.all([fetchStats(), fetchTorrents()]);
+        if (!unmounted && asOf === liveUpdates) {
+          if (st) {
+            globalCachedStats = st;
+            setStats(st);
+          }
+          if (Array.isArray(tr)) {
+            setAllTorrents((prev) => {
+              const merged = mergeTorrentsPreservingRefs(prev, tr);
+              globalCachedTorrents = merged;
+              return merged;
+            });
+          }
+        }
+      } catch {
+        // Silently handle poll errors if unauthenticated or network hiccup
+      }
+    };
+
+    const stopPolling = () => {
+      if (pollTimeout !== undefined) {
+        clearTimeout(pollTimeout);
+        pollTimeout = undefined;
+      }
+    };
+
+    const scheduleFallbackPoll = () => {
+      if (unmounted || stopReconnecting || isConnectedRef.current) return;
+      stopPolling();
+      pollTimeout = setTimeout(async () => {
+        pollTimeout = undefined;
+        if (unmounted || stopReconnecting || isConnectedRef.current) return;
+        await fetchOnce();
+        scheduleFallbackPoll();
+      }, POLL_INTERVAL_DISCONNECTED_MS);
+    };
+
     const connectWs = async () => {
       if (unmounted || stopReconnecting) return;
 
@@ -235,18 +314,22 @@ export function useTelemetry(
         wsRef.current = ws;
 
         ws.onopen = () => {
-          if (!unmounted) {
+          if (!unmounted && wsRef.current === ws) {
+            lastMessageAt = Date.now();
             setIsConnected(true);
             isConnectedRef.current = true;
+            stopPolling();
             reconnectDelayRef.current = WS_RECONNECT_MIN_MS;
             ws.send(JSON.stringify({ type: 'subscribe', topics: CHANNEL_TOPICS }));
           }
         };
 
         ws.onmessage = (event) => {
-          if (unmounted) return;
+          if (unmounted || wsRef.current !== ws) return;
+          lastMessageAt = Date.now();
           try {
             const data = JSON.parse(event.data);
+            if (data.type === 'telemetry' || data.type === 'telemetry_delta') liveUpdates += 1;
             if (data.type === 'channel') {
               if (data.topic === 'pipeline' && data.data) {
                 const updated = data.data as ArrGrabRecord;
@@ -266,7 +349,8 @@ export function useTelemetry(
                 setNoticesTick((t) => t + 1);
               }
             } else if (data.type === 'resync') {
-              // This connection fell behind and missed some updates: reload the lists.
+              // This connection fell behind and missed some updates: reload the lists. The
+              // server sent the full torrent list just before this.
               refreshChannelData();
             } else if (data.type === 'telemetry') {
               if (data.stats) {
@@ -313,9 +397,10 @@ export function useTelemetry(
         };
 
         ws.onclose = () => {
-          if (!unmounted) {
+          if (!unmounted && wsRef.current === ws) {
             setIsConnected(false);
             isConnectedRef.current = false;
+            scheduleFallbackPoll();
             scheduleReconnect(connectWs);
           }
         };
@@ -325,57 +410,59 @@ export function useTelemetry(
             ws.close();
           }
         };
-      } catch (err) {
+      } catch {
         if (!unmounted) {
           setIsConnected(false);
           isConnectedRef.current = false;
+          scheduleFallbackPoll();
           scheduleReconnect(connectWs);
         }
       }
     };
 
-    connectWs();
+    // Closing a dead connection can take the browser minutes, so let go of it and start over.
+    const replaceSilentWs = () => {
+      if (unmounted || stopReconnecting || !isConnectedRef.current || Date.now() - lastMessageAt < WS_SILENT_MS) return;
+      const dead = wsRef.current;
+      wsRef.current = null;
+      dead?.close();
+      setIsConnected(false);
+      isConnectedRef.current = false;
+      scheduleFallbackPoll();
+      scheduleReconnect(connectWs);
+      refreshChannelData();
+    };
+    const watchTimer = setInterval(replaceSilentWs, WS_WATCH_MS);
 
-    // 2. Fallback polling loop. True fallback cadence (2s) while the WS is down; once connected
-    // this backs off to a slow safety net (30s) instead of duplicating what the WS already pushes
-    // roughly every second. Also doubles as the instant-first-paint fetch (runs immediately on
-    // mount, before the WS ticket round trip even completes) for the pipeline/events/arr-stats/
-    // platform-health channels below, each of which otherwise only updates via WS push.
-    let pollTimeout: any;
-    const poll = async () => {
-      try {
-        const [st, tr] = await Promise.all([fetchStats(), fetchTorrents()]);
-        if (!unmounted) {
-          if (st) {
-            globalCachedStats = st;
-            setStats(st);
-          }
-          if (Array.isArray(tr)) {
-            setAllTorrents((prev) => {
-              const merged = mergeTorrentsPreservingRefs(prev, tr);
-              globalCachedTorrents = merged;
-              return merged;
-            });
-          }
-        }
-      } catch (e) {
-        // Silently handle poll errors if unauthenticated or network hiccup
-      } finally {
-        if (!unmounted) {
-          const delay = isConnectedRef.current ? POLL_INTERVAL_CONNECTED_MS : POLL_INTERVAL_DISCONNECTED_MS;
-          pollTimeout = setTimeout(poll, delay);
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        hiddenAt = Date.now();
+      } else if (hiddenAt !== null) {
+        const awayMs = Date.now() - hiddenAt;
+        hiddenAt = null;
+        if (awayMs >= VISIBILITY_RESYNC_MS && !unmounted && !stopReconnecting) {
+          refreshChannelData();
+          if (!isConnectedRef.current) void fetchOnce();
         }
       }
     };
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
-    poll(); // Initial poll, then self-schedules based on connection state
+    connectWs();
+
+    // Instant first-paint fetch before WS connects; once connected, WS drives all updates.
+    void fetchOnce().then(() => {
+      scheduleFallbackPoll();
+    });
 
     refreshChannelData();
 
     return () => {
       unmounted = true;
       window.removeEventListener('conduit:session-expired', onSessionExpired);
-      clearTimeout(pollTimeout);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      stopPolling();
+      clearInterval(watchTimer);
       clearTimeout(reconnectTimeoutRef.current);
       if (wsRef.current) {
         wsRef.current.close();

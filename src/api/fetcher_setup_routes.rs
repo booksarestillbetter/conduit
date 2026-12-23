@@ -350,7 +350,7 @@ async fn blackhole_checks(config: &AppConfig, node_key: &str, node_name: &str, c
     let claims = |z: &crate::config::ZoneConfig| z.fetcher_node_names.iter().any(|n| n.eq_ignore_ascii_case(node_key) || n.eq_ignore_ascii_case(node_name));
     let zoned = config.zones.iter().any(claims);
 
-    let mut out = Vec::new();
+    let mut targets = Vec::new();
     for app in ArrApp::ALL {
         for inst in config.arr_instances(app) {
             // A fetcher a zone claims feeds that zone's apps; any other fetcher feeds the global ones.
@@ -361,6 +361,14 @@ async fn blackhole_checks(config: &AppConfig, node_key: &str, node_name: &str, c
             if !relevant || inst.node.base_url.trim().is_empty() {
                 continue;
             }
+            targets.push((app, inst));
+        }
+    }
+
+    let per_instance = futures_util::future::join_all(targets.into_iter().map(|(app, inst)| {
+        let queue_dirs = &queue_dirs;
+        async move {
+            let mut local = Vec::new();
             let zone_name = inst.zone.map(|z| z.name.clone());
             let base = BlackholeCheck {
                 app: app.key().to_string(),
@@ -382,12 +390,12 @@ async fn blackhole_checks(config: &AppConfig, node_key: &str, node_name: &str, c
             let clients: Vec<Value> = match res {
                 Ok(r) if r.status().is_success() => r.json().await.unwrap_or_default(),
                 Ok(r) => {
-                    out.push(BlackholeCheck { error: Some(format!("{} answered HTTP {}", inst.node.name, r.status())), ..base });
-                    continue;
+                    local.push(BlackholeCheck { error: Some(format!("{} answered HTTP {}", inst.node.name, r.status())), ..base });
+                    return local;
                 }
                 Err(e) => {
-                    out.push(BlackholeCheck { error: Some(crate::api::arr_routes::describe_request_error(&e)), ..base });
-                    continue;
+                    local.push(BlackholeCheck { error: Some(crate::api::arr_routes::describe_request_error(&e)), ..base });
+                    return local;
                 }
             };
             let field = |c: &Value, name: &str| -> String {
@@ -410,8 +418,8 @@ async fn blackhole_checks(config: &AppConfig, node_key: &str, node_name: &str, c
                 } else {
                     format!("{} has no Torrent Blackhole download client turned on. Add one under Settings → Download Clients.", inst.node.name)
                 };
-                out.push(BlackholeCheck { notes: vec![note], ..base });
-                continue;
+                local.push(BlackholeCheck { notes: vec![note], ..base });
+                return local;
             }
             for c in blackholes {
                 let name = c.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
@@ -430,8 +438,8 @@ async fn blackhole_checks(config: &AppConfig, node_key: &str, node_name: &str, c
                     }
                     None => (None, None),
                 };
-                let (t_ok, w_ok, notes) = judge_blackhole(app, &name, &torrent_folder, &watch_folder, &queue_dirs, fetcher_watch, seen);
-                out.push(BlackholeCheck {
+                let (t_ok, w_ok, notes) = judge_blackhole(app, &name, &torrent_folder, &watch_folder, queue_dirs, fetcher_watch, seen);
+                local.push(BlackholeCheck {
                     client: name,
                     torrent_folder: Some(torrent_folder).filter(|s| !s.is_empty()),
                     watch_folder: Some(watch_folder).filter(|s| !s.is_empty()),
@@ -441,9 +449,12 @@ async fn blackhole_checks(config: &AppConfig, node_key: &str, node_name: &str, c
                     ..base.clone()
                 });
             }
+            local
         }
-    }
-    out
+    }))
+    .await;
+
+    per_instance.into_iter().flatten().collect()
 }
 
 // ── GET /api/fetchers/{node}/setup ──────────────────────────────────────────

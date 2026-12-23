@@ -38,6 +38,8 @@ pub(crate) fn run_purge(db: &Database, days: u32) -> crate::db::RetentionPurgeSu
     match db.purge_history_older_than(cutoff) {
         Ok(summary) => {
             if summary.total() > 0 {
+                // Up to about 20 MB a day.
+                db.incremental_vacuum(5000);
                 let msg = format!(
                     "Purged {} row(s) older than {} day(s): {} event log(s), {} Plex scrobble(s), {} Ombi request(s), {} grab history row(s)",
                     summary.total(), days, summary.event_logs, summary.plex_scrobbles, summary.ombi_requests, summary.arr_grab_history

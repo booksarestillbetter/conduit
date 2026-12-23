@@ -26,6 +26,7 @@ import {
 } from '../types';
 import { fetchCurrentStats, fetchStatsHistory, fetchPeerClientHistory, fetchTopTorrents } from '../services/api';
 import { StatsTrendChart } from '../components/StatsTrendChart';
+import { WeekCard } from '../components/WeekCard';
 import { formatBytes } from '../utils/format';
 
 
@@ -205,6 +206,8 @@ export const Stats: React.FC = () => {
           <div className="mt-2 text-2xl font-bold font-mono text-sky-400">{formatSpeed(current?.total_upload_speed ?? 0)}</div>
         </div>
       </div>
+
+      <WeekCard />
 
       {/* Range toggle for the trend charts + peer-client sample below */}
       <div className="flex items-center justify-end space-x-1 bg-slate-950/60 p-1 rounded-xl border border-slate-800/60 w-fit ml-auto">

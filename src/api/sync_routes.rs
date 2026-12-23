@@ -603,6 +603,7 @@ pub async fn notify_download(
     let copy_ok = payload.copy_ok.unwrap_or(true);
     crate::api::fetcher_setup_routes::record_staged(&node_str, &name_str, copy_ok);
     crate::dlclient::on_staged(&db, &*config_mgr.get().await, payload.hash.as_deref(), &name_str, &node_str, &target_str, copy_ok);
+    crate::engines::grab_watch::on_staged(&db, payload.hash.as_deref(), &name_str, &node_str, copy_ok);
     if !copy_ok {
         let _ = db.log_event(
             "fetcher_hook",

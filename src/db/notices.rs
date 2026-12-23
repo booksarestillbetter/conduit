@@ -14,7 +14,9 @@ pub struct Notice {
     pub id: i64,
     /// Identifies the problem, so the same one is never listed twice.
     pub key: String,
-    /// `match`, `import`, `stage`, `visible`, `held`, `queue`, `file`, `watch`, `service` or `info`.
+    /// `match`, `import`, `stage`, `visible`, `held`, `queue`, `file`, `watch`, `service`,
+    /// `incomplete` (a grab that didn't make it to the library or Plex),
+    /// `quality` (a grab in a quality nobody expects) or `info`.
     pub kind: String,
     pub status: String,
     pub title: String,

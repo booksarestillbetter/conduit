@@ -1,4 +1,5 @@
 import {   Plus, Trash2,  Send } from 'lucide-react';
+import { WeeklySummaryPanel } from '../../components/WeeklySummaryPanel';
 import { NotificationChannel, NotificationTarget, NOTIFICATION_CATEGORIES } from '../../types';
 import type { AppConfig } from '../../types';
 import type { SettingsState } from './state';
@@ -13,6 +14,8 @@ export default function NotifyTab({ s, config }: { s: SettingsState; config: App
     defaultChannelFor,
     CHANNEL_LABELS,
     CATEGORY_LABELS,
+    handleSave,
+    saving,
   } = s;
   return (
     <>
@@ -362,6 +365,7 @@ export default function NotifyTab({ s, config }: { s: SettingsState; config: App
           );
         })}
       </div>
+      <div className="mt-6"><WeeklySummaryPanel config={config} setConfig={setConfig} onSave={handleSave} saving={saving} /></div>
     </>
   );
 }
