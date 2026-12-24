@@ -3,6 +3,7 @@ import '../../core/network/cert_pins.dart';
 import '../widgets/trust_certificate_dialog.dart';
 import 'package:provider/provider.dart';
 import '../../core/constants/app_colors.dart';
+import '../layout/adaptive.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/telemetry_provider.dart';
 import '../../providers/app_lock_provider.dart';
@@ -22,7 +23,7 @@ class SettingsScreen extends StatelessWidget {
       appBar: AppBar(
         title: const Text('Conduit Mobile Settings'),
       ),
-      body: ListView(
+      body: ReadableWidth(maxWidth: 680, child: ListView(
         padding: const EdgeInsets.all(16),
         children: [
           // Connection Info Card
@@ -191,7 +192,7 @@ class SettingsScreen extends StatelessWidget {
             ),
           ),
         ],
-      ),
+      )),
     );
   }
 }

@@ -46,6 +46,11 @@ const shots = [
   { name: 'pipeline', path: '/pipeline' },
   { name: 'media-timeline', path: '/pipeline', run: `await openRow('View Media Details', 'Silence of the Labs'); await clickText('Lifecycle & Timeline');` },
   { name: 'release-search', path: '/pipeline', run: `await openRow('View Media Details', 'Barkfast Club'); await clickText('Interactive Release Search');`, wait: 2500 },
+  { name: 'title-page', path: '/title?tmdb=927900', wait: 2500 },
+  { name: 'add-title', path: '/dashboard', run: `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true, bubbles: true })); await sleep(800);
+    const i = document.querySelector('input[placeholder^="Search fetchers"]'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(i, 'wrath of kennel');
+    i.dispatchEvent(new Event('input', { bubbles: true })); await sleep(2000);
+    [...document.querySelectorAll('[role=option]')].find((e) => e.innerText.includes('Add New')).click();`, wait: 2000 },
   { name: 'stats', path: '/stats', run: `await clickText('7d');`, wait: 3000 },
   { name: 'archive', path: '/archive' },
   { name: 'system-log', path: '/logs' },

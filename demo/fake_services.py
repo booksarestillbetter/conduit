@@ -359,8 +359,14 @@ class Handler(BaseHTTPRequestHandler):
                 if i["id"] == iid:
                     return self.send_json(i)
             return self.send_json({"message": "NotFound"}, 404)
-        if p in ("/series/lookup", "/movie/lookup"):
-            return self.send_json([])
+        if p == f"/{resource}/lookup":
+            return self.send_json(lookup(app, zone, q.get("term", ""), self.base()))
+        if p == f"/{resource}" and method == "POST":
+            body = self.read_body()
+            log(f"{self.label()}: added {body.get('title')} {body.get('addOptions')}")
+            body["id"] = 50_000 + len(ADDED)
+            ADDED.append((app, zone, body))
+            return self.send_json(body, 201)
         if p == "/episode":
             return self.send_json(episodes_for(mine, int(q.get("seriesId", 0))))
         if p == "/queue":
@@ -442,6 +448,14 @@ class Handler(BaseHTTPRequestHandler):
                      ("3", "Music", "artist", "/media/Music")])
             return self.send_json({"MediaContainer": {"Directory": [
                 {"key": k, "title": t, "type": ty, "Location": [{"id": int(k), "path": p}]} for k, t, ty, p in libs]}})
+        if url.path in ("/library/sections/1/all", "/library/sections/2/all"):
+            app = "radarr" if url.path.endswith("1/all") else "sonarr"
+            idk = "tmdb" if app == "radarr" else "tvdb"
+            title = parse_qs(url.query).get("title", [""])[0].lower()
+            have = {i[idk + "_id"]: i for i in ITEMS if i["app"] == app and i["zone"] == ("4k" if uhd else None)
+                    and i["state"] in ("seeding", "imported_old", "unregistered") and title in i["title"].lower()}
+            return self.send_json({"MediaContainer": {"size": len(have), "Metadata": [
+                {"ratingKey": str(n), "title": i["title"], "Guid": [{"id": f"{idk}://{n}"}]} for n, i in have.items()]}})
         if "/refresh" in url.path:
             log(f"{self.node}: rescan {url.path}?{url.query}")
             return self.send_json({})
@@ -499,6 +513,25 @@ def images(base, poster):
              "remoteUrl": f"{base}/MediaCover/{poster}.jpg"}]
 
 
+ADDED = []  # (app, zone, item) added through Conduit since the demo started
+
+
+def lookup(app, zone, term, base):
+    """The catalog search: what's in the library, then titles that could be added."""
+    key = "tmdbId" if app == "radarr" else "tvdbId"
+    have = [i for i in arr_items(app, zone, base) if key in i]
+    known = {i[key] for i in have}
+    others = [{**i, "id": 0} for z in (None, "4k") if z != zone for i in arr_items(app, z, base) if key in i]
+    others += [{"title": t, "year": y, key: n, "images": [], "titleSlug": library.slug(t),
+                "overview": f"{t}, as nobody has seen it yet: a good dog, a hard choice and one very large bone."}
+               for t, y, n in library.NEW_TITLES[app]]
+    found = have + [i for i in others if i[key] not in known]
+    if ":" in term:
+        return [i for i in found if str(i[key]) == term.split(":")[1]]
+    words = term.lower().split()
+    return [i for i in found if words and all(w in i["title"].lower() for w in words)]
+
+
 def arr_items(app, zone, base):
     """The library as the Arr app's API shows it: our items plus nameless filler for the counts."""
     out, seen = [], set()
@@ -524,6 +557,7 @@ def arr_items(app, zone, base):
                                      "statistics": {"totalEpisodeCount": 8, "episodeFileCount": 3 + s}} for s in seasons],
                         "statistics": {"seasonCount": len(seasons), "totalEpisodeCount": 8 * len(seasons),
                                        "episodeFileCount": 4 * len(seasons), "sizeOnDisk": 61 * library.GiB}})
+    out += [{"hasFile": False, "sizeOnDisk": 0, **i} for a, z, i in ADDED if (a, z) == (app, zone)]
     n = (FILLER_MOVIES if app == "radarr" else FILLER_SERIES) // (1 if zone is None else 6)
     rnd = random.Random(f"{app}{zone}")
     for i in range(n):

@@ -1,15 +1,19 @@
 import 'dart:async';
 import 'package:material_ui/material_ui.dart';
+import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../core/constants/app_colors.dart';
 import '../../core/models/search_result.dart';
 import '../../core/network/api_client.dart';
+import '../../providers/telemetry_provider.dart';
+import '../layout/adaptive.dart';
+import '../widgets/add_title_sheet.dart';
 import '../widgets/poster_image.dart';
 import '../widgets/torrent_card.dart';
 import 'torrent_detail_screen.dart';
 
 /// Search Sonarr, Radarr, the fetchers and history at once, like the web app's search.
-/// A show or movie that isn't in the library opens Sonarr's or Radarr's own "add" page.
+/// Admins can add what isn't in the library; anything else opens Sonarr's or Radarr's own page.
 class SearchScreen extends StatefulWidget {
   const SearchScreen({super.key});
 
@@ -74,12 +78,22 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   Future<void> _open(ArrLookupResult r) async {
+    final isAdmin = context.read<TelemetryProvider>().overview?.attention?.canFix ?? false;
+    if (!r.inLibrary && isAdmin && r.catalogId != null) {
+      final message = await AddTitleSheet.show(context, r);
+      if (message == null || !mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+      final again = _query;
+      _query = '';
+      _search(again);
+      return;
+    }
     final uri = Uri.tryParse(r.openUrl);
     final ok = uri != null && (uri.scheme == 'https' || uri.scheme == 'http') &&
         await launchUrl(uri, mode: LaunchMode.externalApplication);
     if (!ok && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Couldn\'t open ${r.nodeName}. Is it reachable from this phone?')),
+        SnackBar(content: Text('Couldn\'t open ${r.nodeName}. Is it reachable from this device?')),
       );
     }
   }
@@ -141,24 +155,36 @@ class _SearchScreenState extends State<SearchScreen> {
                                   style: const TextStyle(color: ConduitColors.textMuted, fontSize: 11),
                                 ),
                               ),
-                            if (r.shows.isNotEmpty) _section('Shows (Sonarr)'),
-                            ...r.shows.map(_arrRow),
-                            if (r.movies.isNotEmpty) _section('Movies (Radarr)'),
-                            ...r.movies.map(_arrRow),
-                            if (r.torrents.isNotEmpty) _section('On the fetchers'),
-                            ...r.torrents.map((t) => TorrentCard(
-                                  torrent: t,
-                                  onTap: () => Navigator.push(
-                                    context,
-                                    MaterialPageRoute(builder: (_) => TorrentDetailScreen(compoundId: t.compoundId)),
-                                  ),
-                                )),
+                            _results(r),
                           ],
                         ),
         ),
       ]),
     );
   }
+
+  /// The library and the fetchers one after the other, or side by side with room for it.
+  Widget _results(UniversalSearchResult r) => LayoutBuilder(builder: (context, box) {
+        final library = Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          if (r.shows.isNotEmpty) _section('Shows (Sonarr)'),
+          ...r.shows.map(_arrRow),
+          if (r.movies.isNotEmpty) _section('Movies (Radarr)'),
+          ...r.movies.map(_arrRow),
+        ]);
+        final torrents = Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          if (r.torrents.isNotEmpty) _section('On the fetchers'),
+          ...r.torrents.map((t) => TorrentCard(
+                torrent: t,
+                onTap: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => TorrentDetailScreen(compoundId: t.compoundId)),
+                ),
+              )),
+        ]);
+        final both = r.torrents.isNotEmpty && (r.shows.isNotEmpty || r.movies.isNotEmpty);
+        if (!both || box.maxWidth < Breakpoints.twoPane) return Column(children: [library, torrents]);
+        return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [Expanded(child: library), Expanded(child: torrents)]);
+      });
 
   Widget _hint(IconData icon, String text) => Center(
         child: Padding(

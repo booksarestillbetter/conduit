@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 import '../../core/constants/app_colors.dart';
+import '../layout/adaptive.dart';
 import '../../core/models/node.dart';
 import '../../core/models/circuit_breaker.dart';
 import '../../core/utils/formatters.dart';
@@ -19,7 +20,7 @@ class NodesScreen extends StatelessWidget {
       appBar: AppBar(
         title: const Text('Fetchers & Health'),
       ),
-      body: RefreshIndicator(
+      body: ReadableWidth(maxWidth: 820, child: RefreshIndicator(
         color: ConduitColors.brandLight,
         backgroundColor: ConduitColors.surface,
         onRefresh: () => nodesProv.fetchAll(),
@@ -67,7 +68,7 @@ class NodesScreen extends StatelessWidget {
               ...nodes.map((n) => _buildNodeCard(n)),
           ],
         ),
-      ),
+      )),
     );
   }
 

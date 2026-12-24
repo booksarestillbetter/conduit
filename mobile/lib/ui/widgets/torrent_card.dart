@@ -11,19 +11,23 @@ class TorrentCard extends StatelessWidget {
   final Torrent torrent;
   final VoidCallback onTap;
 
+  /// Its details are open beside the list.
+  final bool selected;
+
   const TorrentCard({
     super.key,
     required this.torrent,
     required this.onTap,
+    this.selected = false,
   });
 
   @override
   Widget build(BuildContext context) {
     final progressPercent = (torrent.progress * 100).toStringAsFixed(1);
 
-    Color progressColor = ConduitColors.brand;
+    Color progressColor = ConduitColors.downloadLine;
     if (torrent.isSeeding) {
-      progressColor = ConduitColors.success;
+      progressColor = ConduitColors.uploadLine;
     } else if (torrent.isCircuitBroken || torrent.isCanaryProbe) {
       progressColor = ConduitColors.warning;
     } else if (torrent.hasError) {
@@ -39,6 +43,10 @@ class TorrentCard extends StatelessWidget {
     return Card(
       margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
       clipBehavior: Clip.antiAlias,
+      shape: selected
+          ? RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(16), side: const BorderSide(color: ConduitColors.brandLight, width: 1.5))
+          : null,
       child: InkWell(
         onTap: onTap,
         borderRadius: BorderRadius.circular(16),
@@ -249,12 +257,12 @@ class TorrentCard extends StatelessWidget {
                   Row(
                     children: [
                       if (torrent.rateDownload > 0) ...[
-                        const Icon(Icons.arrow_downward, size: 12, color: ConduitColors.brandLight),
+                        const Icon(Icons.arrow_downward, size: 12, color: ConduitColors.download),
                         const SizedBox(width: 2),
                         Text(
                           Formatters.formatSpeed(torrent.rateDownload),
                           style: const TextStyle(
-                            color: ConduitColors.brandLight,
+                            color: ConduitColors.download,
                             fontSize: 11,
                             fontWeight: FontWeight.w600,
                             fontFamily: 'monospace',
@@ -263,12 +271,12 @@ class TorrentCard extends StatelessWidget {
                         const SizedBox(width: 8),
                       ],
                       if (torrent.rateUpload > 0) ...[
-                        const Icon(Icons.arrow_upward, size: 12, color: ConduitColors.purpleLight),
+                        const Icon(Icons.arrow_upward, size: 12, color: ConduitColors.upload),
                         const SizedBox(width: 2),
                         Text(
                           Formatters.formatSpeed(torrent.rateUpload),
                           style: const TextStyle(
-                            color: ConduitColors.purpleLight,
+                            color: ConduitColors.upload,
                             fontSize: 11,
                             fontWeight: FontWeight.w600,
                             fontFamily: 'monospace',

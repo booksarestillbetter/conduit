@@ -1,11 +1,13 @@
 // web/src/components/UniversalSearch.tsx
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Search, X, Tv, Film, Ghost, Eye, Inbox, ExternalLink, AlertTriangle, Loader2 } from 'lucide-react';
+import { Search, X, Tv, Film, Ghost, Eye, Inbox, ExternalLink, AlertTriangle, Loader2, Plus } from 'lucide-react';
 import { universalSearch } from '../services/api';
 import { ArrGrabRecord, ArrLookupResult, OmbiRequestRecord, PlexScrobbleRecord, UnifiedTorrent, UniversalSearchResponse } from '../types';
 import { getEffectivePoster } from '../utils/mediaParser';
 import { openTitle } from '../utils/openTitle';
 import { safeHttpUrl } from '../utils/safeUrl';
+import { AddTitleDialog, NewTitle } from './AddTitleDialog';
+import { useNotices } from './Notices';
 
 const DEBOUNCE_MS = 250;
 
@@ -31,6 +33,12 @@ const SECTION_LABEL: Record<ResultItem['kind'], string> = {
   scrobble: 'History',
   ombi: 'History',
 };
+
+/** A catalog match as something to add, when it has the id that takes. */
+function addable(r: ArrLookupResult): NewTitle | null {
+  const id = r.source === 'radarr' ? r.tmdb_id : r.tvdb_id;
+  return id ? { app: r.source, id, title: r.title, year: r.year, overview: r.overview, poster_url: r.poster_url } : null;
+}
 
 const HISTORY_LIMIT = 8;
 
@@ -64,7 +72,7 @@ function buildItems(res: UniversalSearchResponse | null): ResultItem[] {
 
 function TorrentRow({ t }: { t: UnifiedTorrent }) {
   const dotColor =
-    t.status === 'seeding' ? 'bg-emerald-500' : t.status === 'downloading' ? 'bg-sky-500' : t.status === 'error' ? 'bg-rose-500' : 'bg-slate-500';
+    t.status === 'seeding' ? 'bg-sky-500' : t.status === 'downloading' ? 'bg-emerald-500' : t.status === 'error' ? 'bg-rose-500' : 'bg-slate-500';
   return (
     <div className="flex items-center space-x-3 px-4 py-2.5">
       <span className={`h-2 w-2 shrink-0 rounded-full ${dotColor}`} />
@@ -82,7 +90,7 @@ function TorrentRow({ t }: { t: UnifiedTorrent }) {
   );
 }
 
-function ArrRow({ r }: { r: ArrLookupResult }) {
+function ArrRow({ r, canAdd }: { r: ArrLookupResult; canAdd: boolean }) {
   return (
     <div className="flex items-start space-x-3 px-4 py-2.5">
       <img
@@ -98,7 +106,7 @@ function ArrRow({ r }: { r: ArrLookupResult }) {
             {r.title}
             {r.year ? <span className="text-slate-500"> ({r.year})</span> : null}
           </span>
-          {!r.in_library && <ExternalLink className="h-3 w-3 shrink-0 text-slate-500" />}
+          {!r.in_library && (canAdd && addable(r) ? <Plus className="h-3 w-3 shrink-0 text-slate-500" /> : <ExternalLink className="h-3 w-3 shrink-0 text-slate-500" />)}
         </div>
         <div className="flex items-center space-x-2 text-[11px] text-slate-500">
           <span
@@ -182,6 +190,8 @@ export const UniversalSearch: React.FC<UniversalSearchProps> = ({ isOpen, onClos
   const [result, setResult] = useState<UniversalSearchResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
+  const [adding, setAdding] = useState<NewTitle | null>(null);
+  const { isAdmin } = useNotices();
   const inputRef = useRef<HTMLInputElement>(null);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -199,6 +209,11 @@ export const UniversalSearch: React.FC<UniversalSearchProps> = ({ isOpen, onClos
           if (item.data.in_library && (item.kind === 'radarr' ? item.data.tmdb_id : item.data.tvdb_id)) {
             openTitle(item.kind === 'radarr' ? { tmdb: item.data.tmdb_id } : { tvdb: item.data.tvdb_id });
           } else {
+            const found = isAdmin && !item.data.in_library ? addable(item.data) : null;
+            if (found) {
+              setAdding(found);
+              return;
+            }
             const url = safeHttpUrl(item.data.open_url);
             if (url) window.open(url, '_blank', 'noopener,noreferrer');
           }
@@ -217,7 +232,7 @@ export const UniversalSearch: React.FC<UniversalSearchProps> = ({ isOpen, onClos
       }
       onClose();
     },
-    [onOpenTorrent, onNavigate, onClose]
+    [onOpenTorrent, onNavigate, onClose, isAdmin]
   );
 
   useEffect(() => {
@@ -225,6 +240,7 @@ export const UniversalSearch: React.FC<UniversalSearchProps> = ({ isOpen, onClos
     setQuery('');
     setResult(null);
     setActiveIndex(0);
+    setAdding(null);
     const t = setTimeout(() => inputRef.current?.focus(), 10);
     return () => clearTimeout(t);
   }, [isOpen]);
@@ -262,7 +278,8 @@ export const UniversalSearch: React.FC<UniversalSearchProps> = ({ isOpen, onClos
   }, [query, isOpen]);
 
   useEffect(() => {
-    if (!isOpen) return;
+    // The add dialog has its own keys.
+    if (!isOpen || adding) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -281,9 +298,21 @@ export const UniversalSearch: React.FC<UniversalSearchProps> = ({ isOpen, onClos
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, items, activeIndex, onClose, select]);
+  }, [isOpen, items, activeIndex, onClose, select, adding]);
 
   if (!isOpen) return null;
+  if (adding) {
+    return (
+      <AddTitleDialog
+        item={adding}
+        onClose={() => setAdding(null)}
+        onAdded={() => {
+          openTitle(adding.app === 'radarr' ? { tmdb: adding.id } : { tvdb: adding.id });
+          onClose();
+        }}
+      />
+    );
+  }
 
   let lastSection: string | null = null;
 
@@ -345,7 +374,7 @@ export const UniversalSearch: React.FC<UniversalSearchProps> = ({ isOpen, onClos
                   className={`cursor-pointer transition-colors ${idx === activeIndex ? 'bg-slate-800/80' : 'hover:bg-slate-800/40'}`}
                 >
                   {item.kind === 'torrent' && <TorrentRow t={item.data} />}
-                  {(item.kind === 'sonarr' || item.kind === 'radarr') && <ArrRow r={item.data} />}
+                  {(item.kind === 'sonarr' || item.kind === 'radarr') && <ArrRow r={item.data} canAdd={isAdmin} />}
                   {item.kind === 'grab' && <GrabRow g={item.data} />}
                   {item.kind === 'scrobble' && <ScrobbleRow s={item.data} />}
                   {item.kind === 'ombi' && <OmbiRow o={item.data} />}

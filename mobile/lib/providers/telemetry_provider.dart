@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 import 'package:material_ui/material_ui.dart';
 import '../core/network/api_client.dart';
 import '../core/models/cluster_stats.dart';
@@ -13,8 +14,12 @@ import '../core/models/overview.dart';
 class TelemetryProvider extends ChangeNotifier {
   static const Duration _pollEvery = Duration(seconds: 5);
   static const Duration _historyEvery = Duration(minutes: 1);
-  /// Choices for the chart's time range, in hours.
-  static const List<int> historyRanges = [1, 6, 24, 72];
+  static const Duration _pollLiveEvery = Duration(seconds: 2);
+
+  /// Choices for the chart's time range, in hours. [live] is the last few minutes, as they happen.
+  static const int live = 0;
+  static const Duration liveSpan = Duration(minutes: 5);
+  static const List<int> historyRanges = [live, 1, 6, 24, 72];
 
   Timer? _pollTimer;
   Timer? _historyTimer;
@@ -43,7 +48,10 @@ class TelemetryProvider extends ChangeNotifier {
   List<BandwidthPoint> get bandwidthHistory {
     final lastServer = _serverHistory.isEmpty ? null : _serverHistory.last.timestamp;
     final tail = lastServer == null ? _liveTail : _liveTail.where((p) => p.timestamp.isAfter(lastServer));
-    return List.unmodifiable([..._serverHistory, ...tail]);
+    final all = [..._serverHistory, ...tail];
+    if (_historyHours != live || all.isEmpty) return List.unmodifiable(all);
+    final from = all.last.timestamp.subtract(liveSpan);
+    return List.unmodifiable(all.where((p) => !p.timestamp.isBefore(from)));
   }
 
   /// Kept for the turtle button and older screens.
@@ -64,13 +72,26 @@ class TelemetryProvider extends ChangeNotifier {
     );
   }
 
+  /// Whether the chart is on screen. The live range only reads faster while it is.
+  bool _chartVisible = true;
+  set chartVisible(bool visible) {
+    if (visible == _chartVisible) return;
+    _chartVisible = visible;
+    if (_historyHours == live) _schedulePoll();
+  }
+
+  void _schedulePoll() {
+    if (!_wanted) return;
+    _pollTimer?.cancel();
+    _pollTimer = Timer.periodic(_historyHours == live && _chartVisible ? _pollLiveEvery : _pollEvery, (_) => _poll());
+  }
+
   void startListening() {
     _wanted = true;
-    _pollTimer?.cancel();
     _historyTimer?.cancel();
     refresh();
     loadHistory();
-    _pollTimer = Timer.periodic(_pollEvery, (_) => _poll());
+    _schedulePoll();
     _historyTimer = Timer.periodic(_historyEvery, (_) => loadHistory(quiet: true));
   }
 
@@ -112,6 +133,7 @@ class TelemetryProvider extends ChangeNotifier {
     if (hours == _historyHours) return;
     _historyHours = hours;
     _serverHistory = [];
+    _schedulePoll();
     notifyListeners();
     loadHistory();
   }
@@ -123,7 +145,7 @@ class TelemetryProvider extends ChangeNotifier {
     }
     try {
       final hours = _historyHours;
-      final points = await ApiClient.getBandwidthHistory(hours);
+      final points = await ApiClient.getBandwidthHistory(max(1, hours));
       if (hours == _historyHours) _serverHistory = points;
     } catch (_) {
       // Keep what we have; the next load tries again.

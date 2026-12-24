@@ -706,12 +706,21 @@ pub async fn import_grab(_auth: RequireAdmin, State(state): State<AppState>, Pat
     let grab = state.db.get_arr_grab_by_id(&id).map_err(|e| bad_request(e.to_string()))?.ok_or_else(|| bad_request("No such grab"))?;
     let hash = grab.download_id.clone().filter(|d| d.len() == 40).ok_or_else(|| bad_request("This grab has no torrent hash, so Conduit can't tell the Arr app which download it is"))?;
     let config = state.config.get().await;
-    Ok(Json(match super::manual_import(&config, &state.db, &hash).await {
+    Ok(Json(match super::manual_import(&config, &state.db, &hash, false).await {
         Ok(msg) => {
             let _ = state.db.log_event("dlclient", "info", &msg, None);
             ActionResult { success: true, message: msg, steps: vec![], warnings: vec![] }
         }
-        Err(why) => ActionResult { success: false, message: why, steps: vec![], warnings: vec![] },
+        Err(refused) => {
+            let label = match state.db.dl_get(&hash) {
+                Ok(Some(i)) => Instance { app: ArrApp::from_key(&i.app).unwrap_or(ArrApp::Radarr), zone: i.zone_id }.label(&config),
+                _ => "The Arr app".into(),
+            };
+            super::note_refusal(&state.db, &hash, &label, &refused);
+            // Replacing is offered behind the bell, where it shows both files first.
+            let hint = if refused.can_replace { " To replace the library's copy with this one, open its notice behind the bell." } else { "" };
+            ActionResult { success: false, message: format!("{label} won't import it: {}{hint}", refused.why), steps: vec![], warnings: vec![] }
+        }
     }))
 }
 

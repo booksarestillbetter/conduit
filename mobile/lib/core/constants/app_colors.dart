@@ -16,6 +16,13 @@ class ConduitColors {
   static const Color brandSecondary = Color(0xFF3B82F6);   // blue-500
   static const Color brandAccent = Color(0xFF6366F1);      // indigo-500
 
+  // Download is green and upload is blue everywhere, like the web app: the light steps for
+  // text and icons, the stronger ones for chart lines.
+  static const Color download = successLight;
+  static const Color downloadLine = success;
+  static const Color upload = brandLight;
+  static const Color uploadLine = brand;
+
   // Semantic Status Colors
   static const Color success = Color(0xFF10B981);          // emerald-500
   static const Color successLight = Color(0xFF34D399);     // emerald-400

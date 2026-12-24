@@ -5,6 +5,7 @@ import '../../core/models/media_grab.dart';
 import '../../core/models/zone.dart';
 import '../../core/utils/formatters.dart';
 import '../../providers/nodes_provider.dart';
+import '../layout/adaptive.dart';
 import '../widgets/media_detail_bottom_sheet.dart';
 import '../widgets/notice_bell.dart';
 import '../widgets/poster_image.dart';
@@ -28,7 +29,15 @@ class _PipelineScreenState extends State<PipelineScreen> {
     super.dispose();
   }
 
+  /// The grab whose details are open beside the list, and whether there's room for that.
+  MediaGrab? _open;
+  bool _wide = false;
+
   void _openDetail(BuildContext context, MediaGrab grab) {
+    if (_wide) {
+      setState(() => _open = grab);
+      return;
+    }
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -71,7 +80,25 @@ class _PipelineScreenState extends State<PipelineScreen> {
       }).toList();
     }
 
-    return Scaffold(
+    return LayoutBuilder(builder: (context, box) {
+    _wide = box.maxWidth >= Breakpoints.twoPane;
+    final picked = _open;
+    // The list reloads now and then; show the grab as it is now.
+    final open = !_wide || _selectedView == 2 || picked == null
+        ? null
+        : [...activeGrabs, ...ghostGrabs].firstWhere((g) => g.id == picked.id, orElse: () => picked);
+    return ListDetail(
+    split: _wide && _selectedView != 2,
+    hint: 'Pick a grab to see its details',
+    detail: open == null
+        ? null
+        : MediaDetailBottomSheet(
+            key: ValueKey(open.id),
+            item: open,
+            onRefresh: () => nodesProv.fetchAll(silent: true),
+            onClose: () => setState(() => _open = null),
+          ),
+    list: Scaffold(
       appBar: AppBar(
         title: Row(
           children: [
@@ -143,7 +170,7 @@ class _PipelineScreenState extends State<PipelineScreen> {
         ),
       ),
       body: _selectedView == 2
-          ? NoticesView(zone: activeZone, downloadsOnly: true)
+          ? ReadableWidth(child: NoticesView(zone: activeZone, downloadsOnly: true))
           : Column(
         children: [
           // Filter / Search bar
@@ -225,14 +252,15 @@ class _PipelineScreenState extends State<PipelineScreen> {
                       itemCount: currentItems.length,
                       itemBuilder: (context, index) {
                         final g = currentItems[index];
-                        return _buildGrabCard(context, g);
+                        return _buildGrabCard(context, g, selected: g.id == open?.id);
                       },
                     ),
             ),
           ),
         ],
       ),
-    );
+    ));
+    });
   }
 
   Widget _filterChip(String key, String label) {
@@ -250,7 +278,7 @@ class _PipelineScreenState extends State<PipelineScreen> {
     );
   }
 
-  Widget _buildGrabCard(BuildContext context, MediaGrab grab) {
+  Widget _buildGrabCard(BuildContext context, MediaGrab grab, {bool selected = false}) {
     IconData typeIcon = Icons.movie;
     Color typeColor = ConduitColors.brandLight;
     if (grab.isSeries) {
@@ -270,6 +298,10 @@ class _PipelineScreenState extends State<PipelineScreen> {
       margin: const EdgeInsets.only(bottom: 10),
       color: ConduitColors.card,
       clipBehavior: Clip.antiAlias,
+      shape: selected
+          ? RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(16), side: const BorderSide(color: ConduitColors.brandLight, width: 1.5))
+          : null,
       child: InkWell(
         onTap: () => _openDetail(context, grab),
         child: Padding(

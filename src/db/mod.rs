@@ -756,6 +756,7 @@ impl Database {
         let _ = conn.execute("ALTER TABLE dlclient_items ADD COLUMN release_title TEXT", []);
         let _ = conn.execute("ALTER TABLE dlclient_items ADD COLUMN origin TEXT", []);
         let _ = conn.execute("ALTER TABLE dlclient_items ADD COLUMN needs_match INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE dlclient_items ADD COLUMN can_replace INTEGER NOT NULL DEFAULT 0", []);
         let _ = conn.execute("ALTER TABLE arr_grabs ADD COLUMN title TEXT", []);
         let _ = conn.execute("ALTER TABLE arr_grabs ADD COLUMN year INTEGER", []);
         let _ = conn.execute("ALTER TABLE arr_grabs ADD COLUMN overview TEXT", []);

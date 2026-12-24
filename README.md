@@ -22,6 +22,9 @@ Synapse, in any mix, on as many machines as you like.
 | Blackhole folders and copy scripts between your downloader and the Arr apps. | Sonarr, Radarr and Lidarr hand releases straight to Conduit, which sends each one to the client you chose and tells the app when it's ready. |
 | A file named `final-cut-v2.mkv` that Radarr won't import. | Every download is tracked from grab to import, so the Arr app knows exactly what it is. When it still needs help, Conduit fills in the movie or episodes and lets the app check again. |
 | Adding a torrent by hand, then adding the movie in Radarr, then importing it yourself. | Drop the `.torrent` in a watch folder. Conduit downloads it, works out what it is, and lets you add the title with one click if your library doesn't have it yet. |
+| Opening Radarr to add a movie, and a second Radarr to get it in 4K. | Search once in Conduit, on the web or your phone, and add it to either library from there. |
+| Radarr refuses a download because it has a "better" copy, and you wanted this one. | The bell shows both files side by side, and one click has Radarr swap them. |
+| "Where's my movie?" means checking four apps. | One page per title, from the request to Plex, showing the exact step where it's stuck. |
 | A tracker drops a torrent ("unregistered") and the episode silently never arrives. | Conduit removes it, blocklists that release, and searches for a replacement for just that episode or movie. |
 | The download disk fills up overnight. | Conduit makes room by removing the torrents that have seeded longest, and never touches your library. |
 | Finding out something broke days later. | A bell keeps everything that needs you at the top until it's fixed, and your chat channel gets told once. |
@@ -49,12 +52,31 @@ suggests the title it thinks it is, with the poster, and one click adds it to Ra
 download. Nothing is searched for, so you never get a second copy. Torrents added straight on a fetcher can be
 picked up the same way.
 
+### 🔎 Find it, add it, follow it
+- **Search everything** (Ctrl/Cmd+K): torrents, your Sonarr and Radarr libraries, titles you don't have yet, and history.
+- **Add movies and shows without leaving Conduit.** Pick a new title, then the library (regular or 4K, say), quality
+  profile and folder, already filled in with what most of that library uses. For a show, choose future episodes, the
+  latest season, the first one or all of them. **Add and search now**, or just add it. It starts on future episodes
+  only, so a back catalogue never downloads by accident.
+- **The title page** tells one movie's or show's whole story: who asked for it, each library's copy side by side, every
+  download with the time of each step, what Plex has, and a grid of episodes. A library that doesn't have it yet gets
+  an **Add** button.
+- **Release search:** pick a specific release from your indexers through Sonarr or Radarr.
+
 ### 🔔 Tells you what needs you, and nothing else
-The bell at the top right lists what needs a person: a download no app recognises, an import the app refused, a
-file nobody is tracking, an app or fetcher that's down. It also follows every grab until it's in Plex, and says where
-one got stuck or vanished on the way, and warns you when one is grabbed in a quality you probably didn't mean. Each stays at the top until it's fixed or dismissed, with
-a history below of what Conduit did by itself. The dashboard and Pipeline page show the same list, and new problems
-go to Mattermost, Discord, Pushover or any webhook, once.
+The bell at the top right lists what needs a person, until it's fixed or dismissed, with a history below of what Conduit
+did by itself:
+- **Downloads no app recognises**, and files in a queue folder that nobody is tracking. Pick what they are.
+- **Imports the app refused.** When the only reason is a better copy in your library, compare the two files and
+  replace it anyway, or keep what you have. Sonarr or Radarr does the replacing, only when you confirm.
+- **Grabs that don't make it.** Every grab is followed until it's imported and in Plex, and the bell says where one got
+  stuck or vanished. You set how long each step may take.
+- **Quality surprises:** 4K headed for the regular library, an unusual quality profile, or a file far bigger than normal,
+  while you can still cancel it.
+- **Apps and fetchers that are down.**
+
+The dashboard and Pipeline page show the same list. New problems go to Mattermost, Discord, Pushover or any webhook,
+once, and a message that can't be delivered is tried again for about 15 minutes.
 
 ### 🩹 Fixes what it safely can
 - **Unregistered torrents:** removed from the fetcher, blocklisted in the Arr app, and replaced by a search for
@@ -72,8 +94,6 @@ go to Mattermost, Discord, Pushover or any webhook, once.
 - Start, pause, delete, move, re-announce or reorder, one at a time or in bulk, the same way on every backend
   (where the daemon supports it). Move a torrent from
   one fetcher to another. Turtle mode for every fetcher at once.
-- **Universal search** (Ctrl/Cmd+K) finds torrents and looks titles up in Sonarr and Radarr.
-- **Release search:** pick a specific release from your indexers through Sonarr or Radarr.
 
 ### 📺 Libraries, zones and copies
 - **Zones** run separate stacks side by side, such as a regular library and a 4K one, each with its own Sonarr,
@@ -94,16 +114,30 @@ go to Mattermost, Discord, Pushover or any webhook, once.
   fetchers, and tracker and engine health.
 - **Stats:** totals and 24h/7d/30d trends by fetcher, tracker and media type, top torrents, and which peer clients
   connect to you.
-- **Title page:** one page per movie or show, from the request to Plex, with every library side by side and where a download is stuck.
-- **Weekly summary:** what was added, what went wrong, which indexers gave trouble and how full your disks are.
+- **Weekly summary:** what was added, what went wrong, which indexers gave trouble and how full your disks are, sent on
+  the day and hour you pick.
 - **System Log:** what Conduit did and why, including outages and recoveries in plain words.
 - **Platform Health:** every background engine's state; a crashed one restarts by itself and you can see it.
 - Prometheus `/metrics` and an InfluxDB v2 pusher.
 
 ### 📱 Web and mobile
 The web app updates live over one WebSocket. The Flutter mobile app ([`mobile/`](mobile/README.md)) pairs by QR code
-and shows health at a glance, torrents, the pipeline, search and the bell, where you can say what a download is (and
-add the title) from your phone. You can lock it with your fingerprint or face, a PIN, or both.
+and talks only to Conduit, so your phone never needs to reach the apps behind it, or hold their keys:
+- **The bell in your pocket:** say what a download is, retry an import or replace the library's copy.
+- **Search and add** movies and shows, with the same choices as on the web.
+- **A bandwidth graph you can touch:** drag to read any moment and its busiest torrents, pinch to zoom, or follow it live.
+- **Made for tablets too:** a sidebar with live speeds and every fetcher, and lists with their details side by side.
+- **App lock** with your fingerprint or face, a PIN, or both.
+
+<p align="center">
+  <img src="docs/screenshots/mobile-health.png" height="420" alt="The mobile app's Health screen, with torrent counts and the bandwidth graph">
+  <img src="docs/screenshots/mobile-add.png" height="420" alt="Adding a movie from the phone: library, quality profile and folder">
+</p>
+
+![The app on a tablet: a sidebar with speeds and fetchers, the torrent list, and one torrent's details beside it](docs/screenshots/mobile-tablet.png)
+
+### ⚡ Light on your server
+A setup with about 1,600 torrents runs in roughly 100 MB of memory and a couple of percent of one CPU core.
 
 ### 🔒 Secure by default
 Users with roles (admin, operator, requester, viewer) and SSO through OIDC, two-factor sign-in, Argon2id
@@ -123,6 +157,8 @@ certificate authority.
 | **Pipeline.** Each Sonarr/Radarr grab, from grabbed to downloading to imported. | **Timeline.** Every grab, import, removal and re-search for one title, even across replacements. |
 | ![Choosing a release from the indexers without leaving Conduit](docs/screenshots/release-search.png) | ![Stats: totals, trends and breakdowns by fetcher, tracker and media type](docs/screenshots/stats.png) |
 | **Release search.** Search the indexers through Sonarr/Radarr and grab a specific release. | **Stats.** Totals and 24h/7d/30d trends, by fetcher, tracker and media type. |
+| ![Adding a movie from search: library, quality profile and folder](docs/screenshots/add-title.png) | ![The title page: a movie's copy in the regular and 4K libraries, and each download's steps from grab to Plex](docs/screenshots/title-page.png) |
+| **Add from search.** Pick the library, profile and folder, and have Radarr or Sonarr look for it. | **Title page.** Each library's copy, and every step from the grab to Plex. |
 | ![Swarm and health: tracker health with circuit breakers](docs/screenshots/dashboard-swarm.png) | ![Media Apps: Sonarr and Radarr library size, missing items and queues](docs/screenshots/dashboard-media-apps.png) |
 | **Swarm & Health.** Tracker health, circuit breakers, fetcher daemons and background engines. | **Media Apps.** Library size, missing items and queues for each Sonarr/Radarr. |
 | ![The System Log: grabs, removed unregistered torrents, tracker outages and recoveries](docs/screenshots/system-log.png) | ![Zones: a separate 4K stack with its own Sonarr, Radarr, Plex server and fetcher](docs/screenshots/settings-zones.png) |
@@ -159,6 +195,8 @@ flowchart LR
     Arr -- "webhooks" --> Brain
     Req -- "webhooks" --> Brain
     Brain -- "rescan this folder" --> Plex
+    You -- "search and add titles" --> Brain
+    Brain -- "add and search" --> Arr
     Plex -- "plays" --> Brain
     Care --> Fetchers
     Brain --> You
@@ -333,6 +371,8 @@ over the WebSocket at **`/api/ws`** (ticket sign-in; see Swagger). Webhook paylo
 | | `POST` | `/api/torrents` | Add torrent (magnet, URL, file payload) |
 | | `GET` | `/api/torrents/stats` | Global cluster aggregate stats & speed |
 | | `GET` | `/api/search` | Universal search: torrents, plus Sonarr's and Radarr's catalogs |
+| | `GET`/`POST` | `/api/search/add` | Where a movie or show can be added and with what; add it (admins) |
+| | `GET` | `/api/title` | Everything about one movie or show (`tmdb`, `tvdb`, `grab` or `download`): each library's copy, downloads and their steps, episodes |
 | | `GET` | `/api/torrents/{compound_id}` | Detailed torrent telemetry & timeline |
 | | `POST` | `/api/torrents/{compound_id}/start` \| `/stop` | Resume / pause torrent |
 | | `DELETE` | `/api/torrents/{compound_id}` | Delete torrent (optional data purge) |
@@ -370,6 +410,7 @@ over the WebSocket at **`/api/ws`** (ticket sign-in; see Swagger). Webhook paylo
 | | `POST` | `/api/notices/{id}/dismiss` | Dismiss one |
 | | `POST` | `/api/notices/{id}/import` | Try a stuck import again |
 | | `POST` | `/api/notices/{id}/match` | Say which movie or episodes something is, adding the title if it's new |
+| | `GET`/`POST` | `/api/notices/{id}/replace` | Compare a refused download with the library's copy; replace it (admins) |
 | **Plex, requests & more** | `POST` | `/api/plex/inbound` | Plex scrobble webhook intake |
 | | `POST` | `/api/plex/oauth/pin` \| `/poll/{id}` \| `/add-server` | Plex account OAuth device-linking flow |
 | | `POST` | `/api/plex/refresh` | Trigger a full Plex library refresh |
@@ -387,6 +428,8 @@ over the WebSocket at **`/api/ws`** (ticket sign-in; see Swagger). Webhook paylo
 | **Stats** | `GET` | `/api/stats/current` | Live cluster totals & breakdowns (node/tracker/media type) |
 | | `GET` | `/api/stats/history` | Historical stats snapshots (trend charts) |
 | | `GET` | `/api/stats/peer-clients/history` | Sampled remote peer-client breakdown history |
+| | `GET` | `/api/stats/summary` | How the last 7 days went |
+| | `POST` | `/api/stats/summary/send` | Send that summary to the notification targets now |
 | | `GET` | `/api/stats/top-torrents` | Top torrents by upload, download or ratio |
 | **Telemetry** | `GET` | `/metrics` | Prometheus metrics endpoint |
 | | `GET` | `/api/system/stats` | Hardware CPU/Memory/Disk stats |

@@ -11,10 +11,14 @@ class MediaDetailBottomSheet extends StatefulWidget {
   final MediaGrab item;
   final VoidCallback? onRefresh;
 
+  /// Set when shown beside the list rather than as a sheet.
+  final VoidCallback? onClose;
+
   const MediaDetailBottomSheet({
     super.key,
     required this.item,
     this.onRefresh,
+    this.onClose,
   });
 
   @override
@@ -135,6 +139,9 @@ class _MediaDetailBottomSheetState extends State<MediaDetailBottomSheet> with Si
 
   @override
   Widget build(BuildContext context) {
+    if (widget.onClose != null) {
+      return Material(color: ConduitColors.surface, child: SafeArea(left: false, child: _content(null)));
+    }
     return DraggableScrollableSheet(
       initialChildSize: 0.85,
       minChildSize: 0.5,
@@ -145,8 +152,20 @@ class _MediaDetailBottomSheetState extends State<MediaDetailBottomSheet> with Si
             color: ConduitColors.surface,
             borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
           ),
-          child: Column(
+          child: _content(scrollController),
+        );
+      },
+    );
+  }
+
+  Widget _content(ScrollController? scrollController) => Column(
             children: [
+              if (widget.onClose != null)
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: IconButton(icon: const Icon(Icons.close), tooltip: 'Close', onPressed: widget.onClose),
+                )
+              else
               // Drag Handle
               Center(
                 child: Container(
@@ -271,11 +290,7 @@ class _MediaDetailBottomSheetState extends State<MediaDetailBottomSheet> with Si
                 ),
               ),
             ],
-          ),
-        );
-      },
-    );
-  }
+          );
 
   Widget _fallbackIcon() {
     return Container(
@@ -307,7 +322,7 @@ class _MediaDetailBottomSheetState extends State<MediaDetailBottomSheet> with Si
     );
   }
 
-  Widget _buildDetailsTab(ScrollController scrollController) {
+  Widget _buildDetailsTab(ScrollController? scrollController) {
     return ListView(
       controller: scrollController,
       padding: const EdgeInsets.all(16),
@@ -370,7 +385,7 @@ class _MediaDetailBottomSheetState extends State<MediaDetailBottomSheet> with Si
           ),
           const Padding(
             padding: EdgeInsets.only(top: 4, bottom: 10),
-            child: Text('For when the Arr app couldn\'t match the files itself. A real rejection is never forced.',
+            child: Text('For when the Arr app couldn\'t match the files itself. Nothing is forced; if the library has a better copy, you can replace it from Notifications.',
                 style: TextStyle(color: ConduitColors.textMuted, fontSize: 11)),
           ),
         ],
@@ -409,7 +424,7 @@ class _MediaDetailBottomSheetState extends State<MediaDetailBottomSheet> with Si
     );
   }
 
-  Widget _buildSearchTab(ScrollController scrollController) {
+  Widget _buildSearchTab(ScrollController? scrollController) {
     if (_isLoadingReleases) {
       return const Center(
         child: Column(

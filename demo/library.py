@@ -28,6 +28,12 @@ TRACKERS = [
     "open.fetchtracker.example",
 ]
 
+# Not in any library, so search offers to add them.
+NEW_TITLES = {
+    "radarr": [("The Dogfather", 1972, 9900001), ("Jurassic Bark", 1993, 9900002), ("Bark to the Future", 1985, 9900003)],
+    "sonarr": [("Breaking Bark", 2008, 9900101), ("Game of Bones", 2011, 9900102)],
+}
+
 GROUPS = ["PUPPER", "WOOFHD", "KIBBLE", "BORKED", "SNOUT", "TAILWAG"]
 
 # kind, title, year, poster file, zone (None = main library), state, extra

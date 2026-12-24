@@ -85,6 +85,7 @@ pub fn build_api_router(state: AppState) -> Router {
 
         // Universal Search (torrents + Sonarr/Radarr catalog lookup + history)
         .route("/api/search", get(search_routes::universal_search))
+        .route("/api/search/add", get(search_routes::add_targets).post(search_routes::add_title))
         .route("/api/title", get(title_routes::get_title))
         .route("/api/posters", get(poster_routes::get_poster))
 
@@ -147,6 +148,7 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/api/notices/read", post(notice_routes::mark_read))
         .route("/api/notices/{id}/dismiss", post(notice_routes::dismiss))
         .route("/api/notices/{id}/import", post(notice_routes::retry_import))
+        .route("/api/notices/{id}/replace", get(notice_routes::preview_replace).post(notice_routes::replace))
         .route("/api/notices/{id}/match", post(notice_routes::match_notice))
         .route("/api/dlclient/{zone}/api/v2/{*call}", axum::routing::any(crate::dlclient::qbit::api))
 

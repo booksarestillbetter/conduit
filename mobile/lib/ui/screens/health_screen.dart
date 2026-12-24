@@ -4,6 +4,7 @@ import '../../core/constants/app_colors.dart';
 import '../../core/models/overview.dart';
 import '../../core/utils/formatters.dart';
 import '../../providers/telemetry_provider.dart';
+import '../layout/adaptive.dart';
 import '../widgets/bandwidth_chart.dart';
 import '../widgets/notice_bell.dart';
 import '../widgets/turtle_mode_button.dart';
@@ -21,16 +22,21 @@ class HealthScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     final telemetry = context.watch<TelemetryProvider>();
     final o = telemetry.overview;
+    final sidebar = MediaQuery.sizeOf(context).width >= Breakpoints.sidebar;
 
     return Scaffold(
       appBar: AppBar(
         title: Row(
           children: [
-            const Text('🐕', style: TextStyle(fontSize: 20)),
-            const SizedBox(width: 8),
-            const Text(
-              'Conduit',
-              style: TextStyle(fontWeight: FontWeight.w800, color: ConduitColors.brandLight, letterSpacing: -0.5),
+            // The sidebar already carries the name.
+            if (!sidebar) ...[const Text('🐕', style: TextStyle(fontSize: 20)), const SizedBox(width: 8)],
+            Text(
+              sidebar ? 'Health' : 'Conduit',
+              style: TextStyle(
+                fontWeight: FontWeight.w800,
+                color: sidebar ? ConduitColors.textPrimary : ConduitColors.brandLight,
+                letterSpacing: -0.5,
+              ),
             ),
             const SizedBox(width: 8),
             _LivePill(connected: telemetry.isConnected),
@@ -84,19 +90,43 @@ class HealthScreen extends StatelessWidget {
                   const SizedBox(height: 12),
                   _CountsGrid(counts: o.counts, onTap: onOpenTorrents),
                   const SizedBox(height: 12),
-                  _BandwidthCard(o: o, telemetry: telemetry),
-                  const SizedBox(height: 12),
-                  _BreakersCard(o: o),
-                  const SizedBox(height: 12),
-                  _FetchersCard(o: o),
-                  const SizedBox(height: 12),
-                  _EnginesCard(o: o),
+                  _cards(o, telemetry),
                 ],
               ),
       ),
     );
   }
 }
+
+/// One column on a phone; on a wide screen the graph gets the room and the rest sits beside it.
+Widget _cards(PlatformOverview o, TelemetryProvider telemetry) => LayoutBuilder(builder: (context, box) {
+      const gap = SizedBox(width: 12, height: 12);
+      if (box.maxWidth < Breakpoints.twoPane - 32) {
+        return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          _BandwidthCard(o: o, telemetry: telemetry),
+          gap,
+          _BreakersCard(o: o),
+          gap,
+          _FetchersCard(o: o),
+          gap,
+          _EnginesCard(o: o),
+        ]);
+      }
+      return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Expanded(flex: 8, child: _BandwidthCard(o: o, telemetry: telemetry, chartHeight: MediaQuery.sizeOf(context).height >= 600 ? 300 : 160)),
+        gap,
+        Expanded(
+          flex: 5,
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            _FetchersCard(o: o),
+            gap,
+            _BreakersCard(o: o),
+            gap,
+            _EnginesCard(o: o),
+          ]),
+        ),
+      ]);
+    });
 
 class _LivePill extends StatelessWidget {
   final bool connected;
@@ -238,8 +268,8 @@ class _CountsGrid extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final items = <(String, int, Color, String)>[
-      ('Downloading', counts.downloading, ConduitColors.brandLight, 'downloading'),
-      ('Seeding', counts.seeding, ConduitColors.successLight, 'seeding'),
+      ('Downloading', counts.downloading, ConduitColors.download, 'downloading'),
+      ('Seeding', counts.seeding, ConduitColors.upload, 'seeding'),
       ('Active', counts.active, ConduitColors.purpleLight, 'active'),
       ('Idle', counts.idle, ConduitColors.textSecondary, 'idle'),
       ('Queued', counts.queued, ConduitColors.warningLight, 'queued'),
@@ -247,13 +277,15 @@ class _CountsGrid extends StatelessWidget {
       ('Paused', counts.paused, ConduitColors.textSecondary, 'paused'),
       ('Errors', counts.errors, counts.errors > 0 ? ConduitColors.errorLight : ConduitColors.textSecondary, 'error'),
     ];
-    return GridView.count(
-      crossAxisCount: 4,
+    return LayoutBuilder(builder: (context, box) => GridView(
+      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: box.maxWidth >= Breakpoints.sidebar ? 8 : 4,
+        mainAxisSpacing: 8,
+        crossAxisSpacing: 8,
+        mainAxisExtent: 76,
+      ),
       shrinkWrap: true,
       physics: const NeverScrollableScrollPhysics(),
-      mainAxisSpacing: 8,
-      crossAxisSpacing: 8,
-      childAspectRatio: 1.05,
       children: [
         for (final (label, value, color, status) in items)
           Material(
@@ -269,45 +301,40 @@ class _CountsGrid extends StatelessWidget {
                 ),
                 child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
                   FittedBox(
-                    child: Text('$value',
+                    child: AnimatedNumber(value,
                         style: TextStyle(color: color, fontSize: 22, fontWeight: FontWeight.w800, fontFamily: 'monospace')),
                   ),
                   const SizedBox(height: 2),
-                  Text(label, style: const TextStyle(color: ConduitColors.textMuted, fontSize: 10)),
+                  Text(label, maxLines: 1, style: const TextStyle(color: ConduitColors.textMuted, fontSize: 10)),
                 ]),
               ),
             ),
           ),
       ],
-    );
+    ));
   }
 }
 
 class _BandwidthCard extends StatelessWidget {
   final PlatformOverview o;
   final TelemetryProvider telemetry;
-  const _BandwidthCard({required this.o, required this.telemetry});
+  final double chartHeight;
+  const _BandwidthCard({required this.o, required this.telemetry, this.chartHeight = 160});
 
   @override
   Widget build(BuildContext context) {
     return _Card(
       title: 'Bandwidth',
-      trailing: Row(children: [
-        const Icon(Icons.arrow_downward, size: 13, color: ConduitColors.brandLight),
-        Text(Formatters.formatSpeed(o.downloadSpeed),
-            style: const TextStyle(color: ConduitColors.brandLight, fontSize: 12, fontWeight: FontWeight.bold, fontFamily: 'monospace')),
-        const SizedBox(width: 10),
-        const Icon(Icons.arrow_upward, size: 13, color: ConduitColors.successLight),
-        Text(Formatters.formatSpeed(o.uploadSpeed),
-            style: const TextStyle(color: ConduitColors.successLight, fontSize: 12, fontWeight: FontWeight.bold, fontFamily: 'monospace')),
-      ]),
+      trailing: telemetry.historyLoading
+          ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: ConduitColors.brandLight))
+          : null,
       child: Column(children: [
-        Row(children: [
+        Align(alignment: Alignment.centerLeft, child: Wrap(spacing: 6, children: [
           for (final h in TelemetryProvider.historyRanges)
-            Padding(
-              padding: const EdgeInsets.only(right: 6),
-              child: ChoiceChip(
-                label: Text(h < 24 ? '${h}h' : '${h ~/ 24}d'),
+            ChoiceChip(
+                label: Text(h == TelemetryProvider.live ? 'Live' : (h < 24 ? '${h}h' : '${h ~/ 24}d')),
+                showCheckmark: false,
+                side: BorderSide(color: telemetry.historyHours == h ? ConduitColors.brand : ConduitColors.border),
                 selected: telemetry.historyHours == h,
                 onSelected: (_) => telemetry.setHistoryHours(h),
                 visualDensity: VisualDensity.compact,
@@ -317,14 +344,19 @@ class _BandwidthCard extends StatelessWidget {
                 ),
                 selectedColor: ConduitColors.brand.withValues(alpha: 0.2),
                 backgroundColor: ConduitColors.surface,
-              ),
             ),
-          const Spacer(),
-          if (telemetry.historyLoading)
-            const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: ConduitColors.brandLight)),
-        ]),
+        ])),
         const SizedBox(height: 10),
-        BandwidthChart(points: telemetry.bandwidthHistory, height: 140),
+        BandwidthChart(
+          // A new range starts unzoomed.
+          key: ValueKey(telemetry.historyHours),
+          points: telemetry.bandwidthHistory,
+          height: chartHeight,
+          downloadNow: o.downloadSpeed,
+          uploadNow: o.uploadSpeed,
+          span: telemetry.historyHours == TelemetryProvider.live ? TelemetryProvider.liveSpan : null,
+          minSpan: telemetry.historyHours == TelemetryProvider.live ? const Duration(seconds: 30) : const Duration(minutes: 5),
+        ),
       ]),
     );
   }

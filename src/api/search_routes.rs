@@ -5,8 +5,11 @@
 //! Plex watch / Ombi request / grab records. Lidarr isn't wired in yet — `arr_nodes`/`lookup_all`
 //! below are written so adding it is one more call site, not new plumbing.
 
-use crate::auth::{AppState, RequireRead};
-use crate::config::ArrNodeConfig;
+use super::arr_callback_routes::{bad_request, ActionError};
+use crate::auth::{AppState, RequireAdmin, RequireRead};
+use crate::config::{ArrApp, ArrNodeConfig};
+use crate::dlclient::intake::{self, AddTitle, AddTarget};
+use crate::dlclient::setup::ActionResult;
 use axum::extract::{Query, State};
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -67,8 +70,8 @@ pub struct ArrLookupResult {
     /// Sonarr-only nicety (e.g. "Netflix"); always `None` for a Radarr result.
     pub network: Option<String>,
     /// Deep link into that Sonarr/Radarr's own web UI: the library item's page when
-    /// `in_library`, otherwise its "add new" search prefilled with this title — Conduit doesn't
-    /// replicate the root-folder/quality-profile add flow, just gets you to it.
+    /// `in_library`, otherwise its "add new" search prefilled with this title. Admins can add it
+    /// from Conduit instead (`POST /api/search/add`).
     pub open_url: String,
 }
 
@@ -178,6 +181,48 @@ pub async fn universal_search(
         radarr,
         warnings,
     })
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct AddTargetsQuery {
+    /// `radarr` or `sonarr`.
+    pub app: String,
+    /// TMDB id for a movie, TVDB id for a show.
+    pub id: i64,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/search/add",
+    tag = "Search",
+    summary = "Where a title can be added, and with what",
+    description = "Every Radarr or Sonarr with its quality profiles, library folders and the usual choice of each, and whether it has the title already.",
+    params(AddTargetsQuery),
+    responses((status = 200, body = Vec<AddTarget>))
+)]
+pub async fn add_targets(_auth: RequireAdmin, State(state): State<AppState>, Query(q): Query<AddTargetsQuery>) -> Result<Json<Vec<AddTarget>>, ActionError> {
+    let app = ArrApp::from_key(&q.app).ok_or_else(|| bad_request("Unknown app"))?;
+    let config = state.config.get().await;
+    intake::add_targets(&config, app, q.id).await.map(Json).map_err(bad_request)
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/search/add",
+    tag = "Search",
+    summary = "Add a movie or show to Radarr or Sonarr",
+    description = "With `search`, the app looks for it right away. For a show, `episodes` says which ones to get: `all`, `first_season`, `latest_season` or `future` (the default).",
+    request_body = AddTitle,
+    responses((status = 200, body = ActionResult))
+)]
+pub async fn add_title(_auth: RequireAdmin, State(state): State<AppState>, Json(req): Json<AddTitle>) -> Json<ActionResult> {
+    let config = state.config.get().await;
+    let (success, message) = match intake::add_from_search(&config, &req).await {
+        Ok(m) => (true, m),
+        Err(e) => (false, e),
+    };
+    let _ = state.db.log_event("search", if success { "info" } else { "warn" }, &message, None);
+    Json(ActionResult { success, message, steps: vec![], warnings: vec![] })
 }
 
 /// The distinct Arr node configs to query for one kind: the global primary (if that service is

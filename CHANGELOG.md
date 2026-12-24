@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.40.0] - 2026-12-24
+
+### Added
+- **Add movies and shows without leaving Conduit:** picking something new in search now opens Conduit's own box instead of Radarr's or Sonarr's page, in the web app and the mobile app. Choose the library (regular or a zone's, such as 4K), quality profile, folder and, for a show, which episodes to get, then **Add and search now** or **Add only**. A show starts on future episodes only, so nothing old is downloaded unless you ask for it. The title page also gets a button to add a title to a library that doesn't have it yet. Admins only.
+- **Mobile app 1.4.0, made for tablets too:** on a wide screen a sidebar replaces the bottom bar, with the current speeds and every fetcher (tap one to see its torrents). Torrents and the pipeline show the list and the details side by side, and the Health page puts the graph next to the fetchers. It goes by the width available, so split screen and a phone on its side work as well.
+- **A bandwidth graph you can touch (mobile app):** drag to read any moment and see which torrents were busiest then, pinch to zoom, drag with two fingers to move along, and hide or show either line. A new **Live** range follows the last five minutes, and peak and average are shown for what's on screen.
+
+### Changed
+- The mobile app now uses the web app's colors: green for download and downloading, blue for upload and seeding.
+- The README, the in-app documentation and the guides cover everything added since 0.37, with pictures of the title page, adding a title, and the mobile app on a phone and a tablet.
+
+### Fixed
+- The status dots in the web app's search had the downloading and seeding colors the wrong way round.
+
+## [0.39.0] - 2026-12-24
+
+### Added
+- **Replace the library's copy:** when Radarr or Sonarr turns a download down because the library already has a better copy, the bell now says so, with both qualities, and offers **Replace the library's copy…** and **Keep what I have**. Before anything happens you see both files with their sizes, whether the old one goes to a recycling bin or is deleted for good, and whether the quality profile may replace the new one again later. Radarr or Sonarr does the replacing, only when an admin asks for it, and never past another objection such as a sample. A file left in a queue folder can be imported the same way.
+- **Mobile app 1.3.0:** the same choice, with the same comparison, in Notifications.
+
+### Fixed
+- When Radarr or Sonarr says a download needs a hand, Conduit now acts on it right away. The message only reached the System Log and chat before, so the bell took about 20 minutes to list it. For Conduit's own downloads you now get one chat message about it instead of two, and none if Conduit could finish the import itself.
+- Conduit no longer asks Radarr or Sonarr again and again about a download they turned down for being no upgrade.
+
 ## [0.38.0] - 2026-12-23
 
 ### Changed

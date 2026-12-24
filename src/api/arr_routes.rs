@@ -576,6 +576,12 @@ async fn handle_arr_manual_interaction(
     let log_msg = format!("Manual interaction required for '{}' in {}: {}", title_name, instance_name, reason_str);
     let _ = state.db.log_event(app_name, "warn", &log_msg, Some(&payload.to_string()));
 
+    // Conduit imports its own downloads itself, and the bell's message says so when it can't.
+    let ours = payload.get("downloadId").and_then(|v| v.as_str()).is_some_and(|id| matches!(state.db.dl_get(id), Ok(Some(_))));
+    if ours {
+        return Ok(Json(json!({"status": "ok", "event": "ManualInteractionRequired"})));
+    }
+
     let notif_title = if let Some(y) = year {
         format!("🐕 Conduit Needs Help • {} ({})", title_name, y)
     } else {
@@ -1349,6 +1355,7 @@ pub async fn sonarr_inbound(
         return handle_arr_app_update(&state, "sonarr", &payload, zone_id.as_deref()).await;
     }
     if event_type.eq_ignore_ascii_case("ManualInteractionRequired") {
+        crate::dlclient::on_arr_event(&state, event_type, &payload);
         return handle_arr_manual_interaction(&state, "sonarr", &payload, zone_id.as_deref()).await;
     }
     if event_type.eq_ignore_ascii_case("SeriesAdd") {
@@ -1762,6 +1769,7 @@ pub async fn radarr_inbound(
         return handle_arr_app_update(&state, "radarr", &payload, zone_id.as_deref()).await;
     }
     if event_type.eq_ignore_ascii_case("ManualInteractionRequired") {
+        crate::dlclient::on_arr_event(&state, event_type, &payload);
         return handle_arr_manual_interaction(&state, "radarr", &payload, zone_id.as_deref()).await;
     }
     if event_type.eq_ignore_ascii_case("MovieAdded") {

@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 import '../../core/constants/app_colors.dart';
+import '../layout/adaptive.dart';
 import '../../core/network/cert_pins.dart';
 import '../widgets/trust_certificate_dialog.dart';
 import '../../providers/auth_provider.dart';
@@ -199,7 +200,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
             ),
         ],
       ),
-      body: SafeArea(
+      body: ReadableWidth(maxWidth: 560, child: SafeArea(
         child: Column(
           children: [
             // Step Progress Bar
@@ -236,7 +237,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
             ),
           ],
         ),
-      ),
+      )),
     );
   }
 

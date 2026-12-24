@@ -13,6 +13,9 @@ class ArrLookupResult {
   final String? status;
   /// That Sonarr/Radarr's own page: the item in the library, or its "add new" search.
   final String openUrl;
+  /// What Radarr knows a movie by, and Sonarr a show.
+  final int? tmdbId;
+  final int? tvdbId;
 
   const ArrLookupResult({
     required this.source,
@@ -25,7 +28,15 @@ class ArrLookupResult {
     this.posterUrl,
     this.network,
     this.status,
+    this.tmdbId,
+    this.tvdbId,
   });
+
+  /// The id to add it with, or null when it has none.
+  int? get catalogId {
+    final id = source == 'radarr' ? tmdbId : tvdbId;
+    return (id ?? 0) > 0 ? id : null;
+  }
 
   factory ArrLookupResult.fromJson(Map<String, dynamic> j) => ArrLookupResult(
         source: j['source']?.toString() ?? '',
@@ -38,6 +49,8 @@ class ArrLookupResult {
         network: j['network']?.toString(),
         status: j['status']?.toString(),
         openUrl: j['open_url']?.toString() ?? '',
+        tmdbId: (j['tmdb_id'] as num?)?.toInt(),
+        tvdbId: (j['tvdb_id'] as num?)?.toInt(),
       );
 }
 

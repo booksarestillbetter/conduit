@@ -386,18 +386,13 @@ pub fn on_manual_interaction(state: &AppState, download_id: &str) {
     tokio::spawn(async move {
         let config = config_mgr.get().await;
         let label = Instance { app: ArrApp::from_key(&item.app).unwrap_or(ArrApp::Radarr), zone: item.zone_id.clone() }.label(&config);
-        match manual_import(&config, &db, &item.hash).await {
+        match manual_import(&config, &db, &item.hash, false).await {
             Ok(msg) => {
                 let _ = db.log_event("dlclient", "info", &format!("{label}: {msg}"), None);
             }
-            Err(why) => {
-                let _ = db.log_event("dlclient", "warn", &format!("{label} needs a hand importing '{}': {why}", item.name), None);
-                if let Ok(Some(mut it)) = db.dl_get(&item.hash) {
-                    if matches!(it.status.as_str(), "staged" | "ready") {
-                        it.message = Some(format!("{label} won't import it: {why}"));
-                        let _ = db.dl_save(&it);
-                    }
-                }
+            Err(refused) => {
+                let _ = db.log_event("dlclient", "warn", &format!("{label} needs a hand importing '{}': {}", item.name, refused.why), None);
+                note_refusal(&db, &item.hash, &label, &refused);
             }
         }
     });
@@ -527,6 +522,62 @@ pub(crate) async fn quality_profiles(config: &AppConfig, inst: &Instance) -> Opt
     Some(v.as_array()?.iter().filter_map(|p| Some(intake::QualityProfile { id: p["id"].as_i64()?, name: p["name"].as_str()?.to_string() })).collect())
 }
 
+/// Why an import didn't happen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Refused {
+    pub why: String,
+    /// The Arr app's only objection is that it prefers the copy its library has.
+    pub can_replace: bool,
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Self { why, can_replace: false }
+    }
+}
+
+impl From<&str> for Refused {
+    fn from(why: &str) -> Self {
+        why.to_string().into()
+    }
+}
+
+impl Refused {
+    /// What the bell says about it.
+    pub fn message(&self, label: &str) -> String {
+        if !self.can_replace {
+            return format!("{label} won't import it: {}", self.why);
+        }
+        let kept = match WORSE_QUALITY_RE.captures_iter(&self.why).collect::<Vec<_>>().as_slice() {
+            [one] => format!("{label} kept the copy in your library because it's {} and this one is {}.", &one[1], &one[2]),
+            _ => format!("{label} kept what's in your library: {}.", self.why.trim_end_matches('.')),
+        };
+        format!("{kept} You can replace the library's copy with this one anyway, or dismiss this to keep what you have.")
+    }
+}
+
+static WORSE_QUALITY_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)Existing quality: (.+?)\. New Quality:? (.+?)\.(?:,|;|$)").expect("valid"));
+
+/// Whether a rejection only says that the library's copy is the better one. Anything else (a sample,
+/// no audio, a file with fewer episodes than the one it would replace) is never overruled.
+fn prefers_library_copy(reason: &str) -> bool {
+    let t = reason.to_lowercase();
+    ["not an upgrade for existing", "not a quality revision upgrade for existing", "not a custom format upgrade for existing"].iter().any(|p| t.starts_with(p))
+}
+
+/// Puts a refusal on the download, for the bell. Engine passes pick it up from there.
+pub fn note_refusal(db: &Database, hash: &str, label: &str, refused: &Refused) {
+    if let Ok(Some(mut item)) = db.dl_get(hash) {
+        if matches!(item.status.as_str(), "staged" | "ready") {
+            item.message = Some(refused.message(label));
+            item.can_replace = refused.can_replace;
+            let _ = db.dl_save(&item);
+            engine::wake();
+        }
+    }
+}
+
 fn rejections(file: &serde_json::Value) -> Vec<String> {
     file.get("rejections")
         .and_then(|r| r.as_array())
@@ -553,12 +604,20 @@ fn is_video(f: &serde_json::Value) -> bool {
     video && !is_hidden(&path) && !path.contains("/sample") && !path.contains(".sample.") && !path.contains("-sample.")
 }
 
-/// Imports a download the Arr app couldn't match by itself, as the item Conduit recorded for its
-/// infohash: what a person does in the Arr app's Manual Import screen. It lists the download's
-/// files, fills in the movie (or the series and episodes) from the grab, has the Arr app check them
-/// again with that, and imports only the files that then pass every check. Nothing is forced
-/// past a real rejection such as "not an upgrade" or "sample".
-pub async fn manual_import(config: &AppConfig, db: &Database, hash: &str) -> Result<String, String> {
+/// A download, ready to be imported as the item Conduit recorded for its infohash.
+struct DownloadImport {
+    inst: Instance,
+    base: String,
+    key: String,
+    source: Source,
+    target: ImportTarget,
+    /// The download's own name.
+    name: String,
+    /// The movie or show it's for.
+    what: String,
+}
+
+fn download_import(config: &AppConfig, db: &Database, hash: &str) -> Result<DownloadImport, String> {
     let item = db.dl_get(hash).map_err(|e| e.to_string())?.ok_or("Conduit didn't download this one")?;
     let app = ArrApp::from_key(&item.app).ok_or("unknown app")?;
     if app == ArrApp::Lidarr {
@@ -571,7 +630,6 @@ pub async fn manual_import(config: &AppConfig, db: &Database, hash: &str) -> Res
         .filter(|g| g.download_id.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(hash)))
         .ok_or("there's no grab recorded for this download, so Conduit doesn't know what it's for")?;
     let (base, key) = arr_for(config, app, item.zone_id.as_deref()).ok_or("its Arr instance isn't configured")?;
-    let what = grab.title.clone().unwrap_or_else(|| item.name.clone());
     let target = ImportTarget {
         movie_id: grab.movie_id,
         series_id: grab.series_id,
@@ -579,7 +637,136 @@ pub async fn manual_import(config: &AppConfig, db: &Database, hash: &str) -> Res
         episode_ids: grab.episode_ids.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default(),
         episode_numbers: grab.episode_numbers.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default(),
     };
-    import_files(&base, &key, app, &Source::Download(hash.to_ascii_uppercase()), &target, &item.name, &what).await
+    Ok(DownloadImport {
+        inst: Instance { app, zone: item.zone_id.clone() },
+        base,
+        key,
+        source: Source::Download(hash.to_ascii_uppercase()),
+        target,
+        what: grab.title.clone().unwrap_or_else(|| item.name.clone()),
+        name: item.name,
+    })
+}
+
+/// Imports a download the Arr app couldn't match by itself, as the item Conduit recorded for its
+/// infohash: what a person does in the Arr app's Manual Import screen. It lists the download's
+/// files, fills in the movie (or the series and episodes) from the grab, has the Arr app check them
+/// again with that, and imports only the files that then pass every check. With `replace`, which only
+/// a person may ask for, files refused just because the library has a better copy are imported too.
+/// No other rejection is ever overruled.
+pub async fn manual_import(config: &AppConfig, db: &Database, hash: &str, replace: bool) -> Result<String, Refused> {
+    let d = download_import(config, db, hash)?;
+    import_files(&d.base, &d.key, d.inst.app, &d.source, &d.target, &d.name, &d.what, replace).await
+}
+
+/// Replaces the library's copy with a download the Arr app turned down as "not an upgrade". The Arr
+/// app does the replacing; Conduit never touches the library.
+pub async fn replace_library_copy(config: &AppConfig, db: &Database, hash: &str) -> Result<String, Refused> {
+    let msg = manual_import(config, db, hash, true).await?;
+    if let Ok(Some(mut item)) = db.dl_get(hash) {
+        if matches!(item.status.as_str(), "staged" | "ready") {
+            item.message = None;
+            item.can_replace = false;
+            // Looked at again in a while, in case the Arr app couldn't do it after all.
+            item.import_attempts = 1;
+            let _ = db.dl_save(&item);
+        }
+    }
+    engine::wake();
+    Ok(msg)
+}
+
+/// One file that would take the place of one in the library.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, utoipa::ToSchema)]
+pub struct Replacement {
+    /// The file in the library now, when there is one.
+    pub old_name: Option<String>,
+    pub old_quality: Option<String>,
+    pub old_size: Option<i64>,
+    pub new_name: String,
+    pub new_quality: Option<String>,
+    pub new_size: Option<i64>,
+    /// The Arr app's own words.
+    pub reason: String,
+}
+
+/// What replacing the library's copy would do, for the person deciding.
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+pub struct ReplacePreview {
+    /// "Radarr 4K"
+    pub instance: String,
+    /// The movie or show.
+    pub title: String,
+    pub files: Vec<Replacement>,
+    /// Whether the Arr app moves replaced files to a recycling bin; without one they're deleted.
+    pub recycle_bin: bool,
+    /// The quality profile still wants something better than this, so the Arr app may replace it again.
+    pub may_upgrade_again: bool,
+}
+
+/// Where a quality stands in a profile (higher is better). `id` may also be a group's.
+fn quality_rank(profile: &serde_json::Value, id: i64) -> Option<usize> {
+    profile["items"].as_array()?.iter().position(|i| {
+        i["quality"]["id"].as_i64() == Some(id) || i["id"].as_i64() == Some(id) || i["items"].as_array().is_some_and(|g| g.iter().any(|q| q["quality"]["id"].as_i64() == Some(id)))
+    })
+}
+
+fn still_wants_better(profile: &serde_json::Value, new_quality: i64) -> bool {
+    profile["upgradeAllowed"].as_bool() == Some(true)
+        && match (quality_rank(profile, new_quality), profile["cutoff"].as_i64().and_then(|c| quality_rank(profile, c))) {
+            (Some(new), Some(cutoff)) => new < cutoff,
+            _ => false,
+        }
+}
+
+pub async fn replace_preview(config: &AppConfig, db: &Database, hash: &str) -> Result<ReplacePreview, String> {
+    let d = download_import(config, db, hash)?;
+    let (base, key, client) = (&d.base, &d.key, crate::api::shared_http_client());
+    let checked = check_files(base, key, d.inst.app, &d.source, &d.target, &d.what).await?;
+    if checked.not_upgrades.is_empty() {
+        return Err("There's nothing to replace any more. Try importing it again.".into());
+    }
+    let mut files = Vec::new();
+    for f in &checked.not_upgrades {
+        // The library's files behind this movie or these episodes.
+        let mut old: Vec<serde_json::Value> = Vec::new();
+        if let Some(id) = f.entry["movieId"].as_i64() {
+            old.push(arr_get(client, base, key, &format!("/movie/{id}")).await?["movieFile"].clone());
+        }
+        for id in f.entry["episodeIds"].as_array().into_iter().flatten().filter_map(|i| i.as_i64()) {
+            old.push(arr_get(client, base, key, &format!("/episode/{id}")).await?["episodeFile"].clone());
+        }
+        old.retain(|o| o["id"].is_i64());
+        old.dedup_by_key(|o| o["id"].as_i64());
+        let row = |o: Option<&serde_json::Value>| Replacement {
+            old_name: o.and_then(|o| o["relativePath"].as_str()).map(str::to_string),
+            old_quality: o.and_then(|o| o["quality"]["quality"]["name"].as_str()).map(str::to_string),
+            old_size: o.and_then(|o| o["size"].as_i64()),
+            new_name: f.name.clone(),
+            new_quality: f.entry["quality"]["quality"]["name"].as_str().map(str::to_string),
+            new_size: f.size,
+            reason: f.reason.clone(),
+        };
+        if old.is_empty() {
+            files.push(row(None));
+        }
+        files.extend(old.iter().map(|o| row(Some(o))));
+    }
+    // Extras for the decision: without them the question can still be asked.
+    let recycle_bin = arr_get(client, base, key, "/config/mediamanagement").await?["recycleBin"].as_str().is_some_and(|b| !b.trim().is_empty());
+    let owner = match (d.target.movie_id, d.target.series_id) {
+        (Some(id), _) if d.inst.app == ArrApp::Radarr => format!("/movie/{id}"),
+        (_, Some(id)) => format!("/series/{id}"),
+        _ => return Err("the grab doesn't say what it's for".into()),
+    };
+    let owner = arr_get(client, base, key, &owner).await?;
+    let mut may_upgrade_again = false;
+    if let (Some(true), Some(profile)) = (owner["monitored"].as_bool(), owner["qualityProfileId"].as_i64()) {
+        if let Ok(profile) = arr_get(client, base, key, &format!("/qualityprofile/{profile}")).await {
+            may_upgrade_again = checked.not_upgrades.iter().filter_map(|f| f.entry["quality"]["quality"]["id"].as_i64()).any(|q| still_wants_better(&profile, q));
+        }
+    }
+    Ok(ReplacePreview { instance: d.inst.label(config), title: d.what, files, recycle_bin, may_upgrade_again })
 }
 
 /// Which files to import: a download the Arr app tracks, or a file or folder as it sees it.
@@ -599,11 +786,11 @@ pub(crate) struct ImportTarget {
 }
 
 /// Imports something left in a queue folder as the item someone picked.
-pub async fn import_path(config: &AppConfig, inst: &Instance, path: &str, m: &intake::Match) -> Result<String, String> {
+pub async fn import_path(config: &AppConfig, inst: &Instance, path: &str, m: &intake::Match, replace: bool) -> Result<String, Refused> {
     let (base, key) = arr_for(config, inst.app, inst.zone.as_deref()).ok_or("its Arr instance isn't configured")?;
     let target = ImportTarget { movie_id: m.movie_id, series_id: m.series_id, season: m.season, episode_ids: m.episode_ids.clone(), episode_numbers: m.episode_numbers.clone() };
     let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or(path);
-    import_files(&base, &key, inst.app, &Source::Path(path.to_string()), &target, name, &m.title).await
+    import_files(&base, &key, inst.app, &Source::Path(path.to_string()), &target, name, &m.title, replace).await
 }
 
 /// What the Arr app has against a file apart from not knowing what it is.
@@ -628,7 +815,26 @@ async fn library_has_file(client: &reqwest::Client, base: &str, key: &str, entry
     Ok(paths.is_empty())
 }
 
-async fn import_files(base: &str, key: &str, app: ArrApp, source: &Source, target: &ImportTarget, from: &str, what: &str) -> Result<String, String> {
+/// A file the library already has a better copy of, as an entry to import it with anyway.
+struct NotUpgrade {
+    entry: serde_json::Value,
+    name: String,
+    size: Option<i64>,
+    reason: String,
+}
+
+/// What the Arr app thinks of a download's files.
+#[derive(Default)]
+struct CheckedFiles {
+    /// Entries for its ManualImport command that passed every check.
+    good: Vec<serde_json::Value>,
+    not_upgrades: Vec<NotUpgrade>,
+    /// Everything it won't take, in words.
+    problems: Vec<String>,
+}
+
+/// Lists the files and has the Arr app check them as `target`. Changes nothing.
+async fn check_files(base: &str, key: &str, app: ArrApp, source: &Source, target: &ImportTarget, what: &str) -> Result<CheckedFiles, String> {
     let label = app.label();
     let client = crate::api::shared_http_client();
 
@@ -741,14 +947,9 @@ async fn import_files(base: &str, key: &str, app: ArrApp, source: &Source, targe
     } else {
         return Err(format!("{label} couldn't check the files (HTTP {})", res.status()));
     };
-    let mut to_import = Vec::new();
+    let mut out = CheckedFiles { problems, ..Default::default() };
     for (entry, c) in entries.into_iter().zip(checked.iter()) {
         let name = entry["path"].as_str().unwrap_or("a file").rsplit('/').next().unwrap_or("a file").to_string();
-        let why = rejections(c);
-        if !why.is_empty() {
-            problems.push(format!("{name}: {}", why.join(", ")));
-            continue;
-        }
         let mut e = entry;
         // Use what the Arr app worked out on the second look (quality, languages, …) when it said.
         for k in ["quality", "languages", "releaseGroup", "indexerFlags", "releaseType", "seasonNumber"] {
@@ -756,18 +957,46 @@ async fn import_files(base: &str, key: &str, app: ArrApp, source: &Source, targe
                 e[k] = v.clone();
             }
         }
-        to_import.push(e);
+        let why = rejections(c);
+        if why.is_empty() {
+            out.good.push(e);
+        } else if why.iter().all(|w| prefers_library_copy(w)) {
+            let size = files.iter().find(|f| f["path"] == e["path"]).and_then(|f| f["size"].as_i64());
+            out.not_upgrades.push(NotUpgrade { entry: e, name, size, reason: why.join(", ") });
+        } else {
+            out.problems.push(format!("{name}: {}", why.join(", ")));
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn import_files(base: &str, key: &str, app: ArrApp, source: &Source, target: &ImportTarget, from: &str, what: &str, replace: bool) -> Result<String, Refused> {
+    let label = app.label();
+    let CheckedFiles { good: mut to_import, not_upgrades, mut problems } = check_files(base, key, app, source, target, what).await?;
+    let (mut replaced, mut can_replace) = (0, false);
+    if replace {
+        replaced = not_upgrades.len();
+        to_import.extend(not_upgrades.into_iter().map(|f| f.entry));
+    } else {
+        // Offered only when it would settle the whole thing.
+        can_replace = !not_upgrades.is_empty() && problems.is_empty();
+        problems.extend(not_upgrades.into_iter().map(|f| format!("{}: {}", f.name, f.reason)));
     }
     if to_import.is_empty() {
-        return Err(problems.join("; "));
+        return Err(Refused { why: problems.join("; "), can_replace });
     }
     let n = to_import.len();
     let body = json!({ "name": "ManualImport", "importMode": "auto", "files": to_import });
+    let client = crate::api::shared_http_client();
     let res = client.post(format!("{base}/command")).header("X-Api-Key", key).json(&body).send().await.map_err(|e| crate::net::error_text(&e))?;
     if !res.status().is_success() {
-        return Err(format!("{label} refused the import (HTTP {})", res.status()));
+        return Err(format!("{label} refused the import (HTTP {})", res.status()).into());
     }
     let mut msg = format!("{label} is importing {n} file{} of '{from}' as {what}", if n == 1 { "" } else { "s" });
+    if replaced > 0 {
+        msg.push_str(", replacing the library's copy");
+    }
     if !problems.is_empty() {
         msg.push_str(&format!(" (skipped: {})", problems.join("; ")));
     }
@@ -819,6 +1048,44 @@ mod tests {
         assert!(!is_hidden_entry(&json!({"title": "no path yet"})));
         assert!(!is_video(&json!({"path": "/queue/A.Movie.2020/._A.Movie.2020.mkv"})));
         assert!(is_video(&json!({"path": "/queue/A.Movie.2020/A.Movie.2020.mkv"})));
+    }
+
+    #[test]
+    fn only_a_better_library_copy_can_be_overruled() {
+        for yes in [
+            "Not an upgrade for existing movie file. Existing quality: Remux-1080p. New Quality Bluray-1080p.",
+            "Not an upgrade for existing episode file(s). Existing quality: WEBDL-1080p. New Quality HDTV-720p.",
+            "Not a quality revision upgrade for existing movie file(s)",
+            "Not a Custom Format upgrade for existing movie file(s). New: [] (0) do not improve on Existing: [HDR] (10)",
+        ] {
+            assert!(prefers_library_copy(yes), "{yes}");
+        }
+        for no in ["Sample", "No audio tracks detected", "Episode file on disk contains more episodes than this file contains", "Not enough free space", "Movie file already imported at 1/1/2026"] {
+            assert!(!prefers_library_copy(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_says_what_the_library_has() {
+        let why = "Paws.mkv: Not an upgrade for existing movie file. Existing quality: Remux-1080p. New Quality Bluray-1080p.";
+        let m = Refused { why: why.into(), can_replace: true }.message("Radarr");
+        assert!(m.starts_with("Radarr kept the copy in your library because it's Remux-1080p and this one is Bluray-1080p. You can replace"), "{m}");
+        // Several files: the Arr app's own words.
+        let m = Refused { why: format!("{why}; {why}"), can_replace: true }.message("Sonarr");
+        assert!(m.contains("Not an upgrade for existing"), "{m}");
+        assert_eq!(Refused::from("Sample").message("Radarr"), "Radarr won't import it: Sample");
+    }
+
+    #[test]
+    fn a_profile_says_whether_it_keeps_upgrading() {
+        let q = |id: i64| json!({"quality": {"id": id}});
+        let mut p = json!({"upgradeAllowed": true, "cutoff": 1001, "items": [q(1), {"id": 1000, "items": [q(2), q(3)]}, {"id": 1001, "items": [q(4)]}, q(5)]});
+        assert!(still_wants_better(&p, 3));
+        assert!(!still_wants_better(&p, 4), "at the cutoff");
+        assert!(!still_wants_better(&p, 5));
+        assert!(!still_wants_better(&p, 99), "unknown quality");
+        p["upgradeAllowed"] = json!(false);
+        assert!(!still_wants_better(&p, 1));
     }
 
     #[test]

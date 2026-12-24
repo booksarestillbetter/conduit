@@ -35,6 +35,8 @@ The demo password is only for this local copy. Don't expose the demo to a networ
 - Each import webhook makes Conduit ask the right Plex server to rescan that one folder. The 4K
   zone's Sonarr/Radarr use the path mapping `/media` → `/data`. The rescans are listed in
   `demo/.run/fake_services.log`.
+- Search offers a few titles that aren't in any library (try `dogfather` or `bones`), and titles only the other library
+  has. Adding one puts it in the fake Radarr or Sonarr until the demo stops; nothing downloads.
 - Interactive release search returns a believable set of releases for any title.
 
 Nothing here is real. Trackers use the reserved `.example` domain, peer addresses come from the

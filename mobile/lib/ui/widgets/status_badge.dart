@@ -40,8 +40,8 @@ class StatusBadge extends StatelessWidget {
       return _buildBadge(
         label: 'DOWNLOADING',
         icon: Icons.downloading,
-        color: ConduitColors.brandLight,
-        bgColor: ConduitColors.brand.withValues(alpha: 0.15),
+        color: ConduitColors.download,
+        bgColor: ConduitColors.successBg,
       );
     }
 
@@ -49,8 +49,8 @@ class StatusBadge extends StatelessWidget {
       return _buildBadge(
         label: 'SEEDING',
         icon: Icons.upload,
-        color: ConduitColors.successLight,
-        bgColor: ConduitColors.successBg,
+        color: ConduitColors.upload,
+        bgColor: ConduitColors.brand.withValues(alpha: 0.15),
       );
     }
 

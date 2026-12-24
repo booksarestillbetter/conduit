@@ -630,6 +630,14 @@ class ApiClient {
 
   static Future<String> retryNoticeImport(int id) => _action('/api/notices/$id/import', timeout: const Duration(seconds: 60));
 
+  static Future<ReplacePreview> replacePreview(int id) async {
+    final response = await _http.get(await _uri('/api/notices/$id/replace'), headers: await _getHeaders()).timeout(const Duration(seconds: 60));
+    if (response.statusCode != 200) throw Exception(_errorText(response, 'Couldn\'t compare the two files'));
+    return ReplacePreview.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+  }
+
+  static Future<String> replaceLibraryCopy(int id) => _action('/api/notices/$id/replace', timeout: const Duration(seconds: 60));
+
   /// Says which movie or episodes a download or file is. With [addCatalogId], the title is
   /// added to the library first, without a search.
   static Future<String> matchNotice(
@@ -676,6 +684,39 @@ class ApiClient {
     if (response.statusCode != 200) throw Exception(_errorText(response, 'Couldn\'t search for new titles'));
     return Catalog.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
   }
+
+  /// Where a movie (TMDB id) or show (TVDB id) can be added, and with what.
+  static Future<List<AddTarget>> getAddTargets(String app, int id) async {
+    final response = await _http
+        .get(await _uri('/api/search/add', {'app': app, 'id': '$id'}), headers: await _getHeaders())
+        .timeout(const Duration(seconds: 30));
+    if (response.statusCode != 200) throw Exception(_errorText(response, 'Couldn\'t ask where it can be added'));
+    final data = jsonDecode(response.body);
+    return data is List ? data.whereType<Map<String, dynamic>>().map(AddTarget.fromJson).toList() : [];
+  }
+
+  static Future<String> addTitle({
+    required String app,
+    String? zoneId,
+    required int catalogId,
+    required int qualityProfileId,
+    required String rootFolder,
+    required bool search,
+    String? episodes,
+  }) =>
+      _action(
+        '/api/search/add',
+        body: {
+          'app': app,
+          'zone_id': zoneId,
+          'catalog_id': catalogId,
+          'quality_profile_id': qualityProfileId,
+          'root_folder': rootFolder,
+          'search': search,
+          'episodes': ?episodes,
+        },
+        timeout: const Duration(seconds: 60),
+      );
 
   /// The Radarr and Sonarr instances Conduit downloads for.
   static Future<List<PickTarget>> getPickTargets() async {

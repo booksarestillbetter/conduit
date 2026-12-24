@@ -7,7 +7,7 @@ use crate::config::{ArrApp, IntakeConfig};
 use crate::db::Notice;
 use crate::dlclient::intake::{self, Catalog, LibraryItem, Pick};
 use crate::dlclient::setup::ActionResult;
-use crate::dlclient::{import_path, manual_import, Instance};
+use crate::dlclient::{import_path, manual_import, note_refusal, replace_library_copy, replace_preview, Instance, Refused, ReplacePreview};
 use axum::{
     extract::{Path, Query, State},
     Json,
@@ -23,6 +23,18 @@ pub struct NoticeView {
     pub instance: Option<String>,
     /// The instance's queue page, for problems that have to be settled there.
     pub link: Option<String>,
+    /// The Arr app only refused it because its library has a better copy, so it can be told to
+    /// replace that one (`POST /api/notices/{id}/replace`).
+    pub can_replace: bool,
+}
+
+/// How importing something went.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ImportResult {
+    #[serde(flatten)]
+    pub result: ActionResult,
+    /// It was only refused because the library has a better copy: asking again with `replace` works.
+    pub can_replace: bool,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -54,7 +66,8 @@ pub async fn list(_auth: RequireTorrentsWrite, State(state): State<AppState>) ->
                 let node = config.arr_for_zone(i.app, i.zone.as_deref())?;
                 Some(format!("{}/activity/queue", node.base_url.trim_end_matches('/')))
             });
-            NoticeView { instance: inst.map(|i| i.label(&config)), link, notice: n }
+            let can_replace = n.kind == "import" && n.target.as_deref().is_some_and(|h| matches!(state.db.dl_get(h), Ok(Some(i)) if i.can_replace));
+            NoticeView { instance: inst.map(|i| i.label(&config)), link, can_replace, notice: n }
         })
         .collect();
     Ok(Json(NoticeList { open, history, unread }))
@@ -78,6 +91,22 @@ fn outcome(state: &AppState, r: Result<String, String>) -> Json<ActionResult> {
             Json(ActionResult { success: false, message: why, steps: vec![], warnings: vec![] })
         }
     }
+}
+
+fn import_outcome(state: &AppState, r: Result<String, Refused>) -> Json<ImportResult> {
+    let can_replace = r.as_ref().is_err_and(|e| e.can_replace);
+    let Json(result) = outcome(state, r.map_err(|e| e.why));
+    Json(ImportResult { result, can_replace })
+}
+
+/// The download an import notice is about.
+fn import_target(n: &Notice) -> Result<String, ActionError> {
+    n.target.clone().filter(|_| n.kind == "import").ok_or_else(|| bad_request("There's nothing to import for that notice"))
+}
+
+fn instance_label(config: &crate::config::AppConfig, n: &Notice) -> String {
+    let app = n.app.as_deref().and_then(ArrApp::from_key).unwrap_or(ArrApp::Radarr);
+    Instance { app, zone: n.zone_id.clone() }.label(config)
 }
 
 fn find(state: &AppState, id: i64) -> Result<Notice, ActionError> {
@@ -120,17 +149,55 @@ pub async fn dismiss(_auth: RequireTorrentsWrite, State(state): State<AppState>,
     tag = "Notices",
     summary = "Try importing a stuck download again",
     params(("id" = i64, Path, description = "Notice id")),
+    responses((status = 200, body = ImportResult))
+)]
+pub async fn retry_import(_auth: RequireAdmin, State(state): State<AppState>, Path(id): Path<i64>) -> Result<Json<ImportResult>, ActionError> {
+    let n = find(&state, id)?;
+    let hash = import_target(&n)?;
+    let config = state.config.get().await;
+    let r = manual_import(&config, &state.db, &hash, false).await;
+    match &r {
+        Ok(msg) => {
+            let _ = state.db.log_event("dlclient", "info", msg, None);
+        }
+        Err(refused) => note_refusal(&state.db, &hash, &instance_label(&config, &n), refused),
+    }
+    Ok(import_outcome(&state, r))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/notices/{id}/replace",
+    tag = "Notices",
+    summary = "What replacing the library's copy would do",
+    description = "For a download the Arr app turned down because its library has a better copy: both files, whether the old one goes to a recycling bin, and whether the quality profile may replace the new one again. Changes nothing.",
+    params(("id" = i64, Path, description = "Notice id")),
+    responses((status = 200, body = ReplacePreview))
+)]
+pub async fn preview_replace(_auth: RequireAdmin, State(state): State<AppState>, Path(id): Path<i64>) -> Result<Json<ReplacePreview>, ActionError> {
+    let hash = import_target(&find(&state, id)?)?;
+    let config = state.config.get().await;
+    replace_preview(&config, &state.db, &hash).await.map(Json).map_err(bad_request)
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/notices/{id}/replace",
+    tag = "Notices",
+    summary = "Replace the library's copy with this download",
+    description = "Has the Arr app import a download it turned down as \"not an upgrade\". The Arr app removes the old file (to its recycling bin, when it has one). Any other objection, such as a sample, still stops it.",
+    params(("id" = i64, Path, description = "Notice id")),
     responses((status = 200, body = ActionResult))
 )]
-pub async fn retry_import(_auth: RequireAdmin, State(state): State<AppState>, Path(id): Path<i64>) -> Result<Json<ActionResult>, ActionError> {
+pub async fn replace(_auth: RequireAdmin, State(state): State<AppState>, Path(id): Path<i64>) -> Result<Json<ActionResult>, ActionError> {
     let n = find(&state, id)?;
-    let hash = n.target.filter(|_| n.kind == "import").ok_or_else(|| bad_request("There's nothing to import for that notice"))?;
+    let hash = import_target(&n).and_then(|h| if n.status == "open" { Ok(h) } else { Err(bad_request("That notice is already finished with")) })?;
     let config = state.config.get().await;
-    let r = manual_import(&config, &state.db, &hash).await;
+    let r = replace_library_copy(&config, &state.db, &hash).await;
     if let Ok(msg) = &r {
-        let _ = state.db.log_event("dlclient", "info", msg, None);
+        let _ = state.db.log_event("dlclient", "info", &format!("{msg} (asked for from the bell)"), None);
     }
-    Ok(outcome(&state, r))
+    Ok(outcome(&state, r.map_err(|e| e.why)))
 }
 
 #[utoipa::path(
@@ -138,12 +205,12 @@ pub async fn retry_import(_auth: RequireAdmin, State(state): State<AppState>, Pa
     path = "/api/notices/{id}/match",
     tag = "Notices",
     summary = "Say which movie or episodes something is",
-    description = "With `add`, the title is added to the library first, without searching for it. For a download, it joins that instance's queue as the picked item. For a file left in a queue folder, the Arr app imports it as the picked item. Files the Arr app objects to for other reasons are never forced in.",
+    description = "With `add`, the title is added to the library first, without searching for it. For a download, it joins that instance's queue as the picked item. For a file left in a queue folder, the Arr app imports it as the picked item. With `replace`, a file is imported even though the library has a better copy. Files the Arr app objects to for other reasons are never forced in.",
     params(("id" = i64, Path, description = "Notice id")),
     request_body = Pick,
-    responses((status = 200, body = ActionResult))
+    responses((status = 200, body = ImportResult))
 )]
-pub async fn match_notice(_auth: RequireAdmin, State(state): State<AppState>, Path(id): Path<i64>, Json(pick): Json<Pick>) -> Result<Json<ActionResult>, ActionError> {
+pub async fn match_notice(_auth: RequireAdmin, State(state): State<AppState>, Path(id): Path<i64>, Json(pick): Json<Pick>) -> Result<Json<ImportResult>, ActionError> {
     let n = find(&state, id)?;
     let target = n.target.clone().ok_or_else(|| bad_request("That notice isn't about a download"))?;
     let config = state.config.get().await;
@@ -153,7 +220,7 @@ pub async fn match_notice(_auth: RequireAdmin, State(state): State<AppState>, Pa
             if r.is_ok() {
                 let _ = state.db.notices_sync(&n.key, &[]);
             }
-            r
+            r.map_err(Refused::from)
         }
         "file" => {
             // The path is as one instance sees it; another may see that folder elsewhere.
@@ -162,18 +229,18 @@ pub async fn match_notice(_auth: RequireAdmin, State(state): State<AppState>, Pa
             }
             match intake::picked(&config, &pick, &n.title).await {
                 Ok((inst, m)) => {
-                    let r = import_path(&config, &inst, &target, &m).await;
+                    let r = import_path(&config, &inst, &target, &m, pick.replace).await;
                     if let Ok(msg) = &r {
                         let _ = state.db.log_event("dlclient", "info", msg, None);
                     }
                     r
                 }
-                Err(e) => Err(e),
+                Err(e) => Err(e.into()),
             }
         }
         _ => return Err(bad_request("That can't be matched from here")),
     };
-    Ok(outcome(&state, r))
+    Ok(import_outcome(&state, r))
 }
 
 #[derive(Debug, Deserialize, IntoParams)]

@@ -574,10 +574,19 @@ export const Docs: React.FC = () => {
             </div>
 
             <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-3">
+              <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">Adding movies and shows</h3>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                Search everything (Ctrl/Cmd+K) also finds titles you don't have. Pick one marked <strong>Add New</strong>, choose the library, quality profile and folder, then <strong>Add and search now</strong> or{' '}
+                <strong>Add only</strong>. For a show, also choose which episodes to get. It starts on future episodes only; <strong>Every episode</strong> with a search looks for every season at once. Adding needs an admin;
+                others get a link to the app's own page. Music is added in Lidarr.
+              </p>
+            </div>
+
+            <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-3">
               <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">The title page</h3>
               <p className="text-xs text-slate-400 leading-relaxed">
                 Where's my movie? Search for it and pick it, or use <strong>Title page</strong> on a pipeline item or torrent. One page shows who asked for it, the copy in each library, every download with the time of
-                each step and where it's stuck, and what Plex has. A show also gets a grid of its episodes. Times are only known for steps Conduit saw, so older downloads can show a step as done without one.
+                each step and where it's stuck, and what Plex has. A show also gets a grid of its episodes. Times are only known for steps Conduit saw, so older downloads can show a step as done without one. A library that doesn't have it gets an <strong>Add</strong> button.
               </p>
             </div>
 
@@ -601,8 +610,16 @@ export const Docs: React.FC = () => {
               <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">When it doesn't import by itself</h3>
               <p className="text-xs text-slate-400 leading-relaxed">
                 After 20 minutes, if the Arr app's queue says the download needs help, Conduit does what you'd do in its Manual Import screen: it fills in the movie or episodes from the grab,
-                lets the Arr app check the files again, and imports only those that pass. Real rejections (not an upgrade, a sample) are never forced. The Pipeline page's <strong>Import</strong> button does the same on demand.
+                lets the Arr app check the files again, and imports only those that pass. It never forces a rejection by itself. When the only objection is that your library has a better copy, the bell shows both files and lets an admin choose <strong>Replace the library's copy</strong>. The Pipeline page's <strong>Import</strong> button does the same on demand.
                 Unregistered torrents are handled as before: blocklisted in the Arr app, removed from the fetcher, and a narrow search for a replacement.
+              </p>
+            </div>
+
+            <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-3">
+              <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">The mobile app</h3>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                Pair a phone or tablet with the QR code in Settings. It has the bell, search with adding titles, torrents, the pipeline and a bandwidth graph you can drag and pinch. Wide screens get a sidebar and show lists and
+                details side by side. In its settings you can lock it with your fingerprint or face, a PIN, or both. The app only needs to reach Conduit, not the apps behind it.
               </p>
             </div>
           </section>

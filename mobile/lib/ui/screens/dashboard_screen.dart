@@ -6,6 +6,7 @@ import '../../core/models/zone.dart';
 import '../../providers/telemetry_provider.dart';
 import '../../providers/torrents_provider.dart';
 import '../../providers/nodes_provider.dart';
+import '../layout/adaptive.dart';
 import '../widgets/torrent_card.dart';
 import '../widgets/turtle_mode_button.dart';
 import 'torrent_detail_screen.dart';
@@ -20,6 +21,10 @@ class DashboardScreen extends StatefulWidget {
 
 class _DashboardScreenState extends State<DashboardScreen> {
   final _searchController = TextEditingController();
+
+  /// The torrent whose details are open beside the list, and whether there's room for that.
+  String? _openId;
+  bool _wide = false;
 
   @override
   void dispose() {
@@ -39,7 +44,17 @@ class _DashboardScreenState extends State<DashboardScreen> {
     final zones = nodesProv.zones;
     final activeZone = nodesProv.activeZone;
 
-    return Scaffold(
+    return LayoutBuilder(builder: (context, box) {
+    _wide = box.maxWidth >= Breakpoints.twoPane;
+    final open = _wide ? _openId : null;
+    final count = (torrentsProv.isLoading && torrentsProv.rawTorrents.isEmpty) ? 0 : filtered.length;
+    return ListDetail(
+    split: _wide,
+    hint: 'Pick a torrent to see its details',
+    detail: open == null
+        ? null
+        : TorrentDetailScreen(key: ValueKey(open), compoundId: open, onClose: () => setState(() => _openId = null)),
+    list: Scaffold(
       appBar: AppBar(
         title: const Text('Torrents', style: TextStyle(fontWeight: FontWeight.w800)),
         actions: [
@@ -216,38 +231,44 @@ class _DashboardScreenState extends State<DashboardScreen> {
             SliverPadding(
               padding: const EdgeInsets.only(bottom: 24),
               sliver: SliverList.builder(
-                itemCount: (torrentsProv.isLoading && torrentsProv.rawTorrents.isEmpty) ? 0 : filtered.length,
-                itemBuilder: (context, i) => _cardFor(filtered[i]),
+                itemCount: count,
+                itemBuilder: (context, i) => _cardFor(filtered[i], open),
               ),
             ),
           ],
         ),
       ),
-    );
+    ));
+    });
   }
 
   /// Card widgets by torrent id, with the torrent object they were built from. The live feed
   /// replaces only torrents that changed, so an unchanged torrent is the same object as last
   /// time and gets back the same widget instance, which Flutter doesn't rebuild.
-  final Map<String, (Object, Widget)> _cards = {};
+  final Map<String, (Object, bool, Widget)> _cards = {};
 
-  Widget _cardFor(Torrent t) {
+  void _openTorrent(String id) {
+    if (_wide) {
+      setState(() => _openId = id);
+    } else {
+      Navigator.push(context, MaterialPageRoute(builder: (_) => TorrentDetailScreen(compoundId: id)));
+    }
+  }
+
+  Widget _cardFor(Torrent t, String? open) {
+    final selected = t.compoundId == open;
     final cached = _cards[t.compoundId];
-    if (cached != null && identical(cached.$1, t)) return cached.$2;
+    if (cached != null && identical(cached.$1, t) && cached.$2 == selected) return cached.$3;
     final card = TorrentCard(
       key: ValueKey(t.compoundId),
       torrent: t,
-      onTap: () {
-        Navigator.push(
-          context,
-          MaterialPageRoute(builder: (_) => TorrentDetailScreen(compoundId: t.compoundId)),
-        );
-      },
+      selected: selected,
+      onTap: () => _openTorrent(t.compoundId),
     );
     if (_cards.length > 4000) {
       _cards.clear();
     }
-    _cards[t.compoundId] = (t, card);
+    _cards[t.compoundId] = (t, selected, card);
     return card;
   }
 

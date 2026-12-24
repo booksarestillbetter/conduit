@@ -645,12 +645,7 @@ pub async fn search_catalog(config: &AppConfig, inst: &Instance, q: &str) -> Res
     };
     let client = crate::api::shared_http_client();
     let lookup = format!("{path}?term={}", urlencoding::encode(q.trim()));
-    let (found, profiles, roots, library) = tokio::join!(
-        arr_get(client, &base, &key, &lookup),
-        arr_get(client, &base, &key, "/qualityprofile"),
-        arr_get(client, &base, &key, "/rootfolder"),
-        library(config, inst),
-    );
+    let (found, choices) = tokio::join!(arr_get(client, &base, &key, &lookup), add_choices(config, inst));
     let items = found?
         .as_array()
         .into_iter()
@@ -667,6 +662,25 @@ pub async fn search_catalog(config: &AppConfig, inst: &Instance, q: &str) -> Res
         })
         .take(8)
         .collect();
+    let AddChoices { profiles, root_folders, default_profile, default_root } = choices?;
+    Ok(Catalog { items, profiles, root_folders, default_profile, default_root })
+}
+
+/// What a title can be added with.
+#[derive(Debug, Default, Clone, Serialize, ToSchema)]
+pub struct AddChoices {
+    pub profiles: Vec<QualityProfile>,
+    pub root_folders: Vec<String>,
+    /// What most of the library uses.
+    pub default_profile: Option<i64>,
+    pub default_root: Option<String>,
+}
+
+async fn add_choices(config: &AppConfig, inst: &Instance) -> Result<AddChoices, String> {
+    let (base, key) = arr_for(config, inst.app, inst.zone.as_deref()).ok_or("That instance isn't configured")?;
+    let client = crate::api::shared_http_client();
+    let (profiles, roots, library) =
+        tokio::join!(arr_get(client, &base, &key, "/qualityprofile"), arr_get(client, &base, &key, "/rootfolder"), library(config, inst));
     let profiles: Vec<QualityProfile> =
         profiles?.as_array().into_iter().flatten().filter_map(|p| Some(QualityProfile { id: p["id"].as_i64()?, name: p["name"].as_str()?.to_string() })).collect();
     let root_folders: Vec<String> = roots?.as_array().into_iter().flatten().filter_map(|r| r["path"].as_str().map(str::to_string)).collect();
@@ -674,7 +688,48 @@ pub async fn search_catalog(config: &AppConfig, inst: &Instance, q: &str) -> Res
     let default_profile = most_common(library.iter().filter_map(|i| i.quality_profile_id).filter(|id| profiles.iter().any(|p| p.id == *id))).or(profiles.first().map(|p| p.id));
     let default_root =
         most_common(library.iter().filter_map(|i| i.path.as_deref()).filter_map(|p| root_folders.iter().filter(|r| p.starts_with(r.as_str())).max_by_key(|r| r.len()))).or(root_folders.first()).cloned();
-    Ok(Catalog { items, profiles, root_folders, default_profile, default_root })
+    Ok(AddChoices { profiles, root_folders, default_profile, default_root })
+}
+
+/// One Radarr or Sonarr a title could be added to.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AddTarget {
+    pub zone_id: Option<String>,
+    pub instance: String,
+    /// It has the title already.
+    pub in_library: bool,
+    /// Why it can't be used now, when it didn't answer.
+    pub problem: Option<String>,
+    #[serde(flatten)]
+    pub choices: AddChoices,
+}
+
+/// Every Radarr or Sonarr, whether it has the title, and what to add it with. The regular library
+/// comes first.
+pub async fn add_targets(config: &AppConfig, app: ArrApp, id: i64) -> Result<Vec<AddTarget>, String> {
+    let path = match app {
+        ArrApp::Radarr => format!("/movie?tmdbId={id}"),
+        ArrApp::Sonarr => format!("/series?tvdbId={id}"),
+        ArrApp::Lidarr => return Err("Music has to be added in Lidarr".into()),
+    };
+    let asks = config.arr_instances(app).into_iter().map(|i| {
+        let (inst, path) = (Instance { app, zone: i.zone_id() }, path.as_str());
+        async move {
+            let ask = async {
+                let (base, key) = arr_for(config, app, inst.zone.as_deref()).ok_or("That instance isn't configured")?;
+                let (has, choices) = tokio::join!(arr_get(crate::api::shared_http_client(), &base, &key, path), add_choices(config, &inst));
+                let has = has?.as_array().into_iter().flatten().any(|v| catalog_id(app, v) == Some(id));
+                Ok::<_, String>((has, choices?))
+            };
+            let answer = tokio::time::timeout(std::time::Duration::from_secs(20), ask).await.unwrap_or_else(|_| Err("It didn't answer in time".into()));
+            let ((in_library, choices), problem) = match answer {
+                Ok(a) => (a, None),
+                Err(e) => (Default::default(), Some(e)),
+            };
+            AddTarget { instance: inst.label(config), zone_id: inst.zone, in_library, problem, choices }
+        }
+    });
+    Ok(futures_util::future::join_all(asks).await)
 }
 
 /// A title to add to the Arr app's library.
@@ -686,22 +741,91 @@ pub struct NewTitle {
     pub root_folder: String,
 }
 
-/// The Arr app's add request. Nothing is searched for: the download is already here. A show
-/// monitors future episodes only, so its back catalogue isn't fetched either.
-fn add_body(app: ArrApp, found: serde_json::Value, new: &NewTitle) -> serde_json::Value {
+/// Which episodes of a new show Sonarr should get.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Episodes {
+    All,
+    FirstSeason,
+    LatestSeason,
+    #[default]
+    Future,
+}
+
+/// What to do besides adding it. By default nothing is searched for, and a show gets future
+/// episodes only: that's for a download that's already here.
+#[derive(Debug, Clone, Copy, Default, Deserialize, ToSchema)]
+pub struct AddHow {
+    /// Have the Arr app look for it right away.
+    #[serde(default)]
+    pub search: bool,
+    /// Shows only.
+    #[serde(default)]
+    pub episodes: Episodes,
+}
+
+/// A title someone adds from search.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct AddTitle {
+    /// `radarr` or `sonarr`.
+    pub app: String,
+    pub zone_id: Option<String>,
+    #[serde(flatten)]
+    pub title: NewTitle,
+    #[serde(flatten)]
+    pub how: AddHow,
+}
+
+/// Adds what someone picked in search. Returns what happened, in words.
+pub async fn add_from_search(config: &AppConfig, req: &AddTitle) -> Result<String, String> {
+    let app = ArrApp::from_key(&req.app).ok_or("Unknown app")?;
+    let zone = req.zone_id.clone().filter(|z| !z.is_empty());
+    // `arr_for` falls back to the regular instance; a zone without its own isn't a place to add to.
+    if !config.arr_instances(app).iter().any(|i| i.zone_id() == zone) {
+        return Err("That instance isn't set up in Settings → Arr Stack".into());
+    }
+    let inst = Instance { app, zone };
+    let label = inst.label(config);
+    let added = add_title(config, &inst, &req.title, req.how).await?;
+    if !added.is_new {
+        return Err(format!("{} is already in {label}", added.title));
+    }
+    // Future episodes haven't aired, so there's nothing to look for yet.
+    let searching = req.how.search && (app == ArrApp::Radarr || req.how.episodes != Episodes::Future);
+    Ok(format!("Added {} to {label}{}", added.title, if searching { ", which is looking for it now" } else { "" }))
+}
+
+/// The Arr app's add request.
+fn add_body(app: ArrApp, found: serde_json::Value, new: &NewTitle, how: AddHow) -> serde_json::Value {
     let mut body = crate::engines::arr_sync::prepare_item(app, found, &new.root_folder, new.quality_profile_id, None);
     body["monitored"] = true.into();
     if app == ArrApp::Sonarr {
         body["seasonFolder"] = true.into();
-        body["addOptions"]["monitor"] = "future".into();
+        // `latestSeason` is the name Sonarr 3 and 4 both know.
+        let (monitor, aired) = match how.episodes {
+            Episodes::All => ("all", true),
+            Episodes::FirstSeason => ("firstSeason", true),
+            Episodes::LatestSeason => ("latestSeason", true),
+            Episodes::Future => ("future", false),
+        };
+        body["addOptions"]["monitor"] = monitor.into();
+        body["addOptions"]["searchForMissingEpisodes"] = (how.search && aired).into();
     } else {
         body["minimumAvailability"] = "released".into();
+        body["addOptions"]["searchForMovie"] = how.search.into();
     }
     body
 }
 
-/// Adds a title and returns its library id. One that's there already is used as it is.
-async fn add_title(config: &AppConfig, inst: &Instance, new: &NewTitle) -> Result<i64, String> {
+struct InLibrary {
+    id: i64,
+    title: String,
+    /// False when the library had it already; it's left as it is.
+    is_new: bool,
+}
+
+/// Adds a title, unless it's there already.
+async fn add_title(config: &AppConfig, inst: &Instance, new: &NewTitle, how: AddHow) -> Result<InLibrary, String> {
     let (base, key) = arr_for(config, inst.app, inst.zone.as_deref()).ok_or("That instance isn't configured")?;
     let client = crate::api::shared_http_client();
     let label = inst.label(config);
@@ -712,18 +836,19 @@ async fn add_title(config: &AppConfig, inst: &Instance, new: &NewTitle) -> Resul
     };
     let found = arr_get(client, &base, &key, &find).await?;
     let found = found.as_array().into_iter().flatten().find(|v| catalog_id(inst.app, v) == Some(new.catalog_id)).cloned().ok_or_else(|| format!("{label} couldn't find that title again"))?;
-    if let Some(id) = found["id"].as_i64().filter(|i| *i > 0) {
-        return Ok(id);
-    }
     let title = found["title"].as_str().unwrap_or("it").to_string();
-    let res = client.post(format!("{base}{add}")).header("X-Api-Key", &key).json(&add_body(inst.app, found, new)).send().await.map_err(|e| crate::net::error_text(&e))?;
+    if let Some(id) = found["id"].as_i64().filter(|i| *i > 0) {
+        return Ok(InLibrary { id, title, is_new: false });
+    }
+    let res = client.post(format!("{base}{add}")).header("X-Api-Key", &key).json(&add_body(inst.app, found, new, how)).send().await.map_err(|e| crate::net::error_text(&e))?;
     let status = res.status();
     let body = res.text().await.unwrap_or_default();
     if !status.is_success() {
         return Err(format!("{label} wouldn't add {title}: {}", crate::engines::arr_sync::refusal_reason(status, &body)));
     }
     library_cache().lock().remove(inst);
-    serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| v["id"].as_i64()).ok_or_else(|| format!("{label} added {title} but didn't say where. Pick it again."))
+    let id = serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| v["id"].as_i64()).ok_or_else(|| format!("{label} added {title} but didn't say where. Pick it again."))?;
+    Ok(InLibrary { id, title, is_new: true })
 }
 
 /// What someone picked for a download or file.
@@ -742,6 +867,9 @@ pub struct Pick {
     pub season: Option<i64>,
     #[serde(default)]
     pub episodes: Vec<i64>,
+    /// For a file in a queue folder: import it even though the library has a better copy.
+    #[serde(default)]
+    pub replace: bool,
 }
 
 static SEASON_EPISODE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bS(\d{1,2})((?:[ .]?E\d{1,3})*)").expect("valid"));
@@ -782,7 +910,7 @@ pub async fn picked(config: &AppConfig, pick: &Pick, name: &str) -> Result<(Inst
     match app {
         ArrApp::Radarr => {
             let id = match &pick.add {
-                Some(new) => add_title(config, &inst, new).await?,
+                Some(new) => add_title(config, &inst, new, AddHow::default()).await?.id,
                 None => pick.id,
             };
             let v = arr_get(client, &base, &key, &format!("/movie/{id}")).await?;
@@ -794,7 +922,7 @@ pub async fn picked(config: &AppConfig, pick: &Pick, name: &str) -> Result<(Inst
                 (None, _) => season_and_episodes(name).ok_or("The name doesn't say which episode it is. Fill in the season and episode.")?,
             };
             let id = match &pick.add {
-                Some(new) => add_title(config, &inst, new).await?,
+                Some(new) => add_title(config, &inst, new, AddHow::default()).await?.id,
                 None => pick.id,
             };
             let v = arr_get(client, &base, &key, &format!("/series/{id}")).await?;
@@ -840,6 +968,7 @@ pub async fn match_download(config: &AppConfig, db: &Database, hash: &str, pick:
     item.release_title = Some(readable_title(&m, &item.name));
     item.needs_match = false;
     item.message = None;
+    item.can_replace = false;
     item.import_attempts = 0;
     if let Some(p) = &item.fetcher_path {
         // The new instance may see the folder somewhere else, so it's checked again.
@@ -893,13 +1022,30 @@ mod tests {
     }
 
     #[test]
-    fn new_titles_are_added_without_a_search() {
+    fn a_picked_download_adds_its_title_without_a_search() {
         let new = NewTitle { catalog_id: 5, quality_profile_id: 4, root_folder: "/movies".into() };
-        let b = add_body(ArrApp::Radarr, json!({"id": 0, "title": "Barkfast Club", "tmdbId": 5, "folder": "x"}), &new);
+        let b = add_body(ArrApp::Radarr, json!({"id": 0, "title": "Barkfast Club", "tmdbId": 5, "folder": "x"}), &new, AddHow::default());
         assert_eq!((b["addOptions"]["searchForMovie"].as_bool(), b["qualityProfileId"].as_i64(), b["rootFolderPath"].as_str()), (Some(false), Some(4), Some("/movies")));
         assert!(b.get("id").is_none() && b.get("folder").is_none());
-        let b = add_body(ArrApp::Sonarr, json!({"title": "Good Boys", "tvdbId": 5}), &new);
+        let b = add_body(ArrApp::Sonarr, json!({"title": "Good Boys", "tvdbId": 5}), &new, AddHow::default());
         assert_eq!((b["addOptions"]["searchForMissingEpisodes"].as_bool(), b["addOptions"]["monitor"].as_str()), (Some(false), Some("future")));
+    }
+
+    #[test]
+    fn a_title_added_from_search_can_be_looked_for() {
+        let parse = |v| serde_json::from_value::<AddTitle>(v).unwrap();
+        let r = parse(json!({"app": "radarr", "zone_id": null, "catalog_id": 5, "quality_profile_id": 4, "root_folder": "/movies", "search": true}));
+        let b = add_body(ArrApp::Radarr, json!({"title": "Barkfast Club", "tmdbId": 5}), &r.title, r.how);
+        assert_eq!(b["addOptions"], json!({"searchForMovie": true}));
+        let show = |episodes: &str| {
+            let r = parse(json!({"app": "sonarr", "catalog_id": 5, "quality_profile_id": 4, "root_folder": "/tv", "search": true, "episodes": episodes}));
+            let o = add_body(ArrApp::Sonarr, json!({"title": "Good Boys", "tvdbId": 5}), &r.title, r.how)["addOptions"].clone();
+            (o["monitor"].as_str().unwrap().to_string(), o["searchForMissingEpisodes"].as_bool().unwrap())
+        };
+        assert_eq!(show("latest_season"), ("latestSeason".into(), true));
+        assert_eq!(show("first_season"), ("firstSeason".into(), true));
+        assert_eq!(show("all"), ("all".into(), true));
+        assert_eq!(show("future"), ("future".into(), false), "nothing has aired yet");
     }
 
     #[test]

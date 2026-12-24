@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { ArrowLeft, Check, CircleDashed, ExternalLink, Loader2, RefreshCw } from 'lucide-react';
+import { ArrowLeft, Check, CircleDashed, ExternalLink, Loader2, Plus, RefreshCw } from 'lucide-react';
 import type { TitleCopy, TitleDownload, TitleEpisode, TitlePage as TitleData, TitleStep } from '../types';
 import { fetchTitle } from '../services/api';
+import { AddTitleDialog } from '../components/AddTitleDialog';
 import { OpenNotices, useNotices } from '../components/Notices';
 import { formatBytes, tmdbUrl } from '../utils/format';
 import { getEffectivePoster } from '../utils/mediaParser';
@@ -157,7 +158,8 @@ export const TitlePage: React.FC<{ query: string; onViewTorrent: (compoundId: st
   const [data, setData] = useState<TitleData | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
-  const { data: notices } = useNotices();
+  const [addTo, setAddTo] = useState<{ zone: string | null } | null>(null);
+  const { data: notices, isAdmin } = useNotices();
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -202,6 +204,7 @@ export const TitlePage: React.FC<{ query: string; onViewTorrent: (compoundId: st
   // Libraries that have it come first, side by side.
   const used = data.copies.filter((c) => c.in_library || c.downloads.length > 0 || !c.answered);
   const without = data.copies.filter((c) => !used.includes(c));
+  const id = movie ? data.tmdb_id : data.tvdb_id;
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between">
@@ -231,7 +234,24 @@ export const TitlePage: React.FC<{ query: string; onViewTorrent: (compoundId: st
       <div className={`grid gap-6 ${used.length > 1 ? 'xl:grid-cols-2' : ''}`}>
         {used.map((c) => <Copy key={c.zone_id ?? ''} c={c} movie={movie} stuck={stuck} onViewTorrent={onViewTorrent} />)}
       </div>
-      {without.length > 0 && <p className="text-xs text-slate-500">Not in {without.map((c) => c.instance).join(' or ')}.</p>}
+      {without.length > 0 && (
+        <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500">
+          <span>Not in {without.map((c) => c.instance).join(' or ')}.</span>
+          {isAdmin && id && without.map((c) => (
+            <button key={c.zone_id ?? ''} type="button" onClick={() => setAddTo({ zone: c.zone_id })} className="inline-flex items-center space-x-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 font-semibold text-slate-300 hover:bg-slate-700">
+              <Plus className="h-3 w-3" /><span>Add to {c.instance}</span>
+            </button>
+          ))}
+        </div>
+      )}
+      {addTo && id && (
+        <AddTitleDialog
+          item={{ app: movie ? 'radarr' : 'sonarr', id, title: data.title, year: data.year, overview: data.overview, poster_url: data.poster_url }}
+          zone={addTo.zone}
+          onClose={() => setAddTo(null)}
+          onAdded={() => { setAddTo(null); load(); }}
+        />
+      )}
     </div>
   );
 };

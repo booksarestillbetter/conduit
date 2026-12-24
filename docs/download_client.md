@@ -117,7 +117,8 @@ operators see it.
 |---|---|
 | The app doesn't recognise it | Pick the movie or episodes (it can add a new title), or dismiss it. |
 | A download waits for its fetcher, wasn't copied to the queue folder, or the Arr app can't see it | The notice says why. It clears itself once that's fixed. |
-| The Arr app won't import it | Try importing again, or pick what it is. A real rejection is never forced. |
+| The library already has a better copy | Replace it with this one, or keep what you have; see below. |
+| The Arr app won't import it for another reason | Try importing again, or pick what it is. |
 | Stuck in an Arr app's queue (not sent through Conduit) | Finish it in that app; the notice links to its queue. |
 | A file in a queue folder that nothing is tracking (after about two hours) | Import it as something, or dismiss it. Conduit never deletes it. When a zone has its own Radarr or Sonarr, the 4K folders are checked only for that zone's instance. |
 | A grab stopped on its way to the library or Plex | The notice says where; see below. |
@@ -151,12 +152,25 @@ replaces the older one, and deleting the title from the Arr app stops following 
 fetcher, such as Usenet, are only checked for the import and Plex. Music isn't checked in Plex. Grabs from before
 this was added aren't followed, and one that nobody acts on is dropped after 30 days.
 
+## Adding movies and shows from search
+
+Search (Ctrl/Cmd+K, or Search in the mobile app) also finds titles you don't have. An admin can add one right there:
+
+- **Library:** the regular Radarr or Sonarr, or a zone's. One that has the title already can't be picked.
+- **Quality profile and folder:** filled in with what most of that library uses.
+- **Episodes to get**, for a show: future ones only (the default), the latest season, the first season, or all of them.
+- **Add and search now** has the app look for it right away; **Add only** doesn't. Future episodes haven't aired, so
+  there's nothing to search for and the button just says **Add it**.
+
+**Every episode** with a search looks for every season at once, which can be a lot of downloads. Other accounts get a link to the app's own page, and music is added in Lidarr.
+
 ## The title page
 
-Search for a movie or show and pick it, or use **Title page** on a pipeline item or torrent, or **See the whole story**
+Search for a movie or show you have and pick it, or use **Title page** on a pipeline item or torrent, or **See the whole story**
 in the bell. The page shows who requested it, the copy in each Radarr or Sonarr, what Plex has, and every download with
 the time of each step. A show also gets a grid of its episodes. Times are only known for steps Conduit saw: older
 downloads can show a step as done without one. "In the queue folder" is only listed when the fetcher's done-hook reported it.
+A library that doesn't have the title gets an **Add** button.
 
 ## Quality surprises
 
@@ -179,8 +193,20 @@ If the Arr app still hasn't imported a ready download after 20 minutes and its q
 help (`importBlocked`, `importPending`), Conduit does what a person would do in the Arr app's Manual
 Import screen: it lists the download's files, fills in the movie (or series and episodes) from the grab
 record, lets the Arr app check them again with that, and imports only the files that then pass every
-check. A real rejection (not an upgrade, a sample, missing audio) is never forced. It tries up to three
-times. The Pipeline page has an **Import** button for the same thing on demand.
+check. It never forces a rejection by itself (not an upgrade, a sample, missing audio). It tries up to three
+times, and right away when the Arr app sends its "manual interaction required" event. The Pipeline page has an **Import** button for the same thing on demand.
+
+### Replacing a better copy
+
+"Not an upgrade" means the library has a better copy by the quality profile's rules. If you want the new one anyway, an
+admin can choose **Replace the library's copy…** in the bell. It shows both files first, and:
+
+- whether the Arr app moves the old file to its recycling bin or deletes it for good (Settings → Media Management in
+  the Arr app);
+- whether the quality profile still wants something better than the new file, in which case the Arr app may replace it again.
+
+The Arr app does the replacing. This only works when "not an upgrade" (by quality, revision or custom format) is the only
+objection; a sample or a file without audio is still refused.
 
 Lidarr imports that need help have to be finished in Lidarr (Activity → Queue).
 

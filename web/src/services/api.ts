@@ -1,5 +1,5 @@
 // web/src/services/api.ts
-import { Catalog, IntakeConfig, WeeklySummary, TitlePage, LibraryItem, NoticeList,
+import { AddTarget, Catalog, IntakeConfig, WeeklySummary, TitlePage, LibraryItem, NoticeList, ReplacePreview,
   AggregateStats,
   AppConfig,
   ApiTokenRecord,
@@ -1494,7 +1494,19 @@ export async function retryNoticeImport(id: number): Promise<DownloadClientActio
   return res.json();
 }
 
-export async function matchNotice(id: number, pick: { app: string; zone_id: string | null; id?: number; add?: { catalog_id: number; quality_profile_id: number; root_folder: string }; season: number | null; episodes: number[] }): Promise<DownloadClientActionResult> {
+export async function fetchReplacePreview(id: number): Promise<ReplacePreview> {
+  const res = await apiFetch(`${API_BASE}/api/notices/${id}/replace`, { headers: getAuthHeaders() });
+  if (!res.ok) return failWith(res, 'Could not compare the two files');
+  return res.json();
+}
+
+export async function replaceLibraryCopy(id: number): Promise<DownloadClientActionResult> {
+  const res = await apiFetch(`${API_BASE}/api/notices/${id}/replace`, { method: 'POST', headers: getAuthHeaders() });
+  if (!res.ok) return failWith(res, 'Could not replace it');
+  return res.json();
+}
+
+export async function matchNotice(id: number, pick: { app: string; zone_id: string | null; id?: number; add?: { catalog_id: number; quality_profile_id: number; root_folder: string }; season: number | null; episodes: number[]; replace?: boolean }): Promise<DownloadClientActionResult & { can_replace?: boolean }> {
   const res = await apiFetch(`${API_BASE}/api/notices/${id}/match`, { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify(pick) });
   if (!res.ok) return failWith(res, 'Could not match it');
   return res.json();
@@ -1509,6 +1521,19 @@ export async function searchArrLibrary(app: string, zone: string | null, q: stri
 export async function searchArrCatalog(app: string, zone: string | null, q: string): Promise<Catalog> {
   const res = await apiFetch(`${API_BASE}/api/dlclient/catalog?${new URLSearchParams({ app, zone: zone ?? '', q })}`, { headers: getAuthHeaders() });
   if (!res.ok) return failWith(res, 'Could not search for new titles');
+  return res.json();
+}
+
+/** Where a movie (TMDB id) or show (TVDB id) can be added, and with what. */
+export async function fetchAddTargets(app: string, id: number): Promise<AddTarget[]> {
+  const res = await apiFetch(`${API_BASE}/api/search/add?${new URLSearchParams({ app, id: String(id) })}`, { headers: getAuthHeaders() });
+  if (!res.ok) return failWith(res, 'Could not ask where it can be added');
+  return res.json();
+}
+
+export async function addTitle(req: { app: string; zone_id: string | null; catalog_id: number; quality_profile_id: number; root_folder: string; search: boolean; episodes?: string }): Promise<DownloadClientActionResult> {
+  const res = await apiFetch(`${API_BASE}/api/search/add`, { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify(req) });
+  if (!res.ok) return failWith(res, 'Could not add it');
   return res.json();
 }
 

@@ -1,8 +1,8 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertTriangle, Bell, CheckCircle2, ExternalLink, Info, Loader2, PackageCheck, Search, X } from 'lucide-react';
-import type { Catalog, CatalogItem, LibraryItem, Notice, NoticeList as NoticeListData } from '../types';
-import { dismissNotice, fetchDownloadClients, fetchNotices, markNoticesRead, matchNotice, retryNoticeImport, searchArrCatalog, searchArrLibrary } from '../services/api';
+import { AlertTriangle, Bell, CheckCircle2, ArrowRight, ExternalLink, Info, Loader2, PackageCheck, Replace, Search, X } from 'lucide-react';
+import type { Catalog, CatalogItem, LibraryItem, Notice, NoticeList as NoticeListData, ReplacePreview } from '../types';
+import { dismissNotice, fetchDownloadClients, fetchNotices, fetchReplacePreview, markNoticesRead, matchNotice, replaceLibraryCopy, retryNoticeImport, searchArrCatalog, searchArrLibrary } from '../services/api';
 import { getEffectivePoster } from '../utils/mediaParser';
 import { openTitle } from '../utils/openTitle';
 import { safeHttpUrl } from '../utils/safeUrl';
@@ -58,7 +58,7 @@ function ago(iso: string): string {
 const btn = 'inline-flex items-center space-x-1 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors disabled:opacity-50';
 
 /** One thing that needs attention, with what can be done about it. */
-const OpenNotice: React.FC<{ n: Notice; onMatch: (n: Notice) => void }> = ({ n, onMatch }) => {
+const OpenNotice: React.FC<{ n: Notice; onMatch: (n: Notice) => void; onReplace: (n: Notice) => void }> = ({ n, onMatch, onReplace }) => {
   const { isAdmin, reload } = useNotices();
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
@@ -90,12 +90,17 @@ const OpenNotice: React.FC<{ n: Notice; onMatch: (n: Notice) => void }> = ({ n, 
         </div>
       </div>
       <div className="flex flex-wrap items-center gap-2 pl-6">
+        {isAdmin && n.can_replace && (
+          <button type="button" disabled={busy} onClick={() => onReplace(n)} className={`${btn} border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20`}>
+            <Replace className="h-3 w-3" /><span>Replace the library's copy…</span>
+          </button>
+        )}
         {canMatch && (
           <button type="button" disabled={busy} onClick={() => onMatch(n)} className={`${btn} border-sky-500/30 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20`}>
             <Search className="h-3 w-3" /><span>{n.kind === 'file' ? 'Import as…' : 'Pick what it is'}</span>
           </button>
         )}
-        {isAdmin && n.kind === 'import' && (
+        {isAdmin && n.kind === 'import' && !n.can_replace && (
           <button type="button" disabled={busy} onClick={() => run(() => retryNoticeImport(n.id))} className={`${btn} border-emerald-500/30 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20`}>
             <PackageCheck className="h-3 w-3" /><span>Try importing again</span>
           </button>
@@ -111,7 +116,7 @@ const OpenNotice: React.FC<{ n: Notice; onMatch: (n: Notice) => void }> = ({ n, 
           </a>
         )}
         <button type="button" disabled={busy} onClick={() => run(() => dismissNotice(n.id))} className={`${btn} border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700`}>
-          {busy ? <Loader2 className="h-3 w-3 animate-spin" /> : <X className="h-3 w-3" />}<span>Dismiss</span>
+          {busy ? <Loader2 className="h-3 w-3 animate-spin" /> : <X className="h-3 w-3" />}<span>{n.can_replace ? 'Keep what I have' : 'Dismiss'}</span>
         </button>
       </div>
       {result && <p className={`pl-6 text-xs ${result.ok ? 'text-emerald-300' : 'text-rose-300'}`}>{result.text}</p>}
@@ -122,11 +127,99 @@ const OpenNotice: React.FC<{ n: Notice; onMatch: (n: Notice) => void }> = ({ n, 
 /** Everything unresolved. Used behind the bell, and on the pipeline page. */
 export const OpenNotices: React.FC<{ items: Notice[] }> = ({ items }) => {
   const [matching, setMatching] = useState<Notice | null>(null);
+  const [replacing, setReplacing] = useState<Notice | null>(null);
   return (
     <>
-      <ul className="space-y-2">{items.map((n) => <OpenNotice key={n.id} n={n} onMatch={setMatching} />)}</ul>
+      <ul className="space-y-2">{items.map((n) => <OpenNotice key={n.id} n={n} onMatch={setMatching} onReplace={setReplacing} />)}</ul>
       {matching && <MatchDialog notice={matching} onClose={() => setMatching(null)} />}
+      {replacing && <ReplaceDialog notice={replacing} onClose={() => setReplacing(null)} />}
     </>
+  );
+};
+
+const size = (bytes: number | null) => (bytes == null ? null : bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`);
+const SHOWN_FILES = 6;
+
+/** Both files, and what happens to the old one, before anything is replaced. */
+const ReplaceDialog: React.FC<{ notice: Notice; onClose: () => void }> = ({ notice, onClose }) => {
+  const { reload } = useNotices();
+  const [preview, setPreview] = useState<ReplacePreview | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let stale = false;
+    fetchReplacePreview(notice.id)
+      .then((p) => { if (!stale) setPreview(p); })
+      .catch((e) => { if (!stale) setError(e instanceof Error ? e.message : 'Could not compare the two files'); });
+    return () => { stale = true; };
+  }, [notice.id]);
+  const app = notice.instance ?? (notice.app === 'sonarr' ? 'Sonarr' : 'Radarr');
+  const submit = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await replaceLibraryCopy(notice.id);
+      if (!r.success) throw new Error(r.message);
+      reload();
+      onClose();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'That failed');
+      setBusy(false);
+    }
+  };
+  const many = (preview?.files.length ?? 0) > 1;
+  return createPortal(
+    <div data-notice-dialog className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/80 p-4" role="dialog" aria-modal="true" aria-label="Replace the library's copy">
+      <div className="flex max-h-[85vh] w-full max-w-lg flex-col space-y-4 overflow-y-auto rounded-2xl border border-slate-700 bg-slate-900 p-5 shadow-2xl">
+        <div className="flex items-start justify-between space-x-3">
+          <div className="min-w-0">
+            <h2 className="text-base font-bold text-slate-100">Replace the library's copy?</h2>
+            <p className="mt-1 break-words text-xs text-slate-400">{preview?.title ?? notice.title}</p>
+          </div>
+          <button type="button" onClick={onClose} aria-label="Close" className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800"><X className="h-4 w-4" /></button>
+        </div>
+        {!preview && !error && <Loader2 className="h-4 w-4 animate-spin text-slate-500" />}
+        {preview && (
+          <>
+            <ul className="space-y-2">
+              {preview.files.slice(0, SHOWN_FILES).map((f, i) => (
+                <li key={i} className="grid grid-cols-[1fr_auto_1fr] items-center gap-3 rounded-xl border border-slate-800 bg-slate-950/50 p-3 text-xs">
+                  <div className="min-w-0">
+                    <div className="text-slate-500">In your library now</div>
+                    <div className="font-semibold text-slate-200">{[f.old_quality ?? 'Unknown quality', size(f.old_size)].filter(Boolean).join(' • ')}</div>
+                    {f.old_name && <div className="break-words text-slate-500">{f.old_name}</div>}
+                  </div>
+                  <ArrowRight className="h-4 w-4 text-amber-400" />
+                  <div className="min-w-0">
+                    <div className="text-slate-500">This download</div>
+                    <div className="font-semibold text-slate-200">{[f.new_quality ?? 'Unknown quality', size(f.new_size)].filter(Boolean).join(' • ')}</div>
+                    <div className="break-words text-slate-500">{f.new_name}</div>
+                  </div>
+                </li>
+              ))}
+            </ul>
+            {preview.files.length > SHOWN_FILES && <p className="text-xs text-slate-500">…and {preview.files.length - SHOWN_FILES} more files.</p>}
+            {!/existing quality:/i.test(preview.files[0]?.reason ?? '') && <p className="text-xs text-slate-400">{app} says: {preview.files[0]?.reason}</p>}
+            <p className={`text-xs ${preview.recycle_bin ? 'text-slate-300' : 'text-amber-300'}`}>
+              {preview.recycle_bin
+                ? `${app} moves the old file${many ? 's' : ''} to its recycling bin.`
+                : `${app} deletes the old file${many ? 's' : ''} for good: it has no recycling bin set up.`}
+            </p>
+            {preview.may_upgrade_again && (
+              <p className="text-xs text-amber-300">Its quality profile still wants something better than this, so {app} may download a better copy later and replace it again.</p>
+            )}
+          </>
+        )}
+        {error && <p className="text-xs text-rose-300">{error}</p>}
+        <div className="flex justify-end space-x-2">
+          <button type="button" onClick={onClose} className="rounded-lg border border-slate-700 px-4 py-2 text-sm text-slate-300 hover:bg-slate-800">Cancel</button>
+          <button type="button" onClick={submit} disabled={!preview || busy} className="flex items-center space-x-2 rounded-lg bg-amber-600 px-4 py-2 text-sm font-semibold text-white hover:bg-amber-500 disabled:opacity-50">
+            {busy && <Loader2 className="h-4 w-4 animate-spin" />}<span>Replace it</span>
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body,
   );
 };
 
@@ -254,6 +347,8 @@ const MatchDialog: React.FC<{ notice: Notice; onClose: () => void }> = ({ notice
   const [episodes, setEpisodes] = useState(() => (notice.title.match(/\bS\d{1,2}((?:[ .]?E\d{1,3})+)/i)?.[1].match(/\d+/g) ?? []).map(Number).join(', '));
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  /** A file that was turned down only because the library has a better copy. */
+  const [worse, setWorse] = useState(false);
   const [app, zone] = target.split('|');
   const appName = app === 'sonarr' ? 'Sonarr' : 'Radarr';
 
@@ -291,10 +386,13 @@ const MatchDialog: React.FC<{ notice: Notice; onClose: () => void }> = ({ notice
     return () => { stale = true; clearTimeout(t); };
   }, [app, zone, query, notice.title]);
 
-  const submit = async () => {
+  useEffect(() => setWorse(false), [picked, season, episodes]);
+
+  const submit = async (replace: boolean) => {
     if (!picked) return;
     setBusy(true);
     setError(null);
+    setWorse(false);
     try {
       const isShow = app === 'sonarr';
       const r = await matchNotice(notice.id, {
@@ -305,8 +403,12 @@ const MatchDialog: React.FC<{ notice: Notice; onClose: () => void }> = ({ notice
           : { id: picked.id }),
         season: isShow && season.trim() !== '' ? Number(season) : null,
         episodes: isShow ? (episodes.match(/\d+/g) ?? []).map(Number) : [],
+        replace,
       });
-      if (!r.success) throw new Error(r.message);
+      if (!r.success) {
+        setWorse(!!r.can_replace);
+        throw new Error(r.message);
+      }
       reload();
       onClose();
     } catch (e) {
@@ -374,9 +476,15 @@ const MatchDialog: React.FC<{ notice: Notice; onClose: () => void }> = ({ notice
             : `If the library already has a file for it, ${appName} decides whether this one replaces it, as with any download.`}
         </p>
         {error && <p className="text-xs text-rose-300">{error}</p>}
+        {worse && (
+          <p className="text-xs text-amber-300">You can use this file anyway. {appName} then deletes the library's copy, or moves it to its recycling bin if it has one.</p>
+        )}
         <div className="flex justify-end space-x-2">
           <button type="button" onClick={onClose} className="rounded-lg border border-slate-700 px-4 py-2 text-sm text-slate-300 hover:bg-slate-800">Cancel</button>
-          <button type="button" onClick={submit} disabled={!picked || busy || (picked.isNew && (!profile || !root)) || (app === 'sonarr' && season.trim() === '')} className="flex items-center space-x-2 rounded-lg bg-sky-600 px-4 py-2 text-sm font-semibold text-white hover:bg-sky-500 disabled:opacity-50">
+          {worse && (
+            <button type="button" onClick={() => submit(true)} disabled={!picked || busy} className="rounded-lg bg-amber-600 px-4 py-2 text-sm font-semibold text-white hover:bg-amber-500 disabled:opacity-50">Replace the library's copy</button>
+          )}
+          <button type="button" onClick={() => submit(false)} disabled={!picked || busy || (picked.isNew && (!profile || !root)) || (app === 'sonarr' && season.trim() === '')} className="flex items-center space-x-2 rounded-lg bg-sky-600 px-4 py-2 text-sm font-semibold text-white hover:bg-sky-500 disabled:opacity-50">
             {busy && <Loader2 className="h-4 w-4 animate-spin" />}<span>{picked?.isNew ? `Add to ${appName} and use it` : fixed ? 'Import it' : 'Use this'}</span>
           </button>
         </div>

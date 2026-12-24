@@ -50,11 +50,14 @@ pub struct DlItem {
     pub origin: Option<String>,
     /// Nobody knows which movie or show it is yet, so the Arr app isn't told about it.
     pub needs_match: bool,
+    /// The Arr app refused it only because it prefers the copy its library has, so a person can
+    /// choose to replace that copy.
+    pub can_replace: bool,
 }
 
 const COLUMNS: &str = "hash, app, zone_id, category, name, node, status, size, fetcher_path, content_path, \
     content_is_dir, torrent_b64, magnet, paused, message, import_attempts, added_at, last_seen_at, completed_at, \
-    staged_at, ready_at, imported_at, removed_at, updated_at, release_title, origin, needs_match";
+    staged_at, ready_at, imported_at, removed_at, updated_at, release_title, origin, needs_match, can_replace";
 
 fn ts(row: &Row, idx: usize) -> rusqlite::Result<Option<DateTime<Utc>>> {
     let raw: Option<String> = row.get(idx)?;
@@ -90,6 +93,7 @@ fn map_row(row: &Row) -> rusqlite::Result<DlItem> {
         release_title: row.get(24)?,
         origin: row.get(25)?,
         needs_match: row.get::<_, i64>(26)? != 0,
+        can_replace: row.get::<_, i64>(27)? != 0,
     })
 }
 
@@ -102,7 +106,7 @@ impl Database {
     pub fn dl_save(&self, item: &DlItem) -> anyhow::Result<()> {
         self.with_write(|conn| {
             conn.execute(
-                &format!("INSERT OR REPLACE INTO dlclient_items ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)"),
+                &format!("INSERT OR REPLACE INTO dlclient_items ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)"),
                 params![
                     item.hash.to_ascii_lowercase(),
                     item.app,
@@ -131,6 +135,7 @@ impl Database {
                     item.release_title,
                     item.origin,
                     item.needs_match as i64,
+                    item.can_replace as i64,
                 ],
             )?;
             Ok(())
@@ -221,6 +226,7 @@ mod tests {
             name: "Some.Movie.2020.2160p".into(),
             status: "added".into(),
             size: 42,
+            can_replace: true,
             added_at: now,
             updated_at: now,
             ..Default::default()
@@ -228,6 +234,7 @@ mod tests {
         db.dl_save(&item).unwrap();
         let got = db.dl_get("abcdef0123456789abcdef0123456789abcdef01").unwrap().unwrap();
         assert_eq!(got.name, item.name);
+        assert!(got.can_replace);
         assert_eq!(got.hash, item.hash.to_ascii_lowercase());
         assert_eq!(db.dl_list_for_instance("radarr", Some("4K")).unwrap().len(), 1);
         assert!(db.dl_list_for_instance("radarr", None).unwrap().is_empty());

@@ -288,15 +288,20 @@ async fn check_import(config: &AppConfig, db: &Database, item: &mut DlItem, labe
             let state = entry.get("trackedDownloadState").and_then(|s| s.as_str()).unwrap_or("");
             if state.eq_ignore_ascii_case("importBlocked") || state.eq_ignore_ascii_case("importPending") || state.eq_ignore_ascii_case("failedPending") {
                 item.import_attempts += 1;
-                match manual_import(config, db, &item.hash).await {
+                match manual_import(config, db, &item.hash, false).await {
                     Ok(msg) => {
                         item.message = None;
+                        item.can_replace = false;
                         let _ = db.log_event("dlclient", "info", &format!("{label}: {msg}"), None);
                     }
-                    Err(why) => {
-                        let msg = format!("{label} won't import it: {why}");
-                        let _ = db.log_event("dlclient", "warn", &format!("'{}': {msg}", item.name), None);
-                        item.message = Some(msg);
+                    Err(refused) => {
+                        let _ = db.log_event("dlclient", "warn", &format!("{label} won't import '{}': {}", item.name, refused.why), None);
+                        item.message = Some(refused.message(label));
+                        item.can_replace = refused.can_replace;
+                        // Asking again won't change its mind; a person decides.
+                        if refused.can_replace {
+                            item.import_attempts = MAX_IMPORT_ATTEMPTS;
+                        }
                     }
                 }
             }

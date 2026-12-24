@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 import '../../core/constants/app_colors.dart';
@@ -15,7 +16,10 @@ import '../widgets/poster_image.dart';
 class TorrentDetailScreen extends StatefulWidget {
   final String compoundId;
 
-  const TorrentDetailScreen({super.key, required this.compoundId});
+  /// Set when shown beside the list rather than as its own page.
+  final VoidCallback? onClose;
+
+  const TorrentDetailScreen({super.key, required this.compoundId, this.onClose});
 
   @override
   State<TorrentDetailScreen> createState() => _TorrentDetailScreenState();
@@ -32,7 +36,21 @@ class _TorrentDetailScreenState extends State<TorrentDetailScreen> with SingleTi
     super.initState();
     _tabController = TabController(length: 5, vsync: this);
     _loadDetails();
-    _refreshTimer = Timer.periodic(const Duration(seconds: 2), (_) => _loadDetails(silent: true));
+    _refreshTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+      // Beside the list it stays open when you go to another page or leave the app: don't keep
+      // asking the server then.
+      final state = WidgetsBinding.instance.lifecycleState;
+      if (!mounted || !_visible.value.enabled || (state != null && state != AppLifecycleState.resumed)) return;
+      _loadDetails(silent: true);
+    });
+  }
+
+  late ValueListenable<TickerModeData> _visible;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _visible = TickerMode.getValuesNotifier(context);
   }
 
   @override
@@ -112,7 +130,7 @@ class _TorrentDetailScreenState extends State<TorrentDetailScreen> with SingleTi
                           deleteFiles: deleteFiles,
                         );
                     if (ok && mounted) {
-                      nav.pop();
+                      widget.onClose != null ? widget.onClose!() : nav.pop();
                     }
                   },
                   child: const Text('Delete'),
@@ -125,18 +143,22 @@ class _TorrentDetailScreenState extends State<TorrentDetailScreen> with SingleTi
     );
   }
 
+  Widget? get _close => widget.onClose == null
+      ? null
+      : IconButton(icon: const Icon(Icons.close), tooltip: 'Close', onPressed: widget.onClose);
+
   @override
   Widget build(BuildContext context) {
     if (_isLoading) {
       return Scaffold(
-        appBar: AppBar(title: const Text('Loading Swarm...')),
+        appBar: AppBar(leading: _close, title: const Text('Loading Swarm...')),
         body: const Center(child: CircularProgressIndicator(color: ConduitColors.brandLight)),
       );
     }
 
     if (_torrent == null) {
       return Scaffold(
-        appBar: AppBar(title: const Text('Fetcher Not Found')),
+        appBar: AppBar(leading: _close, title: const Text('Fetcher Not Found')),
         body: Center(
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
@@ -162,6 +184,7 @@ class _TorrentDetailScreenState extends State<TorrentDetailScreen> with SingleTi
 
     return Scaffold(
       appBar: AppBar(
+        leading: _close,
         title: Text(
           t.name,
           maxLines: 1,
@@ -335,7 +358,7 @@ class _TorrentDetailScreenState extends State<TorrentDetailScreen> with SingleTi
                   minHeight: 8,
                   backgroundColor: ConduitColors.surface,
                   valueColor: AlwaysStoppedAnimation<Color>(
-                    t.isComplete ? ConduitColors.success : ConduitColors.brandLight,
+                    t.isComplete ? ConduitColors.uploadLine : ConduitColors.downloadLine,
                   ),
                 ),
               ),
@@ -367,7 +390,7 @@ class _TorrentDetailScreenState extends State<TorrentDetailScreen> with SingleTi
                 'Download Rate',
                 Formatters.formatSpeed(t.rateDownload),
                 Icons.arrow_downward,
-                ConduitColors.brandLight,
+                ConduitColors.download,
               ),
             ),
             const SizedBox(width: 12),
@@ -376,7 +399,7 @@ class _TorrentDetailScreenState extends State<TorrentDetailScreen> with SingleTi
                 'Upload Rate',
                 Formatters.formatSpeed(t.rateUpload),
                 Icons.arrow_upward,
-                ConduitColors.purpleLight,
+                ConduitColors.upload,
               ),
             ),
           ],
@@ -400,7 +423,7 @@ class _TorrentDetailScreenState extends State<TorrentDetailScreen> with SingleTi
                 'Uploaded Total',
                 Formatters.formatBytes(t.uploadedBytes),
                 Icons.cloud_upload_outlined,
-                ConduitColors.success,
+                ConduitColors.upload,
               ),
             ),
           ],
@@ -704,11 +727,11 @@ class _TorrentDetailScreenState extends State<TorrentDetailScreen> with SingleTi
               children: [
                 Text(
                   '↓ ${Formatters.formatSpeed(p.rateToClient)}',
-                  style: const TextStyle(color: ConduitColors.brandLight, fontSize: 11, fontWeight: FontWeight.bold, fontFamily: 'monospace'),
+                  style: const TextStyle(color: ConduitColors.download, fontSize: 11, fontWeight: FontWeight.bold, fontFamily: 'monospace'),
                 ),
                 Text(
                   '↑ ${Formatters.formatSpeed(p.rateToPeer)}',
-                  style: const TextStyle(color: ConduitColors.purpleLight, fontSize: 11, fontFamily: 'monospace'),
+                  style: const TextStyle(color: ConduitColors.upload, fontSize: 11, fontFamily: 'monospace'),
                 ),
               ],
             ),

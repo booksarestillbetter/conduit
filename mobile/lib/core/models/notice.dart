@@ -21,6 +21,9 @@ class Notice {
   final DateTime? closedAt;
   final bool read;
 
+  /// Only refused because the library has a better copy, which can be replaced.
+  final bool canReplace;
+
   const Notice({
     required this.id,
     required this.kind,
@@ -34,6 +37,7 @@ class Notice {
     required this.openedAt,
     this.closedAt,
     this.read = false,
+    this.canReplace = false,
   });
 
   factory Notice.fromJson(Map<String, dynamic> j) => Notice(
@@ -49,10 +53,61 @@ class Notice {
         openedAt: DateTime.tryParse(j['opened_at']?.toString() ?? '')?.toLocal() ?? DateTime.now(),
         closedAt: DateTime.tryParse(j['closed_at']?.toString() ?? '')?.toLocal(),
         read: j['read'] == true,
+        canReplace: j['can_replace'] == true,
       );
 
   /// Whether someone can say what it is from the app: a download or file for Radarr or Sonarr.
   bool get canPick => const ['match', 'import', 'file'].contains(kind) && (app == 'radarr' || app == 'sonarr');
+}
+
+/// One library file and the download that would take its place.
+class Replacement {
+  final String? oldQuality;
+  final int? oldSize;
+  final String newName;
+  final String? newQuality;
+  final int? newSize;
+
+  const Replacement({this.oldQuality, this.oldSize, required this.newName, this.newQuality, this.newSize});
+
+  factory Replacement.fromJson(Map<String, dynamic> j) => Replacement(
+        oldQuality: j['old_quality']?.toString(),
+        oldSize: (j['old_size'] as num?)?.toInt(),
+        newName: j['new_name']?.toString() ?? '',
+        newQuality: j['new_quality']?.toString(),
+        newSize: (j['new_size'] as num?)?.toInt(),
+      );
+
+  static String _describe(String? quality, int? size) {
+    final s = size == null ? null : (size >= 1e9 ? '${(size / 1e9).toStringAsFixed(1)} GB' : '${(size / 1e6).round()} MB');
+    return [quality ?? 'Unknown quality', ?s].join(' • ');
+  }
+
+  String get before => _describe(oldQuality, oldSize);
+  String get after => _describe(newQuality, newSize);
+}
+
+/// What replacing the library's copy would do.
+class ReplacePreview {
+  final String instance;
+  final String title;
+  final List<Replacement> files;
+  final bool recycleBin;
+  final bool mayUpgradeAgain;
+
+  const ReplacePreview({required this.instance, required this.title, this.files = const [], this.recycleBin = false, this.mayUpgradeAgain = false});
+
+  factory ReplacePreview.fromJson(Map<String, dynamic> j) => ReplacePreview(
+        instance: j['instance']?.toString() ?? 'The app',
+        title: j['title']?.toString() ?? '',
+        files: (j['files'] is List) ? (j['files'] as List).whereType<Map<String, dynamic>>().map(Replacement.fromJson).toList() : const [],
+        recycleBin: j['recycle_bin'] == true,
+        mayUpgradeAgain: j['may_upgrade_again'] == true,
+      );
+
+  String get oldFileNote => recycleBin
+      ? '$instance moves the old file${files.length > 1 ? 's' : ''} to its recycling bin.'
+      : '$instance deletes the old file${files.length > 1 ? 's' : ''} for good: it has no recycling bin set up.';
 }
 
 class NoticeList {
@@ -105,6 +160,46 @@ class QualityProfile {
   const QualityProfile(this.id, this.name);
 }
 
+List<QualityProfile> _profiles(Map<String, dynamic> j) => (j['profiles'] is List)
+    ? (j['profiles'] as List).whereType<Map<String, dynamic>>().map((p) => QualityProfile((p['id'] as num?)?.toInt() ?? 0, p['name']?.toString() ?? '')).toList()
+    : const [];
+
+/// A Radarr or Sonarr a title could be added to.
+class AddTarget {
+  final String? zoneId;
+  final String instance;
+  final bool inLibrary;
+  final String? problem;
+  final List<QualityProfile> profiles;
+  final List<String> rootFolders;
+  final int? defaultProfile;
+  final String? defaultRoot;
+
+  const AddTarget({
+    this.zoneId,
+    required this.instance,
+    this.inLibrary = false,
+    this.problem,
+    this.profiles = const [],
+    this.rootFolders = const [],
+    this.defaultProfile,
+    this.defaultRoot,
+  });
+
+  bool get usable => !inLibrary && problem == null;
+
+  factory AddTarget.fromJson(Map<String, dynamic> j) => AddTarget(
+        zoneId: j['zone_id']?.toString(),
+        instance: j['instance']?.toString() ?? '',
+        inLibrary: j['in_library'] == true,
+        problem: j['problem']?.toString(),
+        profiles: _profiles(j),
+        rootFolders: (j['root_folders'] is List) ? (j['root_folders'] as List).map((r) => r.toString()).toList() : const [],
+        defaultProfile: (j['default_profile'] as num?)?.toInt(),
+        defaultRoot: j['default_root']?.toString(),
+      );
+}
+
 /// Titles that could be added, and what to add them with.
 class Catalog {
   final List<CatalogItem> items;
@@ -117,9 +212,7 @@ class Catalog {
 
   factory Catalog.fromJson(Map<String, dynamic> j) => Catalog(
         items: (j['items'] is List) ? (j['items'] as List).whereType<Map<String, dynamic>>().map(CatalogItem.fromJson).toList() : const [],
-        profiles: (j['profiles'] is List)
-            ? (j['profiles'] as List).whereType<Map<String, dynamic>>().map((p) => QualityProfile((p['id'] as num?)?.toInt() ?? 0, p['name']?.toString() ?? '')).toList()
-            : const [],
+        profiles: _profiles(j),
         rootFolders: (j['root_folders'] is List) ? (j['root_folders'] as List).map((r) => r.toString()).toList() : const [],
         defaultProfile: (j['default_profile'] as num?)?.toInt(),
         defaultRoot: j['default_root']?.toString(),

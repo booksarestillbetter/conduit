@@ -6,6 +6,7 @@ import '../../core/constants/app_colors.dart';
 import '../../core/models/notice.dart';
 import '../../core/network/api_client.dart';
 import '../../providers/telemetry_provider.dart';
+import '../layout/adaptive.dart';
 import '../widgets/match_sheet.dart';
 
 String _ago(DateTime t) {
@@ -27,7 +28,7 @@ class NoticesScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text('Notifications')),
-      body: const NoticesView(history: true, markRead: true),
+      body: const ReadableWidth(child: NoticesView(history: true, markRead: true)),
     );
   }
 }
@@ -198,6 +199,25 @@ class _NoticeCardState extends State<NoticeCard> {
     }
   }
 
+  /// Shows both files first; nothing is replaced until it's confirmed.
+  Future<void> _replace() async {
+    setState(() {
+      _busy = true;
+      _result = null;
+    });
+    ReplacePreview? p;
+    try {
+      p = await ApiClient.replacePreview(widget.notice.id);
+    } catch (e) {
+      if (mounted) setState(() => _result = (false, e.toString().replaceFirst('Exception: ', '')));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+    if (p == null || !mounted) return;
+    final sure = await showDialog<bool>(context: context, builder: (_) => ReplaceDialog(preview: p!));
+    if (sure == true && mounted) await _run(() => ApiClient.replaceLibraryCopy(widget.notice.id));
+  }
+
   @override
   Widget build(BuildContext context) {
     final n = widget.notice;
@@ -227,15 +247,17 @@ class _NoticeCardState extends State<NoticeCard> {
         ]),
         const SizedBox(height: 8),
         Wrap(spacing: 8, runSpacing: 6, children: [
+          if (widget.canFix && n.canReplace)
+            _button(Icons.swap_horiz, 'Replace the library\'s copy…', ConduitColors.warningLight, _busy ? null : _replace),
           if (widget.canFix && n.canPick)
             _button(Icons.search, n.kind == 'file' ? 'Import as…' : 'Pick what it is', ConduitColors.brandLight, _busy ? null : _pick),
-          if (widget.canFix && n.kind == 'import')
+          if (widget.canFix && n.kind == 'import' && !n.canReplace)
             _button(Icons.inventory_2_outlined, 'Try importing again', ConduitColors.successLight,
                 _busy ? null : () => _run(() => ApiClient.retryNoticeImport(n.id))),
           if (link != null && (link.scheme == 'http' || link.scheme == 'https'))
             _button(Icons.open_in_new, 'Open its queue', ConduitColors.brandLight,
                 () => launchUrl(link, mode: LaunchMode.externalApplication)),
-          _button(Icons.close, 'Dismiss', ConduitColors.textSecondary, _busy ? null : () => _run(() => ApiClient.dismissNotice(n.id))),
+          _button(Icons.close, n.canReplace ? 'Keep what I have' : 'Dismiss', ConduitColors.textSecondary, _busy ? null : () => _run(() => ApiClient.dismissNotice(n.id))),
         ]),
         if (_busy) const Padding(padding: EdgeInsets.only(top: 8), child: LinearProgressIndicator(minHeight: 2)),
         if (_result != null)
@@ -257,4 +279,47 @@ class _NoticeCardState extends State<NoticeCard> {
           padding: const EdgeInsets.symmetric(horizontal: 10),
         ),
       );
+}
+
+/// Asks before the library's copy is replaced, with both files side by side.
+class ReplaceDialog extends StatelessWidget {
+  final ReplacePreview preview;
+  const ReplaceDialog({super.key, required this.preview});
+
+  @override
+  Widget build(BuildContext context) {
+    const muted = TextStyle(color: ConduitColors.textMuted, fontSize: 12);
+    const strong = TextStyle(color: ConduitColors.textPrimary, fontSize: 13, fontWeight: FontWeight.w600);
+    const warn = TextStyle(color: ConduitColors.warningLight, fontSize: 12);
+    return AlertDialog(
+      backgroundColor: ConduitColors.surface,
+      title: const Text('Replace the library\'s copy?'),
+      content: SingleChildScrollView(
+        child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(preview.title, style: strong),
+          for (final f in preview.files.take(6)) ...[
+            const SizedBox(height: 10),
+            const Text('In your library now', style: muted),
+            Text(f.before, style: strong),
+            const SizedBox(height: 4),
+            const Text('This download', style: muted),
+            Text(f.after, style: strong),
+            Text(f.newName, style: muted),
+          ],
+          if (preview.files.length > 6) Text('…and ${preview.files.length - 6} more files.', style: muted),
+          const SizedBox(height: 12),
+          Text(preview.oldFileNote, style: preview.recycleBin ? muted : warn),
+          if (preview.mayUpgradeAgain)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text('Its quality profile still wants something better than this, so ${preview.instance} may download a better copy later and replace it again.', style: warn),
+            ),
+        ]),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+        FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Replace it')),
+      ],
+    );
+  }
 }

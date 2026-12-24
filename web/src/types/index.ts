@@ -1014,6 +1014,25 @@ export interface Notice {
   /** Open ones only. */
   instance?: string | null;
   link?: string | null;
+  /** Only refused because the library has a better copy. */
+  can_replace?: boolean;
+}
+
+/** What replacing the library's copy would do. */
+export interface ReplacePreview {
+  instance: string;
+  title: string;
+  files: Array<{
+    old_name: string | null;
+    old_quality: string | null;
+    old_size: number | null;
+    new_name: string;
+    new_quality: string | null;
+    new_size: number | null;
+    reason: string;
+  }>;
+  recycle_bin: boolean;
+  may_upgrade_again: boolean;
 }
 
 export interface NoticeList {
@@ -1040,6 +1059,18 @@ export interface CatalogItem {
 
 export interface Catalog {
   items: CatalogItem[];
+  profiles: Array<{ id: number; name: string }>;
+  root_folders: string[];
+  default_profile: number | null;
+  default_root: string | null;
+}
+
+/** A Radarr or Sonarr a title could be added to. */
+export interface AddTarget {
+  zone_id: string | null;
+  instance: string;
+  in_library: boolean;
+  problem: string | null;
   profiles: Array<{ id: number; name: string }>;
   root_folders: string[];
   default_profile: number | null;
