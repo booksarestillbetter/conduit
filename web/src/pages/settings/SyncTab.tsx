@@ -1007,7 +1007,7 @@ export default function SyncTab({ s, config }: { s: SettingsState; config: AppCo
             })()}
           </div>
 
-          {/* Transmission settings.json instructions */}
+          {/* How each client runs it */}
           <div className="rounded-xl border border-slate-800 bg-slate-950 p-4 space-y-2 font-mono text-xs text-slate-300">
             <div className="text-slate-400 font-sans font-semibold text-[11px] uppercase tracking-wider mb-1 flex items-center justify-between">
               <span>Transmission <code className="text-sky-300">settings.json</code> Configuration:</span>
@@ -1015,6 +1015,10 @@ export default function SyncTab({ s, config }: { s: SettingsState; config: AppCo
             </div>
             <pre className="text-amber-300 overflow-x-auto">{`"script-torrent-done-enabled": true,
 "script-torrent-done-filename": "/config/conduit-fetch-hook.${scriptFormat === 'py' ? 'py' : scriptFormat === 'pl' ? 'pl' : 'sh'}"`}</pre>
+            <div className="text-slate-400 font-sans font-semibold text-[11px] uppercase tracking-wider pt-2">qBittorrent: Options → Downloads → Run external program on torrent finished</div>
+            <pre className="text-amber-300 overflow-x-auto">{`/config/conduit-fetch-hook.${scriptFormat === 'py' ? 'py' : scriptFormat === 'pl' ? 'pl' : 'sh'} "%N" "%K" "%D" "%T" "%F"`}</pre>
+            <div className="text-slate-400 font-sans font-semibold text-[11px] uppercase tracking-wider pt-2">Deluge: Execute plugin → event &quot;Torrent Complete&quot;, then restart Deluge</div>
+            <pre className="text-amber-300 overflow-x-auto">{`/config/conduit-fetch-hook.${scriptFormat === 'py' ? 'py' : scriptFormat === 'pl' ? 'pl' : 'sh'}`}</pre>
           </div>
 
           {/* Live Script Source Code Preview */}

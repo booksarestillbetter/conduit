@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.41.1] - 2026-12-24
+
+### Changed
+- **Media routing switches itself on in qBittorrent and Deluge too.** The checklist in Settings → Node Media Routing now has the same **Turn it on** button for them as for Transmission: it sets qBittorrent's "Run external program on torrent finished", or adds the script to Deluge's own Execute plugin next to any commands you already have. The checklist also names the client you're connecting instead of always saying Transmission.
+
+### Fixed
+- The done-hook script didn't work in Deluge, which passes the torrent's details in another order. It copied nothing. **Install the script again** (step 3 of the checklist) if you use Deluge or qBittorrent; Transmission needs no change.
+- The guide and README said to enter only the script's path in qBittorrent, which left the script without a torrent name. They now show the full command.
+- A torrent renamed in qBittorrent is now found by its name on disk.
+
 ## [0.41.0] - 2026-12-24
 
 ### Added

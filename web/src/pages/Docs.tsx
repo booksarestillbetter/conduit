@@ -376,10 +376,10 @@ export const Docs: React.FC = () => {
               <ol className="list-decimal list-inside space-y-1 text-xs text-slate-400">
                 <li>Conduit can reach the fetcher.</li>
                 <li><strong className="text-slate-200">Make a key for the script</strong>: a token that can only ask where downloads go and report back.</li>
-                <li>Copy one command and paste it on the computer that runs Docker. It puts the script in Transmission's <code>/config</code> folder and runs its self-check as Transmission's user (<code>abc</code> in the linuxserver image).</li>
+                <li>Copy one command and paste it on the computer that runs Docker. It puts the script in the fetcher's <code>/config</code> folder and runs its self-check as the fetcher's user (<code>abc</code> in the linuxserver image).</li>
                 <li>The self-check shows which queue folders the script can write to. A ✗ usually means the container is missing a volume.</li>
-                <li><strong className="text-slate-200">Turn it on</strong>: Conduit sets Transmission's "run a script when done" option over its RPC, so there's no settings.json to edit.</li>
-                <li>Conduit reads each Sonarr/Radarr Torrent Blackhole client and checks its folders against the queue folders and Transmission's watch folder. The self-check leaves a tiny hidden <code>.conduit-mark-…</code> file in those folders, and Conduit asks Sonarr/Radarr whether they see it, so a folder mounted under different names in each container still counts as the same folder.</li>
+                <li><strong className="text-slate-200">Turn it on</strong>: Conduit changes the setting in the fetcher for you: Transmission's done-script, qBittorrent's "run external program on torrent finished", or Deluge's Execute plugin.</li>
+                <li>Conduit reads each Sonarr/Radarr Torrent Blackhole client and checks its folders against the queue folders and the fetcher's watch folder (Transmission only). The self-check leaves a tiny hidden <code>.conduit-mark-…</code> file in those folders, and Conduit asks Sonarr/Radarr whether they see it, so a folder mounted under different names in each container still counts as the same folder.</li>
                 <li>Pick a finished download to see where it would go (nothing is copied).</li>
                 <li>After the next download finishes, the checklist shows what the script did. Copy failures also go to the System Log.</li>
               </ol>
@@ -399,6 +399,11 @@ export const Docs: React.FC = () => {
 "script-torrent-done-filename": "/config/conduit-fetch-hook.sh"`}
                 </pre>
               </div>
+
+              <p className="text-xs text-slate-400 leading-relaxed">
+                By hand in qBittorrent, run it as <code>/config/conduit-fetch-hook.sh &quot;%N&quot; &quot;%K&quot; &quot;%D&quot; &quot;%T&quot; &quot;%F&quot;</code>; the path alone isn't enough. In Deluge, add the script's path to the Execute plugin for
+                &quot;Torrent Complete&quot; and restart Deluge. Synapse needs no script: turn on <code>[lifecycle.instructions]</code> in its config file.
+              </p>
 
               <div className="space-y-2 text-xs text-slate-300">
                 <span className="font-semibold text-slate-200">Supported Environment Variables:</span>

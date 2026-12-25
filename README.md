@@ -299,20 +299,25 @@ Never put the CA's private key there. Any file that contains a private key is sk
 
 ## 🔌 The fetcher done hook
 
-Download your pre-configured done-hook script directly from Conduit's Settings → Node Media Routing page, or via the API — it's generated for whichever shell/interpreter you need (`sh`, `py`, `pl`) and can auto-embed your API key, Conduit URL, and node name so it works with zero extra configuration on the fetcher side. The endpoint needs a credential (an API token from Settings → API Tokens works well, and is the same one the hook sends back to Conduit at runtime):
+When a download finishes, the fetcher runs a small script that asks Conduit where it belongs and links or copies it into
+the folder your Arr app imports from. The same script works for Transmission, qBittorrent and Deluge.
+
+**The easy way:** Settings → **Node Media Routing** has a checklist for each fetcher. It gives you one command that installs
+the script and tests the queue folders, and then Conduit switches it on in the fetcher for you.
+
+**By hand:** download the script from the same page or the API (`sh`, `py` or `pl`), with an API token from Settings → API Tokens:
 ```bash
 curl -s -H "Authorization: Bearer $CONDUIT_API_KEY" \
-  "http://localhost:4242/api/sync/hook-script?format=py" -o /usr/local/bin/conduit-hook.py
-chmod +x /usr/local/bin/conduit-hook.py
+  "http://localhost:4242/api/sync/hook-script?format=sh" -o /config/conduit-fetch-hook.sh
+chmod 755 /config/conduit-fetch-hook.sh
 ```
 
-Point your daemon's own "torrent finished" hook at it — for example, Transmission's `settings.json`:
-```json
-"script-torrent-done-enabled": true,
-"script-torrent-done-filename": "/usr/local/bin/conduit-hook.py"
-```
-
-qBittorrent and Deluge expose the equivalent setting under their own "run external program on torrent completion" option.
+| Fetcher | Where to set it |
+|---|---|
+| **Transmission** | `script-torrent-done-enabled` and `script-torrent-done-filename` in `settings.json` |
+| **qBittorrent** | Options → Downloads → Run external program on torrent finished: `/config/conduit-fetch-hook.sh "%N" "%K" "%D" "%T" "%F"` |
+| **Deluge** | The Execute plugin: event "Torrent Complete", command `/config/conduit-fetch-hook.sh`, then restart Deluge |
+| **Synapse** | No script needed: `[lifecycle.instructions]` in its config file |
 
 The script queries Conduit's classification API on every completed download and executes whatever staging command is currently configured — falling back to sensible local heuristics if Conduit is temporarily unreachable, so downloads never get stuck waiting on the daemon.
 

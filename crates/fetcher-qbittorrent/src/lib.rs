@@ -317,6 +317,12 @@ fn is_session_cookie(pair: &str) -> bool {
     name == "SID" || name.starts_with("QBT_SID")
 }
 
+/// qBittorrent fills these in: name, id, save folder, tracker and the content's own path (which
+/// still has the real name after someone renames the torrent).
+fn done_command(script: &str) -> String {
+    format!(r#""{script}" "%N" "%K" "%D" "%T" "%F""#)
+}
+
 /// Whether this version (`v5.3.0`) can ban a range of addresses.
 fn bans_ranges(version: &str) -> bool {
     let mut n = version.trim().trim_start_matches('v').split(|c: char| !c.is_ascii_digit()).map(|p| p.parse::<u32>().unwrap_or(0));
@@ -676,6 +682,27 @@ impl TorrentClientTrait for QBittorrentClient {
         let settings = json!({ "banned_IPs": banned }).to_string();
         self.send_api_post_within("/api/v2/app/setPreferences", &[("json", &settings)], Duration::from_secs(120)).await?;
         Ok((list.v4.len() + list.v6.len()) as i64)
+    }
+
+    async fn done_script(&self, script: &str) -> anyhow::Result<Option<String>> {
+        let prefs = self.preferences().await?;
+        if prefs["autorun_enabled"] != true {
+            return Ok(None);
+        }
+        let command = prefs["autorun_program"].as_str().unwrap_or("").trim();
+        Ok(match command {
+            "" => None,
+            c if c == done_command(script) => Some(script.to_string()),
+            c => Some(c.to_string()),
+        })
+    }
+
+    async fn set_done_script(&self, script: &str, enabled: bool) -> anyhow::Result<()> {
+        let mut settings = json!({ "autorun_enabled": enabled });
+        if enabled {
+            settings["autorun_program"] = json!(done_command(script));
+        }
+        self.set_session(settings).await
     }
 
     async fn update_blocklist(&self) -> anyhow::Result<i64> {

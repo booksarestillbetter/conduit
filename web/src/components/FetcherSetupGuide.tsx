@@ -65,26 +65,26 @@ function savedContainers(): Record<string, string> {
 
 /** The container name to start with for a fetcher: the one used for it last time, else the
  *  fetcher's own name when it could be a container name (so a fetcher named after its
- *  container needs nothing typed), else `transmission`. */
-function guessContainer(key: string, name: string, saved: Record<string, string> = savedContainers()): string {
+ *  container needs nothing typed), else what the image is called. */
+function guessContainer(key: string, name: string, type = 'transmission', saved: Record<string, string> = savedContainers()): string {
   const last = saved[key];
   if (last && plain(last)) return last;
   if (/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(name)) return name;
-  return 'transmission';
+  return type;
 }
 
 /**
  * "Connect a fetcher": a numbered checklist for the done-hook that routes finished downloads into
  * the queue folders Sonarr/Radarr's Torrent Blackhole imports from. Each step checks itself
  * against the live fetcher and Arr apps, so someone new can follow it without knowing the parts.
- * Written for Transmission in Docker (linuxserver image); other fetchers get the same checks.
+ * Works for Transmission, qBittorrent and Deluge, written for Docker (linuxserver images).
  */
 const FetcherSetupGuide: React.FC<{ nodes: Record<string, TransmissionNodeConfig> }> = ({ nodes }) => {
   const choices = useMemo(
     () =>
       Object.entries(nodes)
         .filter(([, n]) => n.enabled && (n.client_type ?? 'transmission') !== 'synapse')
-        .map(([key, n]) => ({ key, name: n.name || key })),
+        .map(([key, n]) => ({ key, name: n.name || key, type: n.client_type ?? 'transmission' })),
     [nodes],
   );
   const [node, setNode] = useState(choices[0]?.key ?? '');
@@ -94,12 +94,12 @@ const FetcherSetupGuide: React.FC<{ nodes: Record<string, TransmissionNodeConfig
   const [token, setToken] = useState<string | null>(null);
   const [tokenError, setTokenError] = useState<string | null>(null);
   const [container, setContainerState] = useState(() =>
-    choices[0] ? guessContainer(choices[0].key, choices[0].name) : 'transmission',
+    choices[0] ? guessContainer(choices[0].key, choices[0].name, choices[0].type) : 'transmission',
   );
   // Each fetcher has its own container: switching fetchers never carries the last one over.
   useEffect(() => {
     const c = choices.find((x) => x.key === node);
-    if (c) setContainerState(guessContainer(c.key, c.name));
+    if (c) setContainerState(guessContainer(c.key, c.name, c.type));
   }, [node, choices]);
   const setContainer = (value: string) => {
     setContainerState(value);
@@ -284,7 +284,8 @@ const FetcherSetupGuide: React.FC<{ nodes: Record<string, TransmissionNodeConfig
     }
   };
 
-  const isTransmission = status ? status.client_type === 'transmission' : true;
+  const type = choices.find((c) => c.key === node)?.type ?? 'transmission';
+  const client = { transmission: 'Transmission', qbittorrent: 'qBittorrent', deluge: 'Deluge', synapse: 'Synapse' }[type];
 
   return (
     <div className="rounded-2xl border border-brand-500/30 bg-slate-900/60 p-6 space-y-5">
@@ -324,7 +325,7 @@ const FetcherSetupGuide: React.FC<{ nodes: Record<string, TransmissionNodeConfig
           {status?.reachable && (
             <p>
               Connected to {status.name}
-              {status.version ? ` (Transmission ${status.version})` : ''}. Downloads go to <code>{status.download_dir ?? '?'}</code>.
+              {status.version ? ` (${client} ${status.version})` : ''}. Downloads go to <code>{status.download_dir ?? '?'}</code>.
             </p>
           )}
           {status && !status.reachable && (
@@ -353,10 +354,10 @@ const FetcherSetupGuide: React.FC<{ nodes: Record<string, TransmissionNodeConfig
         <Step n={3} title="Install the script on the fetcher" state={installState}>
           <div className="grid gap-2 sm:grid-cols-2">
             <label className="space-y-1">
-              <span className="block font-semibold text-slate-300">Transmission's container name</span>
+              <span className="block font-semibold text-slate-300">{client}'s container name</span>
               <input value={container} onChange={(e) => setContainer(e.target.value.trim())} className={`${input} w-full`} />
               <span className="block text-[11px] text-slate-500">
-                The name <code>docker ps</code> shows for this fetcher's Transmission. It starts as the fetcher's name, so a fetcher
+                The name <code>docker ps</code> shows for this fetcher's {client}. It starts as the fetcher's name, so a fetcher
                 named after its container is filled in for you, and what you type is remembered for this fetcher.{' '}
                 {plain(container) ? '' : 'Letters, numbers, dots, dashes and underscores only.'}
               </span>
@@ -366,7 +367,7 @@ const FetcherSetupGuide: React.FC<{ nodes: Record<string, TransmissionNodeConfig
               <input value={conduitUrl} onChange={(e) => setConduitUrl(e.target.value)} className={`${input} w-full`} />
               <span className="block text-[11px] text-slate-500">
                 {urlLooksLocal
-                  ? "Inside the Transmission container, localhost is the container itself. Use this computer's network name or IP address."
+                  ? `Inside the ${client} container, localhost is the container itself. Use this computer's network name or IP address.`
                   : 'Usually the address in your browser right now.'}
               </span>
             </label>
@@ -378,8 +379,8 @@ const FetcherSetupGuide: React.FC<{ nodes: Record<string, TransmissionNodeConfig
             </label>
           )}
           <p>
-            Copy this, then paste it into a terminal on the computer that runs Docker. It downloads the script into Transmission's
-            config folder, so it survives updates, and runs its self-check as the user Transmission runs as (<code>abc</code> in the
+            Copy this, then paste it into a terminal on the computer that runs Docker. It downloads the script into {client}'s
+            config folder, so it survives updates, and runs its self-check as the user {client} runs as (<code>abc</code> in the
             linuxserver image).
           </p>
           <div className="flex items-start gap-2 rounded-xl border border-slate-800 bg-slate-950 p-2.5">
@@ -392,7 +393,7 @@ const FetcherSetupGuide: React.FC<{ nodes: Record<string, TransmissionNodeConfig
           {!token && <p className="text-amber-300">Make the key in step 2 first.</p>}
           {waitingForCheck && !check && <p className="text-sky-300">Waiting for the script to report back…</p>}
           <p className="text-[11px] text-slate-500">
-            Not using Docker? Run the part between the single quotes on the Transmission computer, as the user Transmission runs as,
+            Not using Docker? Run the part between the single quotes on the {client} computer, as the user {client} runs as,
             and change <code>{scriptPath}</code> to a folder that user owns.
           </p>
         </Step>
@@ -414,7 +415,7 @@ const FetcherSetupGuide: React.FC<{ nodes: Record<string, TransmissionNodeConfig
               </ul>
               {checkFailed && !outside && (
                 <p className="text-rose-300">
-                  The ✗ folders must exist inside the Transmission container and belong to its user. Usually the container is missing a
+                  The ✗ folders must exist inside the {client} container and belong to its user. Usually the container is missing a
                   volume for the queue folder: add it to its docker-compose file (the same host folder Sonarr/Radarr use), recreate the
                   container, and run the step 3 command again.
                 </p>
@@ -424,8 +425,8 @@ const FetcherSetupGuide: React.FC<{ nodes: Record<string, TransmissionNodeConfig
           {status && outside && !queueDone && (
             <div className="space-y-2 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
               <p className="text-amber-200">
-                Transmission saves downloads in <code>{status.download_dir}</code>, but the queue folders are under{' '}
-                <code>/{queueTop}</code>. A Transmission container only sees the folders mapped into it (in the linuxserver image
+                {client} saves downloads in <code>{status.download_dir}</code>, but the queue folders are under{' '}
+                <code>/{queueTop}</code>. A {client} container only sees the folders mapped into it (in the linuxserver image
                 usually <code>/downloads</code> and <code>/watch</code>), so the script can't reach them. Put this fetcher's queue
                 folders inside the download folder instead:
               </p>
@@ -465,25 +466,25 @@ const FetcherSetupGuide: React.FC<{ nodes: Record<string, TransmissionNodeConfig
           {status && <p className="text-[11px] text-slate-500">Copies with <code>{status.copy_cmd}</code>{status.copy_cmd.includes('l') && status.copy_cmd.startsWith('cp') ? ' (hard links)' : ''}.</p>}
         </Step>
 
-        <Step n={5} title="Tell Transmission to run the script" state={hookState}>
-          {!isTransmission && (
-            <p>
-              This fetcher isn't Transmission: set its "run program on finish" option to <code>{scriptPath}</code> in its own settings.
-            </p>
-          )}
-          {isTransmission && (
-            <>
+        <Step n={5} title={`Tell ${client} to run the script`} state={hookState}>
+          <>
               {hookOurs && (
                 <p className="text-emerald-300">
-                  On: Transmission runs <code>{scriptPath}</code> when a download finishes.
+                  On: {client} runs <code>{scriptPath}</code> when a download finishes.
                 </p>
               )}
               {hookOn && !hookOurs && (
                 <p className="text-amber-300">
-                  Transmission runs a different script now (<code>{status?.hook_filename}</code>). Turning this on replaces it with Conduit's.
+                  {client} runs a different script now (<code>{status?.hook_filename}</code>). Turning this on replaces it with Conduit's.
                 </p>
               )}
-              {!hookOn && <p>Off. Conduit changes the setting for you, so there's no settings.json to edit.</p>}
+              {!hookOn && (
+                <p>
+                  Off. Conduit changes the setting for you, so there's nothing to edit.
+                  {type === 'qbittorrent' && ' It sets "Run external program on torrent finished", with the details the script needs.'}
+                  {type === 'deluge' && ' It turns on the Execute plugin that comes with Deluge and adds the script to it.'}
+                </p>
+              )}
               <div className="flex gap-2">
                 {!hookOurs && (
                   <button type="button" onClick={() => void turnOn(true)} className={primaryBtn} disabled={hookBusy || !status?.reachable || !check}>
@@ -496,15 +497,14 @@ const FetcherSetupGuide: React.FC<{ nodes: Record<string, TransmissionNodeConfig
                   </button>
                 )}
               </div>
-              {!check && !hookOurs && <p className="text-[11px] text-slate-500">Finish step 4 first, so Transmission doesn't run a script that isn't there.</p>}
+              {!check && !hookOurs && <p className="text-[11px] text-slate-500">Finish step 4 first, so {client} doesn't run a script that isn't there.</p>}
               {hookError && <p className="text-rose-300">{hookError}</p>}
-            </>
-          )}
+          </>
         </Step>
 
         <Step n={6} title="Sonarr and Radarr use the same folders" state={folderState}>
           <p>
-            With a Torrent Blackhole download client, Sonarr/Radarr save <code>.torrent</code> files into a folder Transmission watches,
+            With a Torrent Blackhole download client, Sonarr/Radarr save <code>.torrent</code> files into a folder {client} watches,
             then import from the folder the script copies into. The names below are compared by their last folder, because each app sees
             the shared disk under its own path.
           </p>

@@ -66,6 +66,15 @@ pub trait TorrentClientTrait: Send + Sync {
     async fn apply_blocklist(&self, _list: &crate::HostedBlocklist) -> anyhow::Result<i64> {
         Err(crate::models::unsupported(format!("Conduit can't give {} a blocklist", self.client_type())))
     }
+    /// What the fetcher runs when a download finishes: `script` itself when it's that one, set up
+    /// the way it needs, else whatever is there. `None` when nothing is.
+    async fn done_script(&self, _script: &str) -> anyhow::Result<Option<String>> {
+        Err(crate::models::unsupported(format!("Conduit can't read {}'s done-script setting", self.client_type())))
+    }
+    /// Runs `script` when a download finishes, or stops running it.
+    async fn set_done_script(&self, _script: &str, _enabled: bool) -> anyhow::Result<()> {
+        Err(crate::models::unsupported(format!("Conduit can't change {}'s done-script setting", self.client_type())))
+    }
     async fn get_free_space(&self, path: &str) -> anyhow::Result<i64>;
     /// Free space plus, where the daemon reports it, the drive's total size.
     async fn get_disk_space(&self, path: &str) -> anyhow::Result<crate::models::DiskSpace> {

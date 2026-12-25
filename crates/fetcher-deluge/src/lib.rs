@@ -119,6 +119,24 @@ impl DelugeClient {
         Err(anyhow::anyhow!("Failed Deluge RPC call after re-authentication"))
     }
 
+    async fn plugin_enabled(&self, name: &str) -> anyhow::Result<bool> {
+        let on = self.send_rpc("core.get_enabled_plugins", json!([])).await?;
+        Ok(on.as_array().is_some_and(|p| p.iter().any(|n| n == name)))
+    }
+
+    /// Ids of the Execute plugin's commands (`[id, event, command]`) that run `script` when a
+    /// download finishes.
+    async fn done_commands(&self, script: &str) -> anyhow::Result<Vec<String>> {
+        let all = self.send_rpc("execute.get_commands", json!([])).await?;
+        Ok(all
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| c[1] == "complete" && c[2] == script)
+            .filter_map(|c| c[0].as_str().map(str::to_string))
+            .collect())
+    }
+
     fn map_deluge_to_torrent(&self, hash: &str, obj: &Value) -> Torrent {
         let numeric_id = fetcher_core::id_from_hash(hash);
         let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -506,8 +524,7 @@ impl TorrentClientTrait for DelugeClient {
         if list.url.is_empty() {
             anyhow::bail!("Fill in the address where fetchers can reach Conduit, so this one can download the list.");
         }
-        let on = self.send_rpc("core.get_enabled_plugins", json!([])).await?;
-        if !on.as_array().is_some_and(|p| p.iter().any(|n| n == "Blocklist")) {
+        if !self.plugin_enabled("Blocklist").await? {
             self.send_rpc("core.enable_plugin", json!(["Blocklist"])).await?;
         }
         // Conduit asks for every update itself.
@@ -529,6 +546,37 @@ impl TorrentClientTrait for DelugeClient {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
         anyhow::bail!("Its Blocklist plugin was still loading the list after three minutes.")
+    }
+
+    async fn done_script(&self, script: &str) -> anyhow::Result<Option<String>> {
+        if !self.plugin_enabled("Execute").await? {
+            return Ok(None);
+        }
+        // Other commands may run too: they don't get in the way, so they aren't reported.
+        Ok(self.done_commands(script).await?.first().map(|_| script.to_string()))
+    }
+
+    /// Deluge runs scripts through its own Execute plugin, which comes with it.
+    async fn set_done_script(&self, script: &str, enabled: bool) -> anyhow::Result<()> {
+        let was_on = self.plugin_enabled("Execute").await?;
+        if !enabled {
+            if was_on {
+                for id in self.done_commands(script).await? {
+                    self.send_rpc("execute.remove_command", json!([id])).await?;
+                }
+            }
+            return Ok(());
+        }
+        if !was_on {
+            self.send_rpc("core.enable_plugin", json!(["Execute"])).await?;
+        }
+        if self.done_commands(script).await?.is_empty() {
+            self.send_rpc("execute.add_command", json!(["complete", script])).await?;
+            // The plugin only starts listening for finished downloads when it's loaded.
+            self.send_rpc("core.disable_plugin", json!(["Execute"])).await?;
+            self.send_rpc("core.enable_plugin", json!(["Execute"])).await?;
+        }
+        Ok(())
     }
 
     async fn update_blocklist(&self) -> anyhow::Result<i64> {

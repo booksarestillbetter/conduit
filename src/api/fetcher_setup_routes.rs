@@ -1,15 +1,15 @@
 //! "Connect this fetcher": the guided setup for a fetcher's done-hook (media routing).
 //!
-//! The hook script runs inside the fetcher (usually a linuxserver Transmission container) when a
+//! The hook script runs inside the fetcher (Transmission, qBittorrent or Deluge, usually a container) when a
 //! download finishes. It asks Conduit where the download belongs and copies it into a queue
 //! folder, which Sonarr/Radarr's Torrent Blackhole client imports from. Setting that up by hand
-//! means a token, a download, a Transmission setting and folders that line up in three apps.
+//! means a token, a download, a setting in the fetcher and folders that line up in three apps.
 //! This module gives the setup page what it needs to check each part and to do the parts it can:
 //!
 //! - `GET /api/fetchers/{node}/setup`: one status report (can Conduit reach the fetcher, is the
 //!   hook turned on, what the hook last reported, do the Arr blackhole folders match).
-//! - `POST /api/fetchers/{node}/hook`: turns the done-script setting on or off over Transmission's
-//!   RPC, so nobody edits `settings.json` (Transmission overwrites it while running).
+//! - `POST /api/fetchers/{node}/hook`: turns the done-script setting on or off through the
+//!   fetcher's own API, so nobody edits its settings files.
 //! - `GET`/`POST /api/sync/hook-check`: the script's `--check` mode asks which folders it must be
 //!   able to write to, tests them from inside the fetcher, and reports back.
 //! - `GET /api/sync/hook-script/install`: the script with the caller's own token baked in, so the
@@ -524,7 +524,7 @@ pub async fn get_setup_status(_admin: RequireAdmin, State(state): State<AppState
         node: key.clone(),
         name: node_cfg.name.clone(),
         client_type: format!("{:?}", node_cfg.client_type).to_lowercase(),
-        hook_switch_supported: node_cfg.client_type == RetrieverClientType::Transmission,
+        hook_switch_supported: node_cfg.client_type != RetrieverClientType::Synapse,
         reachable: false,
         error: None,
         version: None,
@@ -548,11 +548,19 @@ pub async fn get_setup_status(_admin: RequireAdmin, State(state): State<AppState
             Ok(session) => {
                 status.reachable = true;
                 status.version = session_str(&session, &["version"]);
-                status.download_dir = session_str(&session, &["download-dir", "download_dir"]);
+                status.download_dir = session_str(&session, &["download-dir", "download_dir", "save_path", "download_location"]);
                 if node_cfg.client_type == RetrieverClientType::Transmission {
                     status.config_dir = session_str(&session, &["config-dir", "config_dir"]);
                     status.hook_enabled = session_bool(&session, &["script-torrent-done-enabled", "script_torrent_done_enabled"]);
                     status.hook_filename = session_str(&session, &["script-torrent-done-filename", "script_torrent_done_filename"]);
+                } else if status.hook_switch_supported {
+                    match client.done_script(&status.suggested_script_path).await {
+                        Ok(script) => {
+                            status.hook_enabled = Some(script.is_some());
+                            status.hook_filename = script;
+                        }
+                        Err(e) => status.error = Some(format!("Couldn't read {}'s settings: {e}", node_cfg.name)),
+                    }
                 }
             }
             Err(e) => status.error = Some(format!("Can't reach {}: {e}", node_cfg.name)),
@@ -677,8 +685,8 @@ pub fn script_path_ok(path: &str) -> bool {
     post,
     path = "/api/fetchers/{node}/hook",
     tag = "File Staging",
-    summary = "Turn a Transmission fetcher's done-hook on or off",
-    description = "Sets Transmission's `script-torrent-done-enabled` and `script-torrent-done-filename` over RPC. Transmission keeps the setting in its settings.json when it shuts down.",
+    summary = "Turn a fetcher's done-hook on or off",
+    description = "Transmission: sets `script-torrent-done-enabled` and `script-torrent-done-filename`. qBittorrent: sets its \"run external program on torrent finished\" with the details the script needs. Deluge: turns on its Execute plugin and adds the script. The fetcher keeps the setting itself.",
     params(("node" = String, Path, description = "Fetcher node key or name")),
     request_body = HookSwitchRequest,
     responses(
@@ -697,8 +705,8 @@ pub async fn set_hook(
 ) -> Response {
     let config = config_mgr.get().await;
     let Some((key, node_cfg)) = find_node(&config, &node) else { return not_found() };
-    if node_cfg.client_type != RetrieverClientType::Transmission {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("{} isn't Transmission. Set its done-script in its own settings.", node_cfg.name)}))).into_response();
+    if node_cfg.client_type == RetrieverClientType::Synapse {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("{} is Synapse, which asks Conduit itself and needs no script. Turn on [lifecycle.instructions] in its config file.", node_cfg.name)}))).into_response();
     }
     let Some(client) = pool.get_client(key) else {
         return (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("{} is turned off or hasn't connected yet.", node_cfg.name)}))).into_response();
@@ -714,11 +722,16 @@ pub async fn set_hook(
     if !script_path_ok(&filename) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "The script path must be a full path such as /config/conduit-fetch-hook.sh"}))).into_response();
     }
-    let mut args = json!({ "script-torrent-done-enabled": req.enabled });
-    if req.enabled {
-        args["script-torrent-done-filename"] = json!(filename);
-    }
-    match client.set_session(args).await {
+    let result = if node_cfg.client_type == RetrieverClientType::Transmission {
+        let mut args = json!({ "script-torrent-done-enabled": req.enabled });
+        if req.enabled {
+            args["script-torrent-done-filename"] = json!(filename);
+        }
+        client.set_session(args).await
+    } else {
+        client.set_done_script(&filename, req.enabled).await
+    };
+    match result {
         Ok(()) => Json(json!({"ok": true, "enabled": req.enabled, "filename": filename})).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("{} didn't accept the change: {e}", node_cfg.name)}))).into_response(),
     }

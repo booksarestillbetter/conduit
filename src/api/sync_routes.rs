@@ -608,7 +608,7 @@ pub async fn notify_download(
         let _ = db.log_event(
             "fetcher_hook",
             "warning",
-            &format!("Fetcher {node_str}: the done-hook couldn't copy '{name_str}' to {target_str}. Check that the folder exists and Transmission's user can write to it."),
+            &format!("Fetcher {node_str}: the done-hook couldn't copy '{name_str}' to {target_str}. Check that the folder exists and the fetcher's user can write to it."),
             None,
         );
     }
@@ -918,7 +918,7 @@ pub(crate) async fn render_hook_script(params: HookScriptQueryParams, config_mgr
         "py" | "python" => {
             let py_code = format!(r#"#!/usr/bin/env python3
 """
-Conduit Transmission Intake Hook Script (conduit-fetch-hook.py)
+Conduit Intake Hook Script (conduit-fetch-hook.py)
 Automated multi-tier media classification, intake staging, and notification dispatch.
 Supports zero-copy hardlinks (cp -al) and integrates with Sonarr, Radarr, and Lidarr pipelines.
 
@@ -948,7 +948,7 @@ if CONDUIT_INSECURE:
     SSL_CONTEXT = ssl._create_unverified_context()
 
 def main():
-    parser = argparse.ArgumentParser(description="Conduit Transmission Intake Hook")
+    parser = argparse.ArgumentParser(description="Conduit Intake Hook")
     parser.add_argument("--name", default=os.environ.get("TR_TORRENT_NAME", ""), help="Torrent Name")
     parser.add_argument("--hash", default=os.environ.get("TR_TORRENT_HASH", ""), help="Torrent Infohash")
     parser.add_argument("--dir", default=os.environ.get("TR_TORRENT_DIR", ""), help="Download directory")
@@ -959,9 +959,21 @@ def main():
     parser.add_argument("--bytes", default=os.environ.get("TR_TORRENT_BYTES_DOWNLOADED", ""), help="Bytes Downloaded")
     parser.add_argument("--app-version", default=os.environ.get("TR_APP_VERSION", ""), help="Transmission Version")
     parser.add_argument("--localtime", default=os.environ.get("TR_TIME_LOCALTIME", ""), help="Local Time")
-    parser.add_argument("--node", default=CONDUIT_NODE_NAME, help="Transmission node identifier")
+    parser.add_argument("--node", default=CONDUIT_NODE_NAME, help="Fetcher name in Conduit")
     parser.add_argument("--debug", "-d", action="store_true", default=CONDUIT_DEBUG, help="Enable verbose debug logging")
+    parser.add_argument("passed", nargs="*", help="qBittorrent: \"%%N\" \"%%K\" \"%%D\" \"%%T\" \"%%F\". Deluge's Execute plugin: hash, name, folder")
     args = parser.parse_args()
+
+    if args.passed and not args.name:
+        is_hash = lambda v: len(v) in (40, 64) and all(c in "0123456789abcdefABCDEF" for c in v)
+        p = (args.passed + [""] * 5)[:5]
+        if is_hash(p[0]) and not is_hash(p[1]):
+            p = [p[1], p[0], p[2], "", ""]
+        args.name, args.hash, args.dir, args.tracker = p[0], p[1], p[2], p[3]
+        # A renamed torrent keeps its old name on disk, so use that one.
+        top = p[2].rstrip("/") + "/"
+        if p[2] and p[4].startswith(top) and len(p[4]) > len(top):
+            args.name = p[4][len(top):].split("/")[0]
 
     torrent_name = args.name.strip()
     torrent_hash = args.hash.strip()
@@ -1139,7 +1151,7 @@ if __name__ == "__main__":
         }
         "pl" | "perl" => {
             let pl_code = format!(r#"#!/usr/bin/env perl
-# Conduit Transmission Intake Hook Script (conduit-fetch-hook.pl)
+# Conduit Intake Hook Script (conduit-fetch-hook.pl)
 # Automated multi-tier media classification, intake staging, and notification dispatch.
 use strict;
 use warnings;
@@ -1183,6 +1195,19 @@ GetOptions(
     "node=s"        => \$node_name,
     "debug|d"       => \$is_debug,
 );
+
+# qBittorrent passes "%N" "%K" "%D" "%T" "%F"; Deluge's Execute plugin passes hash, name, folder.
+if (@ARGV && !$torrent_name) {{
+    my $is_hash = sub {{ defined $_[0] && $_[0] =~ /^(?:[0-9a-fA-F]{{40}}|[0-9a-fA-F]{{64}})$/ }};
+    my @p = @ARGV;
+    @p = ($p[1], $p[0], $p[2]) if $is_hash->($p[0]) && !$is_hash->($p[1]);
+    ($torrent_name, $torrent_hash, $download_dir, $tracker_url) = map {{ $p[$_] // "" }} 0 .. 3;
+    # A renamed torrent keeps its old name on disk, so use that one.
+    (my $top = $download_dir) =~ s{{/*$}}{{/}};
+    if ($download_dir && defined $p[4] && index($p[4], $top) == 0 && length($p[4]) > length($top)) {{
+        ($torrent_name) = split m{{/}}, substr($p[4], length $top);
+    }}
+}}
 
 die "[ERROR] Torrent name is required\n" unless $torrent_name;
 
@@ -1322,9 +1347,11 @@ if ($n_resp->{{success}}) {{
         _ => {
             // Default: Universal Bash Script
             let sh_code = format!(r#"#!/bin/sh
-# Conduit Transmission Intake Hook Script (conduit-fetch-hook.sh)
+# Conduit Intake Hook Script (conduit-fetch-hook.sh)
 # Automated multi-tier media classification, intake staging, and notification dispatch.
-# Usage: Load into Transmission as script-torrent-done-filename
+# Transmission: script-torrent-done-filename. qBittorrent: run on torrent finished, as
+#   conduit-fetch-hook.sh "%N" "%K" "%D" "%T" "%F"
+# Deluge: Execute plugin, event "Torrent Complete". Conduit can set each of these for you.
 
 set -e
 
@@ -1355,7 +1382,7 @@ escape_json() {{
 }}
 
 # --check: run this by hand after installing. It checks that Conduit answers, that this script can
-# write to every queue folder (run it as Transmission's user: docker exec -u abc ...), and reports
+# write to every queue folder (run it as the fetcher's user: docker exec -u abc ...), and reports
 # Transmission's watch folder so Conduit can compare it with Sonarr/Radarr's Torrent Folder.
 if [ "$CONDUIT_CHECK" = "1" ]; then
     echo "Conduit hook check for fetcher '$CONDUIT_NODE_NAME'"
@@ -1422,7 +1449,7 @@ if [ "$CONDUIT_CHECK" = "1" ]; then
         || echo "  (couldn't send the results to Conduit)"
     if [ "$FAILED" = "1" ]; then
         echo "Some folders can't be written. They must exist inside this container (check its volumes)"
-        echo "and belong to the user Transmission runs as ($CHECK_USER here)."
+        echo "and belong to the user the fetcher runs as ($CHECK_USER here)."
         exit 1
     fi
     echo "All good. Go back to Conduit and continue with the next step."
@@ -1430,7 +1457,15 @@ if [ "$CONDUIT_CHECK" = "1" ]; then
 fi
 
 
-# Transmission Inbound Environment Variables
+# Transmission sets environment variables. qBittorrent passes name, hash, folder, tracker and
+# content path. Deluge passes hash, name, folder, which is put in the same order here.
+is_hash() {{
+    case "$1" in ''|*[!0-9a-fA-F]*) return 1 ;; esac
+    [ "${{#1}}" -eq 40 ] || [ "${{#1}}" -eq 64 ]
+}}
+if [ -z "$TR_TORRENT_NAME" ] && is_hash "$1" && ! is_hash "$2"; then
+    set -- "$2" "$1" "$3"
+fi
 NAME="${{TR_TORRENT_NAME:-$1}}"
 HASH="${{TR_TORRENT_HASH:-$2}}"
 DIR="${{TR_TORRENT_DIR:-$3}}"
@@ -1442,6 +1477,11 @@ BYTES="${{TR_TORRENT_BYTES_DOWNLOADED:-}}"
 APP_VERSION="${{TR_APP_VERSION:-}}"
 TIME_LOCAL="${{TR_TIME_LOCALTIME:-}}"
 NODE="${{CONDUIT_NODE_NAME}}"
+# A renamed torrent keeps its old name on disk, so use that one.
+if [ -z "$TR_TORRENT_NAME" ] && [ -n "$5" ] && [ -n "$DIR" ]; then
+    CONTENT="${{5#"${{DIR%/}}"/}}"
+    [ "$CONTENT" != "$5" ] && [ -n "$CONTENT" ] && NAME="${{CONTENT%%/*}}"
+fi
 
 if [ -z "$NAME" ]; then
     echo "[ERROR] No torrent name provided. Set TR_TORRENT_NAME or pass as \$1." >&2

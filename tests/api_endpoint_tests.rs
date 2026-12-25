@@ -1249,3 +1249,53 @@ async fn blocklists_are_for_admins_and_the_hosted_list_needs_its_key() {
     let found = response_json(send_request(r, Method::GET, "/api/blocklists/search?q=1.2.3.4", Some(&ctx.admin_token), None).await).await;
     assert_eq!(found["addresses"][0]["blocked"], true);
 }
+
+/// Runs the scripts Conduit hands out, against Conduit, the way each fetcher starts them.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_done_hook_understands_every_fetchers_way_of_calling_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let ctx = setup_test_context().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (downloads, queue) = (dir.path().join("downloads"), dir.path().join("queue"));
+    std::fs::create_dir_all(&downloads).unwrap();
+    let mut config = (*ctx.config_mgr.get().await).clone();
+    config.nodes.get_mut("test_node").unwrap().media_dir_overrides =
+        ["tv", "tvUHD", "movie", "movieUHD", "misc"].into_iter().map(|m| (m.to_string(), format!("{}/", queue.display()))).collect();
+    ctx.config_mgr.update(config).await.unwrap();
+    let resp = send_request(&ctx.router, Method::POST, "/api/auth/tokens", Some(&ctx.admin_token), Some(json!({"name": "hook", "scopes": ["sync"]}))).await;
+    let token = response_json(resp).await["raw_token"].as_str().unwrap().to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = ctx.router.clone();
+    tokio::spawn(async move { axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await });
+
+    let hash = "0123456789abcdef0123456789abcdef01234567";
+    let d = downloads.to_str().unwrap().to_string();
+    for (format, needs) in [("sh", "curl"), ("py", "python3"), ("pl", "perl")] {
+        if std::process::Command::new(needs).arg("--version").output().is_err() {
+            continue;
+        }
+        let resp = send_request(&ctx.router, Method::POST, "/api/sync/hook-script", Some(&ctx.admin_token), Some(json!({"format": format, "node": "test_node", "url": url, "api_key": token}))).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let script = dir.path().join(format!("hook.{format}"));
+        std::fs::write(&script, to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (client, renamed) in [("transmission", false), ("qbittorrent", false), ("qbittorrent", true), ("deluge", false)] {
+            let name = format!("Some.Show.S01E0{}.1080p.WEB {format} {client}.mkv", if renamed { 2 } else { 1 });
+            std::fs::write(downloads.join(&name), "x").unwrap();
+            let content = format!("{d}/{name}");
+            let shown = if renamed { "My own name" } else { &name };
+            let mut cmd = std::process::Command::new(&script);
+            match client {
+                "transmission" => cmd.env("TR_TORRENT_NAME", &name).env("TR_TORRENT_HASH", hash).env("TR_TORRENT_DIR", &d),
+                "qbittorrent" => cmd.args([shown, hash, &d, "", &content]),
+                _ => cmd.args([hash, &name, &d]),
+            };
+            let out = tokio::task::spawn_blocking(move || cmd.output().unwrap()).await.unwrap();
+            let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && queue.join(&name).is_file(), "{format} for {client}: {log}");
+            assert!(log.contains(&format!("hash: {hash}")) || log.contains(&format!("Hash: {hash}")), "{format} for {client}: {log}");
+        }
+    }
+}
