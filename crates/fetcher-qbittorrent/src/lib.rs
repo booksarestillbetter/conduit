@@ -119,9 +119,8 @@ impl QBittorrentClient {
 
         for cookie_str in cookies {
             if let Some(sid_part) = cookie_str.split(';').next() {
-                if sid_part.starts_with("SID=") {
-                    let sid = sid_part.trim_start_matches("SID=").to_string();
-                    *self.cookie_sid.write() = Some(sid);
+                if is_session_cookie(sid_part) {
+                    *self.cookie_sid.write() = Some(sid_part.trim().to_string());
                     debug!("Authenticated with qBittorrent node {}", self.config.name);
                     return Ok(());
                 }
@@ -141,7 +140,7 @@ impl QBittorrentClient {
             let mut req = self.http.get(&url).query(query);
             if let Some(ref sid) = *self.cookie_sid.read() {
                 if sid != "auth_ok" {
-                    req = req.header(reqwest::header::COOKIE, format!("SID={}", sid));
+                    req = req.header(reqwest::header::COOKIE, sid);
                 }
             }
 
@@ -162,14 +161,23 @@ impl QBittorrentClient {
     }
 
     async fn send_api_post(&self, endpoint: &str, params: &[(&str, &str)]) -> anyhow::Result<reqwest::Response> {
+        self.send_api_post_within(endpoint, params, Duration::from_secs(15)).await
+    }
+
+    async fn preferences(&self) -> anyhow::Result<Value> {
+        let resp = self.send_api_get("/api/v2/app/preferences", &[]).await?;
+        resp.json().await.map_err(|e| anyhow::anyhow!("Failed to parse qBittorrent preferences: {}", e))
+    }
+
+    async fn send_api_post_within(&self, endpoint: &str, params: &[(&str, &str)], timeout: Duration) -> anyhow::Result<reqwest::Response> {
         self.ensure_authenticated().await?;
         let url = format!("{}{}", self.base_url, endpoint);
 
         for attempt in 0..2 {
-            let mut req = self.http.post(&url).form(params);
+            let mut req = self.http.post(&url).form(params).timeout(timeout);
             if let Some(ref sid) = *self.cookie_sid.read() {
                 if sid != "auth_ok" {
-                    req = req.header(reqwest::header::COOKIE, format!("SID={}", sid));
+                    req = req.header(reqwest::header::COOKIE, sid);
                 }
             }
 
@@ -198,7 +206,7 @@ impl QBittorrentClient {
             let mut req = self.http.post(&url);
             if let Some(ref sid) = *self.cookie_sid.read() {
                 if sid != "auth_ok" {
-                    req = req.header(reqwest::header::COOKIE, format!("SID={}", sid));
+                    req = req.header(reqwest::header::COOKIE, sid);
                 }
             }
             let resp = req.multipart(make_form()?).send().await?;
@@ -301,6 +309,36 @@ impl QBittorrentClient {
             first_last_piece_priority: false,
         }
     }
+}
+
+/// The sign-in cookie: `SID=…`, or `QBT_SID_<port>=…` in newer versions. It's sent back whole.
+fn is_session_cookie(pair: &str) -> bool {
+    let name = pair.trim().split('=').next().unwrap_or("");
+    name == "SID" || name.starts_with("QBT_SID")
+}
+
+/// Whether this version (`v5.3.0`) can ban a range of addresses.
+fn bans_ranges(version: &str) -> bool {
+    let mut n = version.trim().trim_start_matches('v').split(|c: char| !c.is_ascii_digit()).map(|p| p.parse::<u32>().unwrap_or(0));
+    (n.next().unwrap_or(0), n.next().unwrap_or(0)) >= (5, 3)
+}
+
+/// The bans a person added, then the list. What Conduit put there last time goes.
+fn merge_bans(current: &str, list: &fetcher_core::HostedBlocklist) -> String {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let ours = |line: &str| {
+        let (a, b) = line.split_once('-').unwrap_or((line, line));
+        match (a.trim().parse::<IpAddr>(), b.trim().parse::<IpAddr>()) {
+            (Ok(IpAddr::V4(a)), Ok(IpAddr::V4(b))) => list.previous_v4.binary_search(&(a.into(), b.into())).is_ok(),
+            (Ok(IpAddr::V6(a)), Ok(IpAddr::V6(b))) => list.previous_v6.binary_search(&(a.into(), b.into())).is_ok(),
+            _ => false,
+        }
+    };
+    let show = |a: IpAddr, b: IpAddr| if a == b { a.to_string() } else { format!("{a} - {b}") };
+    let mut out: Vec<String> = current.lines().map(str::trim).filter(|l| !l.is_empty() && !ours(l)).map(str::to_string).collect();
+    out.extend(list.v4.iter().map(|r| show(Ipv4Addr::from(r.0).into(), Ipv4Addr::from(r.1).into())));
+    out.extend(list.v6.iter().map(|r| show(Ipv6Addr::from(r.0).into(), Ipv6Addr::from(r.1).into())));
+    out.join("\n")
 }
 
 #[async_trait]
@@ -626,6 +664,20 @@ impl TorrentClientTrait for QBittorrentClient {
         Ok(())
     }
 
+    /// qBittorrent can't download a list, so it goes into its banned addresses, which take ranges
+    /// since 5.3. Bans that aren't from Conduit stay.
+    async fn apply_blocklist(&self, list: &fetcher_core::HostedBlocklist) -> anyhow::Result<i64> {
+        let version = self.send_api_get("/api/v2/app/version", &[]).await?.text().await?;
+        if !bans_ranges(&version) {
+            return Err(fetcher_core::unsupported(format!("qBittorrent {} can only ban single addresses. Blocklists need 5.3 or newer.", version.trim().trim_start_matches('v'))));
+        }
+        let current = self.preferences().await?["banned_IPs"].as_str().unwrap_or("").to_string();
+        let banned = merge_bans(&current, list);
+        let settings = json!({ "banned_IPs": banned }).to_string();
+        self.send_api_post_within("/api/v2/app/setPreferences", &[("json", &settings)], Duration::from_secs(120)).await?;
+        Ok((list.v4.len() + list.v6.len()) as i64)
+    }
+
     async fn update_blocklist(&self) -> anyhow::Result<i64> {
         Err(fetcher_core::unsupported("qBittorrent has no built-in blocklist to update"))
     }
@@ -641,8 +693,12 @@ impl TorrentClientTrait for QBittorrentClient {
     }
 
     async fn get_session(&self) -> anyhow::Result<Value> {
-        let resp = self.send_api_get("/api/v2/app/preferences", &[]).await?;
-        resp.json().await.map_err(|e| anyhow::anyhow!("Failed to parse qBittorrent preferences: {}", e))
+        let mut prefs = self.preferences().await?;
+        // A pushed blocklist is megabytes, and nobody edits it here. Left out, it stays as it is.
+        if prefs["banned_IPs"].as_str().is_some_and(|b| b.len() > 16 * 1024) {
+            prefs.as_object_mut().map(|o| o.remove("banned_IPs"));
+        }
+        Ok(prefs)
     }
 
     async fn set_session(&self, settings: Value) -> anyhow::Result<()> {
@@ -684,3 +740,27 @@ impl FetcherDriverFactory for QBittorrentDriverFactory {
     }
 }
 
+#[cfg(test)]
+mod blocklist_tests {
+    use super::*;
+
+    #[test]
+    fn old_and_new_sign_in_cookies_are_recognised() {
+        assert!(is_session_cookie("SID=abc") && is_session_cookie("QBT_SID_8080=abc=="));
+        assert!(!is_session_cookie("theme=dark") && !is_session_cookie("QSID=x"));
+    }
+
+    #[test]
+    fn a_list_keeps_the_bans_people_added() {
+        assert!(bans_ranges("v5.3.0") && bans_ranges("v5.10.1") && bans_ranges("v6.0.0beta1"));
+        assert!(!bans_ranges("v5.2.9") && !bans_ranges("v4.6.7") && !bans_ranges("?"));
+        let first = fetcher_core::HostedBlocklist { enabled: true, v4: vec![(1, 1), (16, 31)], v6: vec![(1 << 96, (1 << 96) + 1)], ..Default::default() };
+        let after = merge_bans("8.8.8.8\n", &first);
+        assert_eq!(after, "8.8.8.8\n0.0.0.1\n0.0.0.16 - 0.0.0.31\n0:1:: - 0:1::1");
+        let second = fetcher_core::HostedBlocklist { enabled: true, v4: vec![(16, 40)], previous_v4: first.v4.clone(), previous_v6: first.v6.clone(), ..Default::default() };
+        let after = merge_bans(&after, &second);
+        assert_eq!(after, "8.8.8.8\n0.0.0.16 - 0.0.0.40");
+        let off = fetcher_core::HostedBlocklist { previous_v4: second.v4.clone(), ..Default::default() };
+        assert_eq!(merge_bans(&after, &off), "8.8.8.8");
+    }
+}

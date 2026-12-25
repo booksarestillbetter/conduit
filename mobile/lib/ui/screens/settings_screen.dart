@@ -137,7 +137,7 @@ class SettingsScreen extends StatelessWidget {
             child: ListTile(
               leading: const Icon(Icons.logout, color: ConduitColors.errorLight),
               title: const Text('Disconnect from Conduit', style: TextStyle(fontSize: 13.5, color: ConduitColors.errorLight, fontWeight: FontWeight.w600)),
-              subtitle: const Text('Clears local session token from device', style: TextStyle(fontSize: 11, color: ConduitColors.textMuted)),
+              subtitle: const Text('Signs this device out, here and on the server', style: TextStyle(fontSize: 11, color: ConduitColors.textMuted)),
               onTap: () {
                 showDialog(
                   context: context,

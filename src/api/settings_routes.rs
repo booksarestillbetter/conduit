@@ -56,6 +56,7 @@ pub async fn update_settings(
     config_mgr.update(new_config).await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
 
+    crate::blocklists::wake(false);
     Ok(Json(json!({"message": "Settings updated successfully"})))
 }
 

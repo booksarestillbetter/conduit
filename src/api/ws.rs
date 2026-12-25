@@ -8,7 +8,7 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
 };
-use crate::events::TOPIC_TELEMETRY;
+use crate::events::{TOPIC_SESSIONS, TOPIC_TELEMETRY};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -87,10 +87,9 @@ async fn session_still_valid(state: &AppState, grant: &crate::auth::WsGrant) -> 
         if grant.is_api_token {
             db.api_token_active(&grant.user_id).unwrap_or(true)
         } else {
-            match db.get_user_by_id(&grant.user_id) {
-                Ok(Some(u)) => u.token_version == grant.token_version,
-                Ok(None) => false,
-                Err(_) => true,
+            match &grant.session {
+                Some(claims) => db.session_user(claims, None).map(|u| u.is_some()).unwrap_or(true),
+                None => db.get_user_by_id(&grant.user_id).map(|u| u.is_some()).unwrap_or(true),
             }
         }
     })
@@ -137,6 +136,13 @@ async fn handle_socket(socket: WebSocket, state: AppState, grant: crate::auth::W
             // (see events::TOPIC_* — events, pipeline, arr_stats, platform_health).
             bus_msg = bus_rx.recv() => {
                 match bus_msg {
+                    // Someone was signed out: don't wait for the next check to find out who.
+                    Ok(evt) if &*evt.topic == TOPIC_SESSIONS => {
+                        if !session_still_valid(&state, &grant).await {
+                            let _ = sender.send(Message::Close(None)).await;
+                            break;
+                        }
+                    }
                     // The message text was built once when it was published; every connection
                     // sends the same shared string.
                     Ok(evt) if &*evt.topic == TOPIC_TELEMETRY || subscribed_topics.contains(&*evt.topic) => {

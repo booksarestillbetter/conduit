@@ -199,6 +199,21 @@ export interface EngineStatus {
   restart_count: number;
 }
 
+/** A phone or tablet signed in with the mobile app. */
+export interface PairedDevice {
+  id: string;
+  user_id: string;
+  username: string;
+  name: string;
+  platform: string | null;
+  app_version: string | null;
+  paired_at: string;
+  last_used_at: string;
+  last_ip: string | null;
+  expires_at: string;
+  current: boolean;
+}
+
 export interface UserRecord {
   id: string;
   username: string;
@@ -670,6 +685,7 @@ export interface AppConfig {
   grab_watch?: GrabWatchConfig;
   quality_watch?: QualityWatchConfig;
   weekly_summary?: WeeklySummaryConfig;
+  blocklists?: BlocklistsConfig;
   zones?: ZoneConfig[];
   influx: InfluxConfig;
   ip_asn: IpAsnConfig;
@@ -759,6 +775,40 @@ export interface InfluxConfig {
 
 /** Opt-in peer IP enrichment (country + AS description) via iptoasn.com. Off by default —
  * the parsed database is ~50-60MB resident in memory once loaded. */
+export interface BlocklistsConfig {
+  enabled: boolean;
+  sources: { id: string; name: string; url: string; enabled: boolean }[];
+  blocked: string;
+  allowed: string;
+  refresh_hours: number;
+  conduit_url: string;
+  skip_nodes: string[];
+}
+
+export interface BlocklistsStatus {
+  busy: boolean;
+  url: string | null;
+  updated_at: string | null;
+  ranges: number;
+  v4_percent: number;
+  sources: Record<string, {
+    fetched_at: string | null;
+    entries: number;
+    hosts: number;
+    hosts_without_address: number;
+    hosts_skipped: number;
+    unreadable: number;
+    error: string | null;
+  }>;
+  nodes: Record<string, { applied_at: string | null; rules: number; error: string | null; unsupported: boolean }>;
+}
+
+export interface BlocklistSearch {
+  addresses: { address: string; blocked: boolean }[];
+  matches: { source: string; range: string; name: string }[];
+  total: number;
+}
+
 export interface IpAsnConfig {
   enabled: boolean;
 }

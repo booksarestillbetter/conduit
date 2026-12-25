@@ -495,6 +495,16 @@ impl TorrentClientTrait for SynapseClient {
         Ok(())
     }
 
+    async fn apply_blocklist(&self, list: &fetcher_core::HostedBlocklist) -> anyhow::Result<i64> {
+        let v4 = list.v4.iter().flat_map(|(a, b)| [a.to_be_bytes(), b.to_be_bytes()]).flatten().collect();
+        let v6 = list.v6.iter().flat_map(|(a, b)| [a.to_be_bytes(), b.to_be_bytes()]).flatten().collect();
+        let rules = self.client.set_ip_filter(v4, v6).await.map_err(|e| match rpc_error(e, "taking a blocklist") {
+            e if e.downcast_ref::<fetcher_core::Unsupported>().is_some() => fetcher_core::unsupported("This Synapse is too old to take a blocklist. It needs 2.4 or newer."),
+            e => e,
+        })?;
+        Ok(rules as i64)
+    }
+
     /// Re-reads Synapse's IP filter (its configured ranges and blocklist file). Synapse does
     /// not download a list itself, so this picks up a file something else keeps fresh.
     async fn update_blocklist(&self) -> anyhow::Result<i64> {

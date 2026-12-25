@@ -1,5 +1,5 @@
 import React from 'react';
-import { Server, FolderSync, Tv, Film, Bell, Sliders, Key, Shield, Save,   CheckCircle2, XCircle, X, Cpu, Boxes, Users } from 'lucide-react';
+import { ShieldBan, Server, FolderSync, Tv, Film, Bell, Sliders, Key, Shield, Save,   CheckCircle2, XCircle, X, Cpu, Boxes, Users } from 'lucide-react';
 import { updateNodeBlocklist } from '../services/api';
 import { notify } from '../context/ToastContext';
 import { useSettingsState, type SettingsGuide } from './settings/state';
@@ -16,6 +16,7 @@ const RulesTab = React.lazy(() => import('./settings/RulesTab'));
 const SystemTab = React.lazy(() => import('./settings/SystemTab'));
 const TokensTab = React.lazy(() => import('./settings/TokensTab'));
 const UsersSsoTab = React.lazy(() => import('./settings/UsersSsoTab'));
+const BlocklistsTab = React.lazy(() => import('./settings/BlocklistsTab'));
 const BackupTab = React.lazy(() => import('./settings/BackupTab'));
 
 const TabLoading: React.FC = () => <div className="p-6 text-sm text-slate-500">Loading…</div>;
@@ -120,6 +121,7 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
           { id: 'plex_trakt', label: 'Plex & Trakt', icon: Film },
           { id: 'notify', label: 'Notifications', icon: Bell },
           { id: 'rules', label: 'Rules & Pipeline', icon: Sliders },
+          { id: 'blocklists', label: 'Blocklists', icon: ShieldBan },
           { id: 'system', label: 'System & Network', icon: Cpu },
           { id: 'tokens', label: 'API Tokens', icon: Key },
           { id: 'users_sso', label: 'Users & SSO', icon: Users },
@@ -189,6 +191,13 @@ export const Settings: React.FC<{ guide?: SettingsGuide }> = ({ guide }) => {
       {tab === 'rules' && (
         <React.Suspense fallback={<TabLoading />}>
           <RulesTab s={s} config={config} />
+        </React.Suspense>
+      )}
+
+      {/* Blocklists for every fetcher */}
+      {tab === 'blocklists' && (
+        <React.Suspense fallback={<TabLoading />}>
+          <BlocklistsTab s={s} config={config} />
         </React.Suspense>
       )}
 

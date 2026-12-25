@@ -5,6 +5,7 @@ edition = "2021"
 description = "Deluge JSON-RPC driver for Conduit/Conduit fetchers"
 
 [dependencies]
+tokio = { version = "1", features = ["time"] }
 fetcher-core = { path = "../fetcher-core" }
 async-trait = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "charset", "http2", "rustls-tls", "rustls-tls-native-roots"] }

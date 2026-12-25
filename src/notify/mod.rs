@@ -33,7 +33,7 @@ fn categorize_event(event_type: &str) -> &'static str {
         t if t.starts_with("sync.download") || t.starts_with("download.staged") || t.contains("download") || t == "torrent.started" || t == "torrent.restarted" => "download",
         t if t.starts_with("torrent.replaced") || t.starts_with("pipeline.researched") || t == "torrent.error_fixed" || t.ends_with(".delete") || t == "torrent.deleted" || t == "torrent.removed" => "replacement",
         t if t.starts_with("health.") || t.ends_with(".health") || t.ends_with(".update") || t == "tracker_circuit_breaker" || t == "system" => "health",
-        t if t.starts_with("torrent.error") || t.starts_with("error") || t.ends_with(".manual") || t.starts_with("plex.admin") => "error",
+        t if t.starts_with("torrent.error") || t.starts_with("error") || t.ends_with(".manual") || t.starts_with("plex.admin") || t.starts_with("security.") => "error",
         t if t.starts_with("space.") => "autopurge",
         t if t.starts_with("summary.") => "summary",
         t if t.starts_with("sync.") || t.starts_with("arr.sync") || t.starts_with("plex.refresh") || t.starts_with("trakt.sync") || t.ends_with(".rename") || t == "torrent.location_changed" => "sync",

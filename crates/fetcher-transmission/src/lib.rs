@@ -508,6 +508,25 @@ impl TransmissionClient {
         Ok(size)
     }
 
+    pub async fn apply_blocklist(&self, list: &fetcher_core::HostedBlocklist) -> anyhow::Result<i64> {
+        if !list.enabled {
+            self.set_session(json!({ "blocklist-enabled": false })).await?;
+            return Ok(0);
+        }
+        if list.url.is_empty() {
+            anyhow::bail!("Fill in the address where fetchers can reach Conduit, so this one can download the list.");
+        }
+        self.set_session(json!({ "blocklist-url": list.url })).await?;
+        // Transmission downloads and reads the whole list before it answers.
+        let res = self
+            .send_rpc_with_timeout("blocklist-update", None, Some(Duration::from_secs(180)))
+            .await
+            .map_err(|e| anyhow::anyhow!("It couldn't load the list from Conduit's address: {e}"))?;
+        // Switched on only once the list is in, so a failure leaves things as they were.
+        self.set_session(json!({ "blocklist-enabled": true })).await?;
+        Ok(["blocklist-size", "blocklistSize", "blocklist_size"].iter().find_map(|k| res.get(*k)?.as_i64()).unwrap_or(0))
+    }
+
     pub async fn get_free_space(&self, path: &str) -> anyhow::Result<i64> {
         let args = json!({ "path": path });
         let res = self.send_rpc("free-space", Some(args)).await?;
@@ -642,6 +661,10 @@ impl TorrentClientTrait for TransmissionAdapter {
 
     async fn set_turtle_mode(&self, enabled: bool) -> anyhow::Result<()> {
         self.inner.set_turtle_mode(enabled).await
+    }
+
+    async fn apply_blocklist(&self, list: &fetcher_core::HostedBlocklist) -> anyhow::Result<i64> {
+        self.inner.apply_blocklist(list).await
     }
 
     async fn update_blocklist(&self) -> anyhow::Result<i64> {

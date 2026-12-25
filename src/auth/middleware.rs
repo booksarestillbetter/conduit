@@ -23,6 +23,8 @@ pub struct AuthContext {
     pub role: String,
     pub scopes: Vec<String>,
     pub is_api_token: bool,
+    /// The sign-in behind this request; none for API tokens and Basic auth.
+    pub session: Option<super::Claims>,
 }
 
 pub fn scopes_for_role(role: &str) -> Vec<String> {
@@ -256,6 +258,26 @@ impl FromRef<AppState> for crate::ip_asn::IpAsnCache {
     }
 }
 
+/// Where this request came from, for the "last used" of a paired device.
+fn seen(parts: &Parts) -> crate::db::devices::Seen {
+    crate::db::devices::Seen {
+        ip: extract_client_ip(parts),
+        app_version: parts.headers.get("x-conduit-app").and_then(|v| v.to_str().ok()).map(str::to_string),
+    }
+}
+
+fn session_context(user: crate::db::UserRecord, claims: super::Claims) -> AuthContext {
+    AuthContext {
+        user_id: user.id,
+        username: user.username,
+        is_admin: user.is_admin,
+        scopes: scopes_for_role(&user.role),
+        role: user.role,
+        is_api_token: false,
+        session: Some(claims),
+    }
+}
+
 impl<S> FromRequestParts<S> for RequireAuth
 where
     S: Send + Sync,
@@ -275,17 +297,8 @@ where
                 
                 // Try JWT first
                 if let Ok(claims) = verify_jwt(token, &config.system.jwt_secret) {
-                    if let Ok(Some(user_rec)) = db.get_user_by_id_async(&claims.sub).await {
-                        if claims.token_version == user_rec.token_version {
-                            return Ok(RequireAuth(AuthContext {
-                                user_id: claims.sub,
-                                username: user_rec.username.clone(),
-                                is_admin: user_rec.is_admin,
-                                scopes: scopes_for_role(&user_rec.role),
-                                role: user_rec.role,
-                                is_api_token: false,
-                            }));
-                        }
+                    if let Ok(Some(user_rec)) = db.session_user_async(&claims, seen(parts)).await {
+                        return Ok(RequireAuth(session_context(user_rec, claims)));
                     }
                 }
 
@@ -300,6 +313,7 @@ where
                         role: if tok_is_admin { "admin".to_string() } else { "token".to_string() },
                         scopes: tok_rec.scopes,
                         is_api_token: true,
+                        session: None,
                     }));
                 }
             } else if let Some(basic_b64) = auth_header.strip_prefix("Basic ") {
@@ -349,6 +363,7 @@ where
                                             scopes: scopes_for_role(&user_rec.role),
                                             role: user_rec.role,
                                             is_api_token: false,
+                                            session: None,
                                         }));
                                     }
                                 }
@@ -376,6 +391,7 @@ where
                     role: if tok_is_admin { "admin".to_string() } else { "token".to_string() },
                     scopes: tok_rec.scopes,
                     is_api_token: true,
+                    session: None,
                 }));
             }
         }
@@ -394,17 +410,8 @@ where
                 let cookie = cookie.trim();
                 if let Some(token) = cookie.strip_prefix("conduit_session=") {
                     if let Ok(claims) = verify_jwt(token, &config.system.jwt_secret) {
-                        if let Ok(Some(user_rec)) = db.get_user_by_id_async(&claims.sub).await {
-                            if claims.token_version == user_rec.token_version {
-                                return Ok(RequireAuth(AuthContext {
-                                    user_id: claims.sub,
-                                    username: user_rec.username.clone(),
-                                    is_admin: user_rec.is_admin,
-                                    scopes: scopes_for_role(&user_rec.role),
-                                    role: user_rec.role,
-                                    is_api_token: false,
-                                }));
-                            }
+                        if let Ok(Some(user_rec)) = db.session_user_async(&claims, seen(parts)).await {
+                            return Ok(RequireAuth(session_context(user_rec, claims)));
                         }
                     }
                 }
@@ -533,6 +540,7 @@ mod tests {
             role: "admin".into(),
             scopes: scopes_for_role("admin"),
             is_api_token: false,
+            session: None,
         };
         assert!(admin.has_any_scope(&["torrents:write"]));
         assert!(admin.has_any_scope(&["sync:write"]));
@@ -544,6 +552,7 @@ mod tests {
             role: "viewer".into(),
             scopes: scopes_for_role("viewer"),
             is_api_token: false,
+            session: None,
         };
         assert!(viewer.has_any_scope(&["torrents:read", "system:read"]));
         assert!(!viewer.has_any_scope(&["torrents:write"]));
@@ -556,6 +565,7 @@ mod tests {
             role: "requester".into(),
             scopes: scopes_for_role("requester"),
             is_api_token: false,
+            session: None,
         };
         assert!(requester.has_any_scope(&["arr:write"]));
         assert!(!requester.has_any_scope(&["torrents:write"]));
@@ -567,6 +577,7 @@ mod tests {
             role: "operator".into(),
             scopes: scopes_for_role("operator"),
             is_api_token: false,
+            session: None,
         };
         assert!(operator.has_any_scope(&["torrents:write"]));
         assert!(operator.has_any_scope(&["sync:write"]));

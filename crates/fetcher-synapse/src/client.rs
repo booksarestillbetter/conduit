@@ -453,6 +453,12 @@ impl SynapseClient {
         Ok(self.inner.clone().reload_ip_filter(req).await?.into_inner().rules)
     }
 
+    /// Replaces the blocklist pushed earlier (empty: removes it); returns the active rule count.
+    pub async fn set_ip_filter(&self, v4_ranges: Vec<u8>, v6_ranges: Vec<u8>) -> Result<u32> {
+        let req = self.request(SetIpFilterRequest { v4_ranges, v6_ranges });
+        Ok(self.inner.clone().set_ip_filter(req).await?.into_inner().rules)
+    }
+
     /// Toggles super-seeding mode on the given torrents.
     pub async fn set_super_seeding(&self, hashes: &[String], enabled: bool) -> Result<CommandResponse> {
         let req = self.request(SuperSeedingRequest {

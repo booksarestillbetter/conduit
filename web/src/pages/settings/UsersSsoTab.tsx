@@ -1,4 +1,5 @@
-import { Trash2, Users } from 'lucide-react';
+import { Smartphone, Trash2, Users } from 'lucide-react';
+import { PairedDevices } from '../../components/PairedDevices';
 import { listUsers, createUserAccount, updateUserRole, deleteUserAccount } from '../../services/api';
 import { notify } from '../../context/ToastContext';
 import type { AppConfig } from '../../types';
@@ -131,6 +132,17 @@ export default function UsersSsoTab({ s, config }: { s: SettingsState; config: A
               </div>
             ))}
           </div>
+        </div>
+
+        <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-4">
+          <h2 className="text-base font-bold text-slate-200 flex items-center space-x-2">
+            <Smartphone className="h-5 w-5 text-brand-400" />
+            <span>Paired devices</span>
+          </h2>
+          <p className="text-xs text-slate-400">
+            Every phone and tablet signed in with the mobile app, for all users. Revoke one that was lost. To pair your own, click your username at the top right, then <strong className="text-slate-200">Mobile App</strong>.
+          </p>
+          <PairedDevices all />
         </div>
 
         <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-4">

@@ -74,6 +74,9 @@ pub struct AppConfig {
     pub quality_watch: QualityWatchConfig,
     #[serde(default)]
     pub weekly_summary: WeeklySummaryConfig,
+    /// Blocklists merged into one for every fetcher.
+    #[serde(default)]
+    pub blocklists: BlocklistsConfig,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
@@ -395,6 +398,38 @@ impl Default for WeeklySummaryConfig {
     fn default() -> Self {
         Self { enabled: true, weekday: 0, hour: 9 }
     }
+}
+
+/// Lists of addresses fetchers shouldn't talk to, merged into one that Conduit hosts.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
+#[serde(default)]
+pub struct BlocklistsConfig {
+    pub enabled: bool,
+    pub sources: Vec<BlocklistSource>,
+    /// Your own entries, one per line, in any format a list can have.
+    pub blocked: String,
+    /// Never blocked, whatever the lists say. One per line.
+    pub allowed: String,
+    pub refresh_hours: u32,
+    /// Where fetchers reach Conduit, to download the list (`http://192.168.1.10:4242`).
+    pub conduit_url: String,
+    /// Fetchers that shouldn't get it. New fetchers get it by themselves.
+    pub skip_nodes: Vec<String>,
+}
+
+impl Default for BlocklistsConfig {
+    fn default() -> Self {
+        Self { enabled: false, sources: Vec::new(), blocked: String::new(), allowed: String::new(), refresh_hours: 24, conduit_url: String::new(), skip_nodes: Vec::new() }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema, PartialEq)]
+#[serde(default)]
+pub struct BlocklistSource {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub enabled: bool,
 }
 
 /// Torrents that don't come from an Arr app.
@@ -1494,6 +1529,24 @@ impl AppConfig {
         }
         if self.weekly_summary.weekday > 6 || self.weekly_summary.hour > 23 {
             problems.push("Weekly summary: pick a day of the week and an hour from 0 to 23.".into());
+        }
+        let b = &self.blocklists;
+        if !(1..=720).contains(&b.refresh_hours) {
+            problems.push("Blocklists: update them every 1 to 720 hours (30 days).".into());
+        }
+        let web = |u: &str| reqwest::Url::parse(u.trim()).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some());
+        for s in &b.sources {
+            if !web(&s.url) {
+                problems.push(format!("Blocklists: the address of \"{}\" must start with http:// or https://.", s.name));
+            }
+        }
+        let mut ids: Vec<&str> = b.sources.iter().map(|s| s.id.as_str()).collect();
+        ids.sort_unstable();
+        if ids.windows(2).any(|w| w[0] == w[1]) || ids.iter().any(|i| i.is_empty() || matches!(*i, "own" | "allowed")) {
+            problems.push("Blocklists: every list needs its own id.".into());
+        }
+        if !b.conduit_url.trim().is_empty() && !web(&b.conduit_url) {
+            problems.push("Blocklists: the address where fetchers reach Conduit must start with http:// or https://.".into());
         }
         let secret = self.system.jwt_secret.trim();
         if secret.is_empty() || secret == SECRET_MASK {

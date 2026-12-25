@@ -1,7 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'package:http/http.dart' as http;
+import '../app_version.dart';
+import '../this_device.dart';
 import '../storage/session_manager.dart';
 import 'cert_pins.dart';
 import '../models/torrent.dart';
@@ -94,6 +95,7 @@ class ApiClient {
     final headers = {
       'Content-Type': 'application/json',
       'Accept': 'application/json',
+      'X-Conduit-App': appVersion,
     };
     if (requireAuth) {
       final token = await SessionManager.getAuthToken();
@@ -115,13 +117,17 @@ class ApiClient {
     if (baseUrl.endsWith('/')) baseUrl = baseUrl.substring(0, baseUrl.length - 1);
 
     final uri = Uri.parse('$baseUrl/api/auth/mobile/pair');
+    final device = await ThisDevice.load();
     try {
       final response = await _http.post(
         uri,
         headers: {'Content-Type': 'application/json'},
         body: jsonEncode({
           'pair_code': pairCode,
-          'device_name': deviceName ?? (Platform.isIOS ? 'Conduit iOS' : 'Conduit Android'),
+          'device_name': deviceName ?? device.name,
+          'device_id': device.id,
+          'platform': device.platform,
+          'app_version': appVersion,
         }),
       ).timeout(_timeout, onTimeout: () {
         throw TimeoutException('Connection timed out connecting to $baseUrl. Verify server address and network connectivity.');
@@ -173,6 +179,7 @@ class ApiClient {
     if (baseUrl.endsWith('/')) baseUrl = baseUrl.substring(0, baseUrl.length - 1);
 
     final uri = Uri.parse('$baseUrl/api/auth/login');
+    final device = await ThisDevice.load();
     final response = await _http.post(
       uri,
       headers: {'Content-Type': 'application/json'},
@@ -180,6 +187,7 @@ class ApiClient {
         'username': username,
         'password': password,
         if (totpCode != null && totpCode.isNotEmpty) 'totp_code': totpCode,
+        'device': {'name': device.name, 'id': device.id, 'platform': device.platform, 'app_version': appVersion},
       }),
     ).timeout(_timeout);
 
@@ -200,6 +208,16 @@ class ApiClient {
       final error = jsonDecode(response.body);
       throw Exception(error['error'] ?? error['message'] ?? 'Login failed (${response.statusCode})');
     }
+  }
+
+  /// Takes this device off the server's list, so its sign-in stops working there too. Signing out
+  /// here goes ahead even when the server can't be reached.
+  static Future<void> signOutOnServer() async {
+    try {
+      final baseUrl = await SessionManager.getServerUrl();
+      if (baseUrl == null) return;
+      await _http.post(Uri.parse('$baseUrl/api/auth/logout'), headers: await _getHeaders()).timeout(const Duration(seconds: 4));
+    } catch (_) {}
   }
 
   static Future<List<Torrent>> getTorrents({String? node, String? zone}) async {

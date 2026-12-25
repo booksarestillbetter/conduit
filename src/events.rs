@@ -28,6 +28,8 @@ pub const TOPIC_ARR_STATS: &str = "arr_stats";
 pub const TOPIC_PLATFORM_HEALTH: &str = "platform_health";
 /// The bell's list changed; pages fetch it again.
 pub const TOPIC_NOTICES: &str = "notices";
+/// Someone was signed out: live connections check whether they may stay. Never sent to clients.
+pub const TOPIC_SESSIONS: &str = "sessions";
 /// Live alerts pushed by nodes whose daemon streams them (Synapse): torrent finished, peer
 /// banned, tracker announced, ... Payload is a `fetcher_core::NodeAlert`. Subscribe-gated like
 /// every topic except telemetry.

@@ -166,6 +166,23 @@ pub fn client_builder() -> reqwest::ClientBuilder {
         .timeout(std::time::Duration::from_secs(15))
 }
 
+/// For downloading public files such as blocklists. Nothing secret is sent along, so unlike the
+/// others it follows redirects to other hosts, which download sites depend on.
+pub fn download_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        client_builder()
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                let ip = attempt.url().host_str().and_then(|h| h.trim_matches(['[', ']']).parse::<IpAddr>().ok());
+                if attempt.previous().len() >= 8 || ip.is_some_and(is_never_allowed) { attempt.stop() } else { attempt.follow() }
+            }))
+            .timeout(std::time::Duration::from_secs(180))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap_or_default()
+    })
+}
+
 /// Client for poster images: private addresses only for configured Arr/Plex host names.
 pub fn poster_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();

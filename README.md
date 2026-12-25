@@ -95,6 +95,12 @@ once, and a message that can't be delivered is tried again for about 15 minutes.
   (where the daemon supports it). Move a torrent from
   one fetcher to another. Turtle mode for every fetcher at once.
 
+### 🛡️ One blocklist for every fetcher
+- **Combine as many lists as you like:** give Conduit their addresses, or pick a well-known one. It merges them without
+  duplicates, keeps them up to date and hosts the result.
+- **Every fetcher gets it**, each in the way it supports: Transmission, Synapse 2.4+, Deluge and qBittorrent 5.3+.
+- **Search it** to see whether an address is blocked and which list says so. Add your own entries, and ones that must never be blocked.
+
 ### 📺 Libraries, zones and copies
 - **Zones** run separate stacks side by side, such as a regular library and a 4K one, each with its own Sonarr,
   Radarr, Lidarr, Plex servers and fetchers. Everything (webhooks, matching, searches, rescans) stays within its zone.
@@ -128,6 +134,7 @@ and talks only to Conduit, so your phone never needs to reach the apps behind it
 - **A bandwidth graph you can touch:** drag to read any moment and its busiest torrents, pinch to zoom, or follow it live.
 - **Made for tablets too:** a sidebar with live speeds and every fetcher, and lists with their details side by side.
 - **App lock** with your fingerprint or face, a PIN, or both.
+- **Paired devices:** see every phone and tablet that's signed in, and revoke a lost one right away.
 
 <p align="center">
   <img src="docs/screenshots/mobile-health.png" height="420" alt="The mobile app's Health screen, with torrent counts and the bandwidth graph">
@@ -354,7 +361,7 @@ over the WebSocket at **`/api/ws`** (ticket sign-in; see Swagger). Webhook paylo
 | **Auth** | `GET` | `/api/auth/setup-status` | Check if initial setup is needed |
 | | `POST` | `/api/auth/setup` | Create the first admin account (first launch only) |
 | | `POST` | `/api/auth/login` | User login (with optional 2FA code) |
-| | `POST` | `/api/auth/logout` | Invalidate session |
+| | `POST` | `/api/auth/logout` | Sign out this browser or device |
 | | `GET` | `/api/auth/me` | Current authenticated user profile |
 | | `POST` | `/api/auth/profile` | Update username |
 | | `POST` | `/api/auth/change-password` | Update password |
@@ -367,6 +374,12 @@ over the WebSocket at **`/api/ws`** (ticket sign-in; see Swagger). Webhook paylo
 | | `DELETE` | `/api/auth/tokens/{id}` | Revoke API token |
 | | `POST` | `/api/auth/ws-ticket` | Issue a single-use WebSocket auth ticket |
 | | `POST` | `/api/auth/mobile/pair-token` / `/pair` | Mobile app QR pairing |
+| | `GET` | `/api/auth/devices` | Your paired phones and tablets (`all=true`: everyone's, admins) |
+| | `PUT`/`DELETE` | `/api/auth/devices/{id}` | Rename one, or revoke it |
+| **Blocklists** | `GET` | `/api/blocklists` | The combined list, each source and which fetchers use it (admins) |
+| | `POST` | `/api/blocklists/refresh` | Download, merge and hand out the lists now |
+| | `GET` | `/api/blocklists/search?q=` | Which lists have an address, range, host name or word |
+| | `GET` | `/api/blocklist/{key}/all.p2p` | The combined list for fetchers (`ipv4.p2p`: without IPv6). The key stands in for a sign-in |
 | **Torrents** | `GET` | `/api/torrents` | List unified torrents across all nodes |
 | | `POST` | `/api/torrents` | Add torrent (magnet, URL, file payload) |
 | | `GET` | `/api/torrents/stats` | Global cluster aggregate stats & speed |

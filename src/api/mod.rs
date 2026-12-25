@@ -3,6 +3,7 @@ pub mod arr_callback_routes;
 pub mod fetcher_setup_routes;
 pub mod arr_routes;
 pub mod auth_routes;
+pub mod blocklist_routes;
 pub mod integration_routes;
 pub mod metrics_routes;
 pub mod node_routes;
@@ -54,6 +55,8 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/api/auth/ws-ticket", post(auth_routes::issue_ws_ticket))
         .route("/api/auth/mobile/pair-token", post(auth_routes::create_mobile_pair_token))
         .route("/api/auth/mobile/pair", post(auth_routes::redeem_mobile_pair))
+        .route("/api/auth/devices", get(auth_routes::list_devices))
+        .route("/api/auth/devices/{id}", put(auth_routes::rename_device).delete(auth_routes::revoke_device))
         .route("/api/auth/oidc/config", get(auth_routes::get_oidc_config))
         .route("/api/auth/oidc/login", get(auth_routes::oidc_login))
         .route("/api/auth/oidc/callback", get(auth_routes::oidc_callback))
@@ -199,6 +202,12 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/api/fetchers/{node}/setup", get(fetcher_setup_routes::get_setup_status))
         .route("/api/fetchers/{node}/hook", post(fetcher_setup_routes::set_hook))
         .route("/api/fetchers/{node}/queue-folders", post(fetcher_setup_routes::set_queue_folders))
+
+        // Blocklists
+        .route("/api/blocklists", get(blocklist_routes::get_blocklists))
+        .route("/api/blocklists/refresh", post(blocklist_routes::refresh_blocklists))
+        .route("/api/blocklists/search", get(blocklist_routes::search_blocklists))
+        .route("/api/blocklist/{key}/{file}", get(blocklist_routes::hosted_blocklist))
 
         // Events & Health
         .route("/api/events", get(sync_routes::get_events))

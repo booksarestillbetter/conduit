@@ -27,6 +27,7 @@ import {
   fetchMe,
   createMobilePairToken,
 } from '../services/api';
+import { PairedDevices } from './PairedDevices';
 import { useEscape } from '../hooks/useEscape';
 
 interface ProfileModalProps {
@@ -357,7 +358,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
             }`}
           >
             <QrCode className="h-4 w-4" />
-            <span>📱 Pair Mobile App</span>
+            <span>📱 Mobile App</span>
           </button>
         </div>
 
@@ -784,6 +785,16 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                   </button>
                 </div>
               )}
+
+              <div className="space-y-3">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-100">Paired devices</h3>
+                  <p className="text-xs text-slate-400">
+                    Phones and tablets signed in to your account. Revoking one signs it out right away; it has to be paired again to get back in. Changing your password signs out all of them.
+                  </p>
+                </div>
+                <PairedDevices />
+              </div>
             </div>
           )}
         </div>

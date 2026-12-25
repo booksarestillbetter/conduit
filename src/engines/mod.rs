@@ -79,6 +79,14 @@ pub fn start_all_engines(
         });
     }
 
+    // Blocklists: download, merge, host and hand to the fetchers
+    {
+        let (config_mgr, pool, db, registry) = (config_mgr.clone(), pool.clone(), db.clone(), registry.clone());
+        spawn_supervised("blocklists", registry.clone(), shutdown_rx.clone(), move || {
+            crate::blocklists::run_loop(config_mgr.clone(), pool.clone(), db.clone(), TaskHandle::new(registry.clone(), "blocklists"))
+        });
+    }
+
     // 2. Space Manager & Auto-Purge
     {
         let (config_mgr, pool, db, registry) = (config_mgr.clone(), pool.clone(), db.clone(), registry.clone());

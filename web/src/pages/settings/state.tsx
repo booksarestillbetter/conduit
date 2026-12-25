@@ -20,7 +20,7 @@ export const DEFAULT_TRACKER_CB_CONFIG: TrackerCircuitBreakerConfig = {
   recovery_success_threshold: 5,
 };
 
-export type SettingsTab = 'nodes' | 'arr' | 'zones' | 'sync' | 'plex_trakt' | 'notify' | 'rules' | 'system' | 'tokens' | 'users_sso' | 'backup';
+export type SettingsTab = 'nodes' | 'arr' | 'zones' | 'sync' | 'plex_trakt' | 'notify' | 'rules' | 'blocklists' | 'system' | 'tokens' | 'users_sso' | 'backup';
 
 /** Shows one tab with Back / Skip / Save & continue instead of the full page (the setup guide). */
 export interface SettingsGuide {

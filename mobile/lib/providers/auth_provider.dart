@@ -133,6 +133,7 @@ class AuthProvider extends ChangeNotifier {
   }
 
   Future<void> logout() async {
+    if (_status == AuthStatus.authenticated) await ApiClient.signOutOnServer();
     await SessionManager.clearSession();
     _status = AuthStatus.unauthenticated;
     _setupCompleted = false;

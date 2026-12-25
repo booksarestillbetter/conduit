@@ -6,9 +6,10 @@ use crate::auth::{
 };
 use serde_json::Value;
 use crate::config::{ConfigManager, FetcherNodeConfig};
+use crate::db::devices::{clean_text, NewDevice, PairedDevice};
 use crate::db::{ApiTokenRecord, Database, UserRecord};
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
@@ -62,6 +63,9 @@ pub struct LoginRequest {
     pub password: String,
     /// Optional 6-digit TOTP two-factor authentication code
     pub totp_code: Option<String>,
+    /// Sent by the mobile app: the session belongs to this device, which can be signed out by itself
+    #[serde(default)]
+    pub device: Option<crate::auth::LoginDevice>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -274,6 +278,12 @@ pub async fn login(
 
     rate_limiter.record_login_success(&client_ip, &payload.username);
 
+    if let Some(d) = payload.device {
+        let new = NewDevice { name: d.name, install_id: d.id, platform: d.platform, app_version: d.app_version, ip: Some(client_ip) };
+        let token = start_device_session(&db, &config_mgr, &user, new).await?;
+        return Ok((HeaderMap::new(), Json(json!({ "token": token, "user": user, "requires_2fa": false }))));
+    }
+
     let config = config_mgr.get().await;
     let token = create_jwt(&user.id, &user.username, user.is_admin, user.token_version, &config.system.jwt_secret, 30)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
@@ -298,7 +308,7 @@ pub async fn login(
     path = "/api/auth/logout",
     tag = "Auth",
     summary = "User logout",
-    description = "Clears the active session cookie and revokes active token version.",
+    description = "Signs out this browser or device only. Changing the password signs out all of them.",
     responses(
         (status = 200, description = "Session terminated successfully")
     )
@@ -309,7 +319,9 @@ pub async fn logout(
     headers_in: HeaderMap,
 ) -> impl IntoResponse {
     if let Some(a) = auth.0 {
-        let _ = db.increment_user_token_version(&a.user_id);
+        if let Some(session) = &a.session {
+            let _ = db.end_session(session);
+        }
     }
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -343,24 +355,14 @@ pub struct WsTicketResponse {
 pub async fn issue_ws_ticket(
     auth: crate::auth::RequireRead,
     State(tickets): State<WsTicketStore>,
-    State(db): State<Database>,
 ) -> Result<Json<WsTicketResponse>, StatusCode> {
     let ctx = auth.0;
-    let token_version = if ctx.is_api_token {
-        0
-    } else {
-        db.get_user_by_id_async(&ctx.user_id)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .ok_or(StatusCode::UNAUTHORIZED)?
-            .token_version
-    };
     Ok(Json(WsTicketResponse {
         ticket: tickets.issue(crate::auth::WsGrant {
             user_id: ctx.user_id,
             is_api_token: ctx.is_api_token,
             is_admin: ctx.is_admin,
-            token_version,
+            session: ctx.session,
         }),
     }))
 }
@@ -754,20 +756,14 @@ pub async fn redeem_mobile_pair(
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "Database error"}))))?
         .ok_or_else(|| (StatusCode::UNAUTHORIZED, Json(json!({"error": "User not found"}))))?;
 
-    let config = state.config.get().await;
-    // Issue a 90-day mobile session JWT
-    let token = crate::auth::create_jwt(
-        &user.id,
-        &user.username,
-        user.is_admin,
-        user.token_version,
-        &config.system.jwt_secret,
-        90,
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
-
-    let device_info = payload.device_name.as_deref().unwrap_or("Mobile App");
-    let msg = format!("📱 Mobile device '{}' successfully paired for user '{}'", device_info, user.username);
-    let _ = state.db.log_event("auth", "info", &msg, None);
+    let new = NewDevice {
+        name: payload.device_name.unwrap_or_default(),
+        install_id: payload.device_id,
+        platform: payload.platform,
+        app_version: payload.app_version,
+        ip: Some(client_ip),
+    };
+    let token = start_device_session(&state.db, &state.config, &user, new).await?;
 
     Ok(Json(crate::auth::MobilePairResponse {
         token,
@@ -775,6 +771,108 @@ pub async fn redeem_mobile_pair(
         server_version: env!("CARGO_PKG_VERSION").to_string(),
         ws_endpoint: "/api/ws".to_string(),
     }))
+}
+
+/// How long a paired device stays signed in.
+const DEVICE_DAYS: i64 = 90;
+
+/// Puts a device on the list, signs it in, and says so in the bell, the System Log and chat, so a
+/// device nobody expected doesn't go unnoticed.
+async fn start_device_session(db: &Database, config: &ConfigManager, user: &UserRecord, new: NewDevice) -> Result<String, (StatusCode, Json<Value>)> {
+    let fail = |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()})));
+    let device = db.device_add(user, &new, DEVICE_DAYS).map_err(fail)?;
+    let cfg = config.get().await;
+    let token = crate::auth::create_device_jwt(&user.id, &user.username, user.is_admin, user.token_version, &cfg.system.jwt_secret, DEVICE_DAYS, &device.id).map_err(fail)?;
+
+    let title = format!("{} was paired with Conduit", device.name);
+    let from = device.last_ip.as_deref().map(|ip| format!(" from {ip}")).unwrap_or_default();
+    let message = format!("It's signed in as {}{from}. If that wasn't you, revoke it under your username → Mobile App and change your password.", user.username);
+    let _ = db.log_event("auth", "info", &format!("Mobile device '{}' paired for user '{}'{from}", device.name, user.username), None);
+    db.notice_info(&title, &message, None);
+    let notifications = cfg.notifications.clone();
+    tokio::spawn(async move {
+        crate::notify::NotificationManager::dispatch(&notifications, "security.device_paired", None, &title, &message, Some("#38BDF8")).await;
+    });
+    Ok(token)
+}
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+pub struct DevicesQuery {
+    /// Every user's devices (admins only) instead of your own.
+    #[serde(default)]
+    pub all: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DeviceEntry {
+    #[serde(flatten)]
+    pub device: PairedDevice,
+    /// The device this request came from.
+    pub current: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct RenameDeviceRequest {
+    pub name: String,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/auth/devices",
+    tag = "Auth",
+    summary = "List paired devices",
+    description = "Phones and tablets signed in with the mobile app: yours, or everyone's with `all=true` as an admin.",
+    params(DevicesQuery),
+    responses((status = 200, description = "Paired devices, most recently used first", body = [DeviceEntry]))
+)]
+pub async fn list_devices(auth: RequireAuth, State(db): State<Database>, Query(q): Query<DevicesQuery>) -> Result<Json<Vec<DeviceEntry>>, StatusCode> {
+    if q.all && !auth.0.is_admin {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let own = auth.0.session.as_ref().and_then(|s| s.device.clone());
+    let devices = db.devices((!q.all).then_some(auth.0.user_id.as_str())).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(devices.into_iter().map(|device| DeviceEntry { current: own.as_deref() == Some(device.id.as_str()), device }).collect()))
+}
+
+/// A device the caller may change: their own, or anyone's for an admin. Someone else's looks the
+/// same as one that doesn't exist.
+fn changeable_device(auth: &crate::auth::AuthContext, db: &Database, id: &str) -> Result<PairedDevice, (StatusCode, Json<Value>)> {
+    db.device_get(id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?
+        .filter(|d| auth.is_admin || d.user_id == auth.user_id)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "That device isn't paired any more"}))))
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/auth/devices/{id}",
+    tag = "Auth",
+    summary = "Rename a paired device",
+    params(("id" = String, Path, description = "Device id")),
+    request_body = RenameDeviceRequest,
+    responses((status = 200, description = "Renamed"), (status = 400, description = "Empty name"), (status = 404, description = "Not paired, or not yours"))
+)]
+pub async fn rename_device(auth: RequireAuth, State(db): State<Database>, Path(id): Path<String>, Json(req): Json<RenameDeviceRequest>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let device = changeable_device(&auth.0, &db, &id)?;
+    let name = clean_text(&req.name, 60).ok_or((StatusCode::BAD_REQUEST, Json(json!({"error": "Give the device a name"}))))?;
+    db.device_rename(&device.id, &name).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+    Ok(Json(json!({"success": true, "name": name})))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/auth/devices/{id}",
+    tag = "Auth",
+    summary = "Revoke a paired device",
+    description = "Signs the device out right away, live updates included. It has to be paired again to get back in.",
+    params(("id" = String, Path, description = "Device id")),
+    responses((status = 200, description = "Revoked"), (status = 404, description = "Not paired, or not yours"))
+)]
+pub async fn revoke_device(auth: RequireAuth, State(db): State<Database>, Path(id): Path<String>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let device = changeable_device(&auth.0, &db, &id)?;
+    db.device_remove(&device.id).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+    let _ = db.log_event("auth", "info", &format!("{} revoked the mobile device '{}' of user '{}'", auth.0.username, device.name, device.username), None);
+    Ok(Json(json!({"success": true})))
 }
 
 #[derive(Debug, Serialize)]

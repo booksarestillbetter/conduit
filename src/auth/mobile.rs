@@ -83,7 +83,22 @@ pub struct CreatePairTokenResponse {
 pub struct MobilePairRequest {
     pub pair_code: String,
     pub device_name: Option<String>,
+    /// Made up by the app when it's installed; pairing the same one again replaces its entry.
     pub device_id: Option<String>,
+    /// `android` or `ios`.
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub app_version: Option<String>,
+}
+
+/// Sent by the mobile app when signing in with a password, so it's listed as a device too.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct LoginDevice {
+    pub name: String,
+    pub id: Option<String>,
+    pub platform: Option<String>,
+    pub app_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

@@ -751,6 +751,8 @@ async fn every_route_requires_credentials_unless_it_is_public_on_purpose() {
         // Redeems a single-use, three-minute pairing code shown as a QR code by a signed-in user.
         "/api/auth/mobile/pair",
         // OIDC/SSO discovery status, login redirect, and IdP callback (must be accessible pre-login).
+        // Fetchers download it and can't sign in; the key in the address stands in for that.
+        "/api/blocklist/{key}/{file}",
         "/api/auth/oidc/config",
         "/api/auth/oidc/login",
         "/api/auth/oidc/callback",
@@ -1175,4 +1177,75 @@ async fn fetcher_hook_install_and_self_check() {
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     let resp = send_request(&ctx.router, Method::POST, "/api/fetchers/no-such-node/hook", Some(&ctx.admin_token), Some(json!({"enabled": true}))).await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn paired_devices_are_listed_and_revoked_one_by_one() {
+    let ctx = setup_test_context().await;
+    let r = &ctx.router;
+    let pair = async |name: &str, install: &str| -> String {
+        let code = response_json(send_request(r, Method::POST, "/api/auth/mobile/pair-token", Some(&ctx.admin_token), None).await).await;
+        let body = json!({"pair_code": code["pair_code"], "device_name": name, "device_id": install, "platform": "android", "app_version": "1.5.0"});
+        response_json(send_request(r, Method::POST, "/api/auth/mobile/pair", None, Some(body)).await).await["token"].as_str().unwrap().to_string()
+    };
+    let phone = pair("Pawphone", "one").await;
+    let tablet = pair("Barktab", "two").await;
+    let list = response_json(send_request(r, Method::GET, "/api/auth/devices", Some(&phone), None).await).await;
+    let find = |name: &str| list.as_array().unwrap().iter().find(|d| d["name"] == name).unwrap().clone();
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert_eq!((&find("Pawphone")["current"], &find("Barktab")["current"]), (&json!(true), &json!(false)));
+    assert!(ctx.db.notices_history(5).unwrap().iter().any(|n| n.title.contains("Barktab")), "a new device is mentioned in the bell");
+
+    // Someone who isn't an admin sees and changes only their own.
+    let v = ctx.db.create_user_with_role("spot", "x", "viewer").unwrap();
+    let viewer = create_jwt(&v.id, &v.username, false, v.token_version, &ctx.jwt_secret, 7).unwrap();
+    let tablet_uri = format!("/api/auth/devices/{}", find("Barktab")["id"].as_str().unwrap());
+    assert_eq!(response_json(send_request(r, Method::GET, "/api/auth/devices", Some(&viewer), None).await).await, json!([]));
+    assert_eq!(send_request(r, Method::GET, "/api/auth/devices?all=true", Some(&viewer), None).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(send_request(r, Method::DELETE, &tablet_uri, Some(&viewer), None).await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(send_request(r, Method::PUT, &tablet_uri, Some(&viewer), Some(json!({"name": "Mine"}))).await.status(), StatusCode::NOT_FOUND);
+
+    assert_eq!(send_request(r, Method::PUT, &tablet_uri, Some(&ctx.admin_token), Some(json!({"name": "Kennel wall"}))).await.status(), StatusCode::OK);
+    assert_eq!(send_request(r, Method::DELETE, &tablet_uri, Some(&ctx.admin_token), None).await.status(), StatusCode::OK);
+    assert_eq!(send_request(r, Method::GET, "/api/auth/me", Some(&tablet), None).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(send_request(r, Method::GET, "/api/auth/me", Some(&phone), None).await.status(), StatusCode::OK);
+
+    // Signing out in a browser leaves the phone alone; signing out on the phone removes it.
+    assert_eq!(send_request(r, Method::POST, "/api/auth/logout", Some(&ctx.admin_token), None).await.status(), StatusCode::OK);
+    assert_eq!(send_request(r, Method::GET, "/api/auth/me", Some(&ctx.admin_token), None).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(send_request(r, Method::GET, "/api/auth/me", Some(&phone), None).await.status(), StatusCode::OK);
+    send_request(r, Method::POST, "/api/auth/logout", Some(&phone), None).await;
+    assert_eq!(send_request(r, Method::GET, "/api/auth/me", Some(&phone), None).await.status(), StatusCode::UNAUTHORIZED);
+    assert!(ctx.db.devices(None).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn blocklists_are_for_admins_and_the_hosted_list_needs_its_key() {
+    let ctx = setup_test_context().await;
+    let r = &ctx.router;
+    let v = ctx.db.create_user_with_role("spot", "x", "operator").unwrap();
+    let operator = create_jwt(&v.id, &v.username, false, v.token_version, &ctx.jwt_secret, 7).unwrap();
+    for uri in ["/api/blocklists", "/api/blocklists/search?q=1.2.3.4"] {
+        assert_eq!(send_request(r, Method::GET, uri, Some(&operator), None).await.status(), StatusCode::FORBIDDEN);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = (*ctx.config_mgr.get().await).clone();
+    config.system.data_dir = dir.path().to_string_lossy().into_owned();
+    config.blocklists.conduit_url = "http://conduit.test:4242/".into();
+    ctx.config_mgr.update(config.clone()).await.unwrap();
+    assert_eq!(send_request(r, Method::POST, "/api/blocklists/refresh", Some(&ctx.admin_token), None).await.status(), StatusCode::CONFLICT);
+
+    let url = response_json(send_request(r, Method::GET, "/api/blocklists", Some(&ctx.admin_token), None).await).await["url"].as_str().unwrap().to_string();
+    let path = url.strip_prefix("http://conduit.test:4242").unwrap();
+    std::fs::create_dir_all(dir.path().join("blocklists")).unwrap();
+    std::fs::write(dir.path().join("blocklists/combined.p2p"), "conduit:1.2.3.4-1.2.3.4\n").unwrap();
+    assert_eq!(send_request(r, Method::GET, path, None, None).await.status(), StatusCode::NOT_FOUND, "not hosted while it's off");
+    config.blocklists.enabled = true;
+    ctx.config_mgr.update(config).await.unwrap();
+    let resp = send_request(r, Method::GET, path, None, None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(to_bytes(resp.into_body(), 1000).await.unwrap(), "conduit:1.2.3.4-1.2.3.4\n");
+    assert_eq!(send_request(r, Method::GET, "/api/blocklist/guess/all.p2p", None, None).await.status(), StatusCode::NOT_FOUND);
+    let found = response_json(send_request(r, Method::GET, "/api/blocklists/search?q=1.2.3.4", Some(&ctx.admin_token), None).await).await;
+    assert_eq!(found["addresses"][0]["blocked"], true);
 }

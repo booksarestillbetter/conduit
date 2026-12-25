@@ -26,8 +26,8 @@ pub struct WsGrant {
     pub user_id: String,
     pub is_api_token: bool,
     pub is_admin: bool,
-    /// The user's token version at issue time; a logout or password change bumps it.
-    pub token_version: i64,
+    /// The sign-in the ticket was issued to; the connection ends when it does.
+    pub session: Option<super::Claims>,
 }
 
 struct TicketInfo {

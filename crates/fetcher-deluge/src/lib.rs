@@ -496,6 +496,41 @@ impl TorrentClientTrait for DelugeClient {
         ))
     }
 
+    /// Deluge blocks through its own Blocklist plugin, which comes with it. The plugin reads only
+    /// IPv4, and stops at the first line it doesn't understand.
+    async fn apply_blocklist(&self, list: &fetcher_core::HostedBlocklist) -> anyhow::Result<i64> {
+        if !list.enabled {
+            self.send_rpc("core.disable_plugin", json!(["Blocklist"])).await?;
+            return Ok(0);
+        }
+        if list.url.is_empty() {
+            anyhow::bail!("Fill in the address where fetchers can reach Conduit, so this one can download the list.");
+        }
+        let on = self.send_rpc("core.get_enabled_plugins", json!([])).await?;
+        if !on.as_array().is_some_and(|p| p.iter().any(|n| n == "Blocklist")) {
+            self.send_rpc("core.enable_plugin", json!(["Blocklist"])).await?;
+        }
+        // Conduit asks for every update itself.
+        self.send_rpc("blocklist.set_config", json!([{ "url": list.url_v4, "check_after_days": 0, "load_on_start": true }])).await?;
+        // It answers when the import is done, which can take longer than a request may.
+        if let Err(e) = self.send_rpc("blocklist.check_import", json!([true])).await {
+            if !e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_timeout()) {
+                return Err(e);
+            }
+        }
+        for _ in 0..90 {
+            let status = self.send_rpc("blocklist.get_status", json!([])).await?;
+            if status["state"] == "Idle" {
+                return match status["num_blocked"].as_i64() {
+                    Some(n) if n > 0 => Ok(n),
+                    _ => Err(anyhow::anyhow!("Its Blocklist plugin couldn't load the list from Conduit's address. Deluge's log says why.")),
+                };
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        anyhow::bail!("Its Blocklist plugin was still loading the list after three minutes.")
+    }
+
     async fn update_blocklist(&self) -> anyhow::Result<i64> {
         Err(fetcher_core::unsupported(
             "Deluge has no built-in blocklist to update; use the Blocklist plugin's own settings",

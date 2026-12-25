@@ -62,10 +62,11 @@ impl ReadPool {
 /// Runs blocking database work without holding up the async runtime: on a multi-threaded Tokio
 /// runtime the worker hands its other tasks to the rest of the pool first (`block_in_place`),
 /// which does for every database call what `spawn_blocking` would, without changing callers.
+pub mod devices;
 mod dlclient;
 pub mod grab_watch;
 pub mod insights;
-mod notices;
+pub mod notices;
 pub use dlclient::DlItem;
 pub use grab_watch::{GrabWatch, WatchItem};
 pub use insights::PastGrab;
@@ -802,6 +803,7 @@ impl Database {
         // Versioned one-time data fixes. Each step runs once, inside a transaction, and moves
         // `PRAGMA user_version` forward. (The fixes in step 1 used to run on every start, which
         // put in-progress upgrade grabs back to "imported" after each restart.)
+        conn.execute_batch(devices::SCHEMA)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap_or(0);
         if version < 1 {
             let tx = conn.unchecked_transaction()?;
@@ -1344,23 +1346,27 @@ impl Database {
     }
 
     pub fn increment_user_token_version(&self, id: &str) -> anyhow::Result<()> {
-        self.with_write(|conn| {
+        self.with_write(|conn| -> anyhow::Result<()> {
             conn.execute(
                 "UPDATE users SET token_version = token_version + 1 WHERE id = ?1",
                 params![id],
             )?;
             Ok(())
-        })
+        })?;
+        self.sessions_changed();
+        Ok(())
     }
 
     pub fn update_user_password(&self, id: &str, password_hash: &str) -> anyhow::Result<()> {
-        self.with_write(|conn| {
+        self.with_write(|conn| -> anyhow::Result<()> {
             conn.execute(
                 "UPDATE users SET password_hash = ?1, token_version = token_version + 1 WHERE id = ?2",
                 params![password_hash, id],
             )?;
             Ok(())
-        })
+        })?;
+        self.sessions_changed();
+        Ok(())
     }
 
     pub fn update_user_profile(&self, id: &str, new_username: &str) -> anyhow::Result<()> {

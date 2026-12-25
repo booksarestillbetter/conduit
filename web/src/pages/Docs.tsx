@@ -616,9 +616,18 @@ export const Docs: React.FC = () => {
             </div>
 
             <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-3">
+              <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">Blocklists</h3>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                Settings → Blocklists merges any number of public blocklists into one, hosts it and gives it to your fetchers. Fill in an address where the fetchers can reach Conduit, because Transmission and Deluge download the list from there.
+                Conduit's list replaces Transmission's own blocklist address, and turns on Deluge's Blocklist plugin. qBittorrent needs 5.3 or newer and keeps the bans you added yourself; Synapse needs 2.4 or newer.
+                Fetchers block addresses, not names, so host names are looked up at each update; lists made for ad blockers aren't useful here. The search shows whether an address is blocked and by which list. Anything under <strong>Never block</strong> wins over every list.
+              </p>
+            </div>
+
+            <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-3">
               <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">The mobile app</h3>
               <p className="text-xs text-slate-400 leading-relaxed">
-                Pair a phone or tablet with the QR code in Settings. It has the bell, search with adding titles, torrents, the pipeline and a bandwidth graph you can drag and pinch. Wide screens get a sidebar and show lists and
+                Click your username at the top right, then <strong>Mobile App</strong>, and scan the QR code to pair a phone or tablet. The same place lists your paired devices, where you can rename one or revoke it, which signs it out right away. Admins see everyone's in Settings → Users. It has the bell, search with adding titles, torrents, the pipeline and a bandwidth graph you can drag and pinch. Wide screens get a sidebar and show lists and
                 details side by side. In its settings you can lock it with your fingerprint or face, a PIN, or both. The app only needs to reach Conduit, not the apps behind it.
               </p>
             </div>

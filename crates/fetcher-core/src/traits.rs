@@ -62,6 +62,10 @@ pub trait TorrentClientTrait: Send + Sync {
     async fn rename_path(&self, id: i64, path: &str, new_name: &str) -> anyhow::Result<serde_json::Value>;
     async fn set_turtle_mode(&self, enabled: bool) -> anyhow::Result<()>;
     async fn update_blocklist(&self) -> anyhow::Result<i64>;
+    /// Uses the blocklist Conduit hosts, or stops using it. Returns how many ranges are active.
+    async fn apply_blocklist(&self, _list: &crate::HostedBlocklist) -> anyhow::Result<i64> {
+        Err(crate::models::unsupported(format!("Conduit can't give {} a blocklist", self.client_type())))
+    }
     async fn get_free_space(&self, path: &str) -> anyhow::Result<i64>;
     /// Free space plus, where the daemon reports it, the drive's total size.
     async fn get_disk_space(&self, path: &str) -> anyhow::Result<crate::models::DiskSpace> {

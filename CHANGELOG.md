@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.41.0] - 2026-12-24
+
+### Added
+- **Blocklists for every fetcher** (Settings → Blocklists, off until you turn it on): add the addresses of as many lists as you like, or pick a well-known one. Conduit downloads them, merges them into one list without duplicates, hosts it, and gives it to Transmission, Synapse, Deluge and qBittorrent. It reads PeerGuardian (P2P), eMule (DAT), CIDR, plain addresses, hosts files and host names, as text, gzip or zip, and updates them every day or as often as you set.
+  - **Search** an address, range, host name or word to see whether it's blocked and which list says so.
+  - Add your own entries, and addresses that must never be blocked. Home network and Tailscale addresses never are.
+  - Leave out any fetcher, and see for each one whether it has the list. The page warns you when your lists cover so much of the internet that downloads may suffer.
+  - A list that can't be downloaded keeps its last copy, and the bell tells you after three failed tries.
+  - Transmission's own blocklist address is replaced by Conduit's. Deluge's Blocklist plugin is turned on. qBittorrent needs 5.3 or newer, and keeps the bans you added yourself. Synapse needs 2.4 or newer.
+- **Paired devices:** click your username, then **Mobile App**, to see every phone and tablet signed in to your account, with its name, app version, when it was paired and when and where it was last used. Rename one, or **Revoke** it to sign it out right away, live updates included. Admins see everyone's in Settings → Users.
+- When a new device is paired, the bell's history, the System Log and your chat channels (the **Errors** category) say so, with the account and address, so one you didn't expect doesn't go unnoticed.
+- **Mobile app 1.5.0:** tells Conduit the device's model, such as "Pixel Tablet", instead of calling every phone "Conduit Android". Pairing the same device again replaces its old entry.
+
+### Changed
+- **Everyone has to sign in once more after this update, and phones and tablets have to be paired again.** Older sign-ins can't be told apart, so they couldn't be listed or revoked. API tokens keep working.
+- Signing out in a browser now signs out only that browser. Before, it also signed out every other browser, phone and tablet on the account. Changing your password still signs out all of them.
+- Signing out in the mobile app now ends its sign-in on the server too. Before, it was only forgotten on the device.
+
+### Fixed
+- qBittorrent versions that name their sign-in cookie differently (seen with 5.3.1) refused everything after the sign-in, so Conduit couldn't use them.
+- The in-app documentation said the pairing QR code is in Settings. It's under your username at the top right.
+
 ## [0.40.0] - 2026-12-24
 
 ### Added

@@ -11,6 +11,9 @@ import { AddTarget, Catalog, IntakeConfig, WeeklySummary, TitlePage, LibraryItem
   UnifiedTorrent,
   UniversalSearchResponse,
   UserRecord,
+  PairedDevice,
+  BlocklistsStatus,
+  BlocklistSearch,
 } from '../types';
 
 const API_BASE = '';
@@ -1242,6 +1245,40 @@ export async function createMobilePairToken(): Promise<{
   });
   if (!res.ok) throw new Error('Failed to generate mobile pairing token');
   return res.json();
+}
+
+export async function fetchBlocklists(): Promise<BlocklistsStatus> {
+  const res = await apiFetch(`${API_BASE}/api/blocklists`, { headers: getAuthHeaders() });
+  if (!res.ok) return failWith(res, 'Could not load the blocklists');
+  return res.json();
+}
+
+export async function refreshBlocklists(): Promise<void> {
+  const res = await apiFetch(`${API_BASE}/api/blocklists/refresh`, { method: 'POST', headers: getAuthHeaders() });
+  if (!res.ok) return failWith(res, 'Could not update the blocklists');
+}
+
+export async function searchBlocklists(q: string): Promise<BlocklistSearch> {
+  const res = await apiFetch(`${API_BASE}/api/blocklists/search?q=${encodeURIComponent(q)}`, { headers: getAuthHeaders() });
+  if (!res.ok) return failWith(res, 'The search failed');
+  return res.json();
+}
+
+/** Your paired phones and tablets, or everyone's for an admin. */
+export async function fetchDevices(all: boolean): Promise<PairedDevice[]> {
+  const res = await apiFetch(`${API_BASE}/api/auth/devices${all ? '?all=true' : ''}`, { headers: getAuthHeaders() });
+  if (!res.ok) return failWith(res, 'Could not load the paired devices');
+  return res.json();
+}
+
+export async function renameDevice(id: string, name: string): Promise<void> {
+  const res = await apiFetch(`${API_BASE}/api/auth/devices/${encodeURIComponent(id)}`, { method: 'PUT', headers: getAuthHeaders(), body: JSON.stringify({ name }) });
+  if (!res.ok) return failWith(res, 'Could not rename the device');
+}
+
+export async function revokeDevice(id: string): Promise<void> {
+  const res = await apiFetch(`${API_BASE}/api/auth/devices/${encodeURIComponent(id)}`, { method: 'DELETE', headers: getAuthHeaders() });
+  if (!res.ok) return failWith(res, 'Could not revoke the device');
 }
 
 
