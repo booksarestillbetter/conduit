@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- The README's Docker example now uses the published image. It told people to build one, which fails without the source code, and mapped folders Conduit doesn't use.
+
 ## [0.41.1] - 2026-12-24
 
 ### Changed

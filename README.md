@@ -237,29 +237,30 @@ Every fetcher backend speaks the same internal interface, so a new one is a driv
 ## 🚀 Getting started
 
 ### 1. Start it
+
+Save this as `docker-compose.yml`. The image is on [Docker Hub](https://hub.docker.com/r/booksarestillbetter/conduit),
+for Intel/AMD and ARM:
 ```yaml
 services:
   conduit:
-    image: conduit:latest
-    build: .
+    image: booksarestillbetter/conduit:latest
     container_name: conduit
     restart: unless-stopped
     ports:
       - "4242:4242"
     volumes:
-      - ./data:/data
-      - /mnt/storage/downloads:/downloads
-      - /mnt/storage/media:/media
+      - ./data:/data      # settings and database
+      - ./queue:/queue    # the folder your watch and queue folders are in
     environment:
-      - CONDUIT_CONFIG=/data/config.json
-      - CONDUIT_DB=/data/db.sqlite
-      - CONDUIT_PORT=4242
+      - TZ=UTC
 ```
 
 Run:
 ```bash
 docker compose up -d
 ```
+To update later: `docker compose pull && docker compose up -d`. For a fixed version, use a tag such as `0.41.1` instead of `latest`.
+
 Open the web UI at `http://<host>:4242`. The first visit asks you to create the admin account, then a setup guide walks through the rest of the stack, one step at a time:
 
 1. **Name** — what this Conduit is called in the sidebar and browser tab.
