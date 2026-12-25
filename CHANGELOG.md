@@ -9,7 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.41.2] - 2026-12-25
+
 ### Fixed
+- Synapse torrents always showed 0 uploaded. The real total now shows, in the torrent list, Top Torrents and the weekly summary. **It needs Synapse 2.4.2**; older ones still show 0. What was uploaded before the update counts towards the all-time total, not as today's traffic.
+- When a fetcher crashed and lost its last few minutes, or a torrent was rechecked, its total could go down a little, and Conduit then counted everything it had ever moved a second time.
 - The README's Docker example now uses the published image. It told people to build one, which fails without the source code, and mapped folders Conduit doesn't use.
 
 ## [0.41.1] - 2026-12-24

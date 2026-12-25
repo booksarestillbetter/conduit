@@ -400,6 +400,19 @@ pub struct RekeyDbRequest {
     pub new_key: String,
 }
 
+/// How much a fetcher's lifetime counter moved. A counter that starts over is near zero again, so
+/// all of it is new. One that slipped back a little lost its last few minutes in a crash or a
+/// recheck, and nothing new was moved.
+fn counter_delta(before: i64, now: i64) -> i64 {
+    if now >= before {
+        now - before
+    } else if now > before / 2 {
+        0
+    } else {
+        now
+    }
+}
+
 impl Database {
     pub fn init<P: AsRef<Path>>(path: P, encryption_key: Option<&str>) -> anyhow::Result<Self> {
         let db_path_buf = path.as_ref().to_path_buf();
@@ -2869,7 +2882,7 @@ impl Database {
                 // One indexed lookup per current torrent, instead of loading every torrent ever
                 // seen (the table keeps all-time totals) on each cycle.
                 let mut prev_stmt = tx.prepare_cached(
-                    "SELECT last_client_uploaded, last_client_downloaded, total_uploaded, total_downloaded
+                    "SELECT last_client_uploaded, last_client_downloaded, total_uploaded, total_downloaded, upload_ratio
                      FROM torrent_transfer_totals WHERE hash_string = ?1 AND node = ?2",
                 )?;
                 for t in torrents {
@@ -2877,25 +2890,21 @@ impl Database {
                     if hash.is_empty() {
                         continue;
                     }
-                    let prev: Option<(i64, i64, i64, i64)> = prev_stmt
-                        .query_row(params![hash, t.node], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                    let prev: Option<(i64, i64, i64, i64, f64)> = prev_stmt
+                        .query_row(params![hash, t.node], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
                         .optional()?;
                     let client_up = t.uploaded_ever.max(0);
                     let client_down = t.downloaded_ever.max(0);
 
                     let (new_total_up, new_total_down, bucket_hour_and_deltas) =
-                        if let Some((prev_client_up, prev_client_down, prev_tot_up, prev_tot_down)) = prev
+                        if let Some((prev_client_up, prev_client_down, prev_tot_up, prev_tot_down, prev_ratio)) = prev
                         {
-                            let delta_up = if client_up >= prev_client_up {
-                                client_up - prev_client_up
-                            } else {
-                                client_up
-                            };
-                            let delta_down = if client_down >= prev_client_down {
-                                client_down - prev_client_down
-                            } else {
-                                client_down
-                            };
+                            // A ratio without an upload total: the fetcher didn't report one until
+                            // now (Synapse before 2.4.2), so this is history, not new traffic.
+                            let first_total = prev_client_up == 0 && prev_tot_up == 0 && prev_ratio > 0.0;
+                            let prev_tot_up = if first_total { client_up } else { prev_tot_up };
+                            let delta_up = if first_total { 0 } else { counter_delta(prev_client_up, client_up) };
+                            let delta_down = counter_delta(prev_client_down, client_down);
                             let bucket = if delta_up > 0 || delta_down > 0 {
                                 Some((current_hour_ms, delta_up, delta_down))
                             } else {

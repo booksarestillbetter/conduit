@@ -512,4 +512,27 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].uploaded_bytes, 13_000);
     }
+
+    #[test]
+    fn upload_totals_that_appear_late_or_slip_back_are_not_new_traffic() {
+        let db = Database::init(":memory:", None).unwrap();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let added = now_ms / 1000 - 60 * 86400;
+        let sample = |minute: i64, up: i64, down: i64, ratio: f64| {
+            let mut t = make_torrent("synapse", "eeee", "Seeder", up, down, added);
+            t.upload_ratio = ratio;
+            db.record_torrent_transfer_samples(now_ms + minute * 60_000, &[t]).unwrap();
+        };
+        let up = |period| db.query_top_torrents(period, TopTorrentsSort::Uploaded, 10).unwrap().first().map_or(0, |t| t.uploaded_bytes);
+        // The fetcher gives a ratio but no total, then an update makes it send the total.
+        sample(0, 0, 1_000, 150.0);
+        sample(1, 150_000, 1_000, 150.0);
+        assert_eq!(up(TopTorrentsPeriod::Day), 0, "history isn't today's upload");
+        assert_eq!(up(TopTorrentsPeriod::All), 150_000);
+        sample(2, 150_500, 1_000, 150.5);
+        // It crashed and lost its last few minutes.
+        sample(3, 150_400, 1_000, 150.4);
+        assert_eq!(up(TopTorrentsPeriod::Day), 500);
+        assert_eq!(up(TopTorrentsPeriod::All), 150_500);
+    }
 }

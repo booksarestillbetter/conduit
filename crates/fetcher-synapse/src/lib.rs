@@ -126,7 +126,8 @@ impl SynapseClient {
             status,
             rate_upload: s.rate_upload as i64,
             rate_download: s.rate_download as i64,
-            uploaded_ever: 0,
+            // Synapse before 2.4.2 doesn't send it.
+            uploaded_ever: s.uploaded_bytes.unwrap_or(0) as i64,
             downloaded_ever: (s.total_size as f64 * progress) as i64,
             upload_ratio: s.ratio as f64,
             total_size: s.total_size as i64,

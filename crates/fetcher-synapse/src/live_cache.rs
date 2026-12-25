@@ -198,6 +198,9 @@ fn apply_delta(torrents: &mut HashMap<String, TorrentSummary>, delta: TorrentDel
         if let Some(ratio) = delta.ratio {
             t.ratio = ratio;
         }
+        if delta.uploaded_bytes.is_some() {
+            t.uploaded_bytes = delta.uploaded_bytes;
+        }
         if delta.error_message.is_some() {
             t.error_message = delta.error_message;
         }
