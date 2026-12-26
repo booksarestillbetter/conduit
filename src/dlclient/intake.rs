@@ -235,7 +235,10 @@ pub async fn adopt_pass(config: &AppConfig, pool: &FetcherPool, db: &Database) {
         // A complete torrent that downloaded nothing was moved here or is cross-seeding.
         let not_new = t.percent_done >= 1.0 && t.downloaded_ever == 0;
         let known = db.dl_get(&hash).ok().flatten().is_some();
-        let app = guess_app(&t.name);
+        let app = match crate::api::sync_routes::torrent_media_type(&config.queue_routing, &t.tracker_stats) {
+            Some(kind) => crate::api::sync_routes::app_for_media_type(&kind),
+            None => guess_app(&t.name),
+        };
         let candidates = app.map(|a| instances_on(config, a, &t.node)).unwrap_or_default();
         if hash.len() != 40 || known || not_new || candidates.is_empty() || someone_elses(db, &t) {
             ignored().lock().insert(hash);

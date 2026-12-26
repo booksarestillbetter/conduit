@@ -27,6 +27,88 @@ pub(crate) fn is_software(name: &str) -> bool {
     SOFTWARE_RE.is_match(name) && !MEDIA_QUALITY_RE.is_match(name)
 }
 
+/// A record Conduit made by looking the name up, not one an Arr app told it about.
+fn is_guess(grab: &crate::db::ArrGrabRecord) -> bool {
+    grab.event_type == "AutoEnrich"
+}
+
+pub(crate) struct TrackerMatch {
+    pub media_type: String,
+    source: String,
+    trace: String,
+}
+
+/// The media type the tracker rules give these trackers (URLs, hosts or indexer names).
+pub(crate) fn tracker_media_type(qr: &crate::config::QueueRoutingConfig, trackers: &[&str]) -> Option<TrackerMatch> {
+    let mut candidates: Vec<String> = Vec::new();
+    for raw in trackers.iter().flat_map(|t| t.split(['\n', '\r', ',', ';', ' '])).map(str::trim).filter(|t| !t.is_empty()) {
+        for c in [raw.to_string(), extract_tracker_host(raw)] {
+            if !c.is_empty() && !candidates.contains(&c) {
+                candidates.push(c);
+            }
+        }
+    }
+
+    // The structured mappings, highest priority first.
+    let mut mappings: Vec<_> = qr.tracker_mappings.iter().collect();
+    mappings.sort_by_key(|r| std::cmp::Reverse(r.priority));
+    for rule in mappings {
+        if let Some(c) = candidates.iter().find(|c| wildcard_match(&rule.pattern, c)) {
+            return Some(TrackerMatch {
+                media_type: rule.media_type.clone(),
+                source: format!("tracker_rule:{}", rule.pattern),
+                trace: format!("Tier 2 (Tracker Mapping): Matched tracker '{}' against pattern '{}' (Priority: {}) -> media_type = '{}'", extract_tracker_host(c), rule.pattern, rule.priority, rule.media_type),
+            });
+        }
+    }
+
+    // Then the plain lists. Short forms ("ab", "red") only match whole words of the host.
+    for (media_type, patterns) in &qr.tracker_rules {
+        for pattern in patterns {
+            let short = pattern.len() <= 4 && pattern.chars().all(|c| c.is_ascii_alphanumeric());
+            let fits = |c: &String| {
+                if short {
+                    extract_tracker_host(c).split(|ch: char| !ch.is_ascii_alphanumeric()).any(|w| w.eq_ignore_ascii_case(pattern))
+                } else {
+                    wildcard_match(pattern, c)
+                }
+            };
+            if let Some(c) = candidates.iter().find(|c| fits(c)) {
+                return Some(TrackerMatch {
+                    media_type: media_type.clone(),
+                    source: format!("tracker_list:{pattern}"),
+                    trace: format!("Tier 2 (Tracker Rule List): Matched tracker '{}' against '{}' -> media_type = '{}'", extract_tracker_host(c), pattern, media_type),
+                });
+            }
+        }
+    }
+    None
+}
+
+/// The media type the tracker rules give a torrent, from its own trackers.
+pub(crate) fn torrent_media_type(qr: &crate::config::QueueRoutingConfig, stats: &[crate::fetcher::models::TrackerStat]) -> Option<String> {
+    let trackers: Vec<&str> = stats.iter().flat_map(|s| [s.announce.as_str(), s.host.as_str()]).collect();
+    tracker_media_type(qr, &trackers).map(|m| m.media_type)
+}
+
+/// The Arr app for a media type, if one handles it.
+pub(crate) fn app_for_media_type(media_type: &str) -> Option<crate::config::ArrApp> {
+    use crate::config::ArrApp;
+    match media_type.to_ascii_lowercase().as_str() {
+        "tv" | "series" | "anime" => Some(ArrApp::Sonarr),
+        "movie" | "movies" => Some(ArrApp::Radarr),
+        "music" => Some(ArrApp::Lidarr),
+        _ => None,
+    }
+}
+
+static VIDEO_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(\.(mkv|mp4|m4v|avi|wmv|mov|webm|mpe?g|m2ts|ts|flv)$|\b(2160p|1080[pi]|720p|576p|480p|x26[45]|h[. ]?26[45]|hevc|xvid|bluray|web-dl|webrip|dvdrip)\b)").unwrap());
+
+/// Whether a release name is plainly a video, so never something for Lidarr.
+pub(crate) fn is_video(name: &str) -> bool {
+    VIDEO_RE.is_match(name)
+}
+
 static TIER1_MUSIC_CORRECTION_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(FLAC|MP3|320kbps|V0|ALAC|AAC|WAV|Lossless|24bit)\b").unwrap());
 static TIER1_TV_CORRECTION_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(\bS\d{1,2}E\d{1,3}\b|\b\d{1,2}x\d{1,2}\b|\bSeason\s*\d+\b|\bS\d{1,2}\b)").unwrap());
 pub(crate) static BUILTIN_TV_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(\bS\d{1,2}E\d{1,3}\b|\b\d{1,2}x\d{1,2}\b|\bSeason\s*\d+\b|\bS\d{1,2}\b|\b\d{4}\.\d{2}\.\d{2}\b|\.S\d{2}\.|\bE\d{2,3}\b)").unwrap());
@@ -313,7 +395,7 @@ fn extract_tracker_host(raw: &str) -> String {
     path = "/api/sync/classify",
     tag = "File Staging",
     summary = "Classify downloaded file into target queue",
-    description = "Evaluates Arr grab records, centralized tracker mappings, and filename regexes using a 4-tier priority hierarchy to determine the proper hardlink queue destination.",
+    description = "Checks what an Arr app grabbed, then the tracker rules, then what the name looks like, then the default, to determine the proper hardlink queue destination.",
     request_body = ClassifyFilePayload,
     responses(
         (status = 200, description = "Classification result with target directory, command, and decision trace", body = ClassifyFileResponse)
@@ -334,15 +416,16 @@ pub async fn classify_file(
 
     // ── Tier 1: Exact Arr Grab Lookup in SQLite Database ──
     let hash_str = payload.hash.as_deref().unwrap_or("");
-    // A record Conduit guessed from the name alone doesn't decide where software goes.
     let software = is_software(&payload.name);
+    let video = is_video(&payload.name);
     let grab_opt = db
         .find_arr_grab_by_hash_or_name(hash_str, &payload.name)
         .ok()
-        .flatten()
-        .filter(|g| !(software && g.event_type == "AutoEnrich"));
+        .flatten();
+    // Only a real grab knows better than the tracker: that Arr app is waiting for the file.
+    let arr_grab = grab_opt.as_ref().filter(|g| !is_guess(g));
 
-    if let Some(ref grab) = grab_opt {
+    if let Some(grab) = arr_grab {
         let is_unknown_series = (grab.item_type == "series" || grab.item_type == "tv") && grab.title.as_deref() == Some("Unknown Series");
 
         if is_unknown_series && TIER1_MUSIC_CORRECTION_RE.is_match(&payload.name) && !TIER1_TV_CORRECTION_RE.is_match(&payload.name) {
@@ -370,75 +453,39 @@ pub async fn classify_file(
 
     // ── Tier 2: Centralized Tracker-to-Media-Type Mappings ──
     if media_type.is_empty() {
-        let mut tracker_candidates: Vec<String> = Vec::new();
-
-        let mut add_candidate = |raw: &str| {
-            for line in raw.split(&['\n', '\r', ',', ';', ' '][..]) {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    let candidate_str = trimmed.to_string();
-                    if !tracker_candidates.contains(&candidate_str) {
-                        tracker_candidates.push(candidate_str);
-                    }
-                    let clean_host = extract_tracker_host(trimmed);
-                    if !clean_host.is_empty() && !tracker_candidates.contains(&clean_host) {
-                        tracker_candidates.push(clean_host);
-                    }
-                }
-            }
-        };
-
-        if let Some(ref t) = payload.tracker {
-            add_candidate(t);
+        let mut trackers: Vec<&str> = payload.tracker.iter().map(String::as_str).collect();
+        trackers.extend(payload.trackers.iter().flatten().map(String::as_str));
+        trackers.extend(arr_grab.and_then(|g| g.indexer.as_deref()));
+        if let Some(hit) = tracker_media_type(qr, &trackers) {
+            media_type = hit.media_type;
+            match_source = hit.source;
+            decision_trace.push(hit.trace);
         }
-        if let Some(ref tlist) = payload.trackers {
-            for t in tlist {
-                add_candidate(t);
-            }
-        }
-        if let Some(ref grab) = grab_opt {
-            if let Some(ref idx) = grab.indexer {
-                add_candidate(idx);
-            }
-        }
+    }
 
-        // 2a. Check structured tracker_mappings (sorted by priority descending)
-        let mut sorted_rules = qr.tracker_mappings.clone();
-        sorted_rules.sort_by_key(|a| std::cmp::Reverse(a.priority));
-
-        'mapping_loop: for rule in &sorted_rules {
-            for candidate in &tracker_candidates {
-                if wildcard_match(&rule.pattern, candidate) {
-                    media_type = rule.media_type.clone();
-                    match_source = format!("tracker_rule:{}", rule.pattern);
-                    decision_trace.push(format!("Tier 2 (Tracker Mapping): Matched tracker candidate '{}' against pattern '{}' (Priority: {}) -> media_type = '{}'", candidate, rule.pattern, rule.priority, rule.media_type));
-                    break 'mapping_loop;
-                }
-            }
-        }
-
-        // 2b. Check key-value tracker_rules map (e.g. {"tv": ["landof.tv", "bitmetv.org"], "movie": ["passthepopcorn.me"]})
-        if media_type.is_empty() {
-            'rule_loop: for (mtype, patterns) in &qr.tracker_rules {
-                for pattern in patterns {
-                    for candidate in &tracker_candidates {
-                        if wildcard_match(pattern, candidate) || candidate.to_lowercase().contains(&pattern.to_lowercase()) {
-                            media_type = mtype.clone();
-                            match_source = format!("tracker_list:{}", pattern);
-                            decision_trace.push(format!("Tier 2 (Tracker Rule List): Matched tracker candidate '{}' against '{}' -> media_type = '{}'", candidate, pattern, mtype));
-                            break 'rule_loop;
-                        }
-                    }
-                }
-            }
+    // What Conduit guessed from the name alone: behind the tracker, and never for software, nor
+    // an album for a video.
+    if media_type.is_empty() {
+        if let Some(g) = grab_opt.as_ref().filter(|g| is_guess(g) && !software && !(video && g.item_type == "music")) {
+            media_type = match crate::db::canonical_item_type(&g.item_type).as_str() {
+                "series" => "tv".to_string(),
+                other => other.to_string(),
+            };
+            match_source = "name_guess".to_string();
+            decision_trace.push(format!("Name Guess: The name looks like '{}' -> media_type = '{}'", g.title.as_deref().unwrap_or(&g.scene_name), media_type));
         }
     }
 
     // ── Tier 3: Heuristic Filename Regex & Release Parser Rules ──
     if media_type.is_empty() {
-        // 3a. User configured filename rules
+        // 3a. User configured filename rules. The music rules Conduit comes with look for audio
+        // formats, which video names list too, so those skip videos.
+        let audio_formats = if video { crate::config::model::default_filename_rules().remove("music").unwrap_or_default() } else { Vec::new() };
         'regex_loop: for (mtype, patterns) in &qr.filename_rules {
             for pattern in patterns {
+                if mtype == "music" && audio_formats.contains(pattern) {
+                    continue;
+                }
                 let re_pattern = if pattern.starts_with("(?i)") {
                     pattern.clone()
                 } else {
@@ -469,7 +516,7 @@ pub async fn classify_file(
                 media_type = "anime".to_string();
                 match_source = "builtin_heuristic:anime".to_string();
                 decision_trace.push("Tier 3 (Built-in Heuristic): Recognized Anime release group format -> media_type = 'anime'".to_string());
-            } else if BUILTIN_MUSIC_RE.is_match(&payload.name) {
+            } else if !video && BUILTIN_MUSIC_RE.is_match(&payload.name) {
                 media_type = "music".to_string();
                 match_source = "builtin_heuristic:music".to_string();
                 decision_trace.push("Tier 3 (Built-in Heuristic): Recognized Audio format marker -> media_type = 'music'".to_string());
@@ -603,6 +650,7 @@ pub async fn notify_download(
     _auth: RequireSync,
     State(config_mgr): State<ConfigManager>,
     State(db): State<Database>,
+    State(pool): State<std::sync::Arc<crate::fetcher::FetcherPool>>,
     Json(payload): Json<NotifyDownloadPayload>,
 ) -> Json<serde_json::Value> {
     let name_str = payload.name.trim().chars().take(1024).collect::<String>();
@@ -638,6 +686,13 @@ pub async fn notify_download(
     let mut matched_grab = db.find_arr_grab_by_hash_or_name(payload.hash.as_deref().unwrap_or(""), &name_str).ok().flatten();
 
     if matched_grab.is_none() {
+        let hash = payload.hash.as_deref().unwrap_or("");
+        let mut tracker_type = None;
+        pool.for_each_torrent(|t| {
+            if tracker_type.is_none() && !hash.is_empty() && t.hash_string.eq_ignore_ascii_case(hash) {
+                tracker_type = torrent_media_type(&config.queue_routing, &t.tracker_stats);
+            }
+        });
         matched_grab = crate::api::torrent_routes::perform_enrichment_for_torrent(
             &config,
             &db,
@@ -645,6 +700,7 @@ pub async fn notify_download(
             payload.hash.as_deref().unwrap_or(""),
             &node_str,
             payload.bytes_downloaded.unwrap_or(0) as i64,
+            tracker_type.as_deref(),
         ).await;
     }
 
@@ -1816,12 +1872,47 @@ mod software_routing_tests {
         }
     }
 
+    #[test]
+    fn trackers_name_their_media_type() {
+        let qr = crate::config::QueueRoutingConfig::default();
+        let kind = |t: &str| tracker_media_type(&qr, &[t]).map(|m| m.media_type);
+        assert_eq!(kind("https://please.passthepopcorn.me:2710/key/announce").as_deref(), Some("movie"));
+        assert_eq!(kind("https://landof.tv/key/announce").as_deref(), Some("tv"));
+        assert_eq!(kind("BTN").as_deref(), Some("tv"));
+        // Two letters inside another word, or in the path, name nothing.
+        assert_eq!(kind("https://tracker.fabulous.example/ab/announce"), None);
+        assert_eq!(kind("udp://shared.example:80/announce"), None);
+        let shown = tracker_media_type(&qr, &["https://landof.tv/secretkey/announce"]).unwrap();
+        assert!(!shown.trace.contains("secretkey"), "{}", shown.trace);
+
+        use crate::config::ArrApp;
+        assert_eq!(app_for_media_type("anime"), Some(ArrApp::Sonarr));
+        assert_eq!(app_for_media_type("movie"), Some(ArrApp::Radarr));
+        assert_eq!(app_for_media_type("music"), Some(ArrApp::Lidarr));
+        assert_eq!(app_for_media_type("books"), None);
+    }
+
+    #[test]
+    fn videos_are_told_apart_from_music() {
+        for name in ["Example Clip HD 1080p.mp4", "example.clip.x265", "Some Talk.mkv", "Example.Show.720p.WEB-DL"] {
+            assert!(is_video(name), "{name}");
+        }
+        for name in ["Example Artist - Example Album (2024) [FLAC]", "Example.Artist-Album-WEB-2024-GRP", "Example Artist - Hits 320kbps.mp3"] {
+            assert!(!is_video(name), "{name}");
+        }
+    }
+
     #[tokio::test]
-    async fn a_guessed_album_does_not_send_a_disk_image_to_the_music_queue() {
+    async fn a_guessed_album_does_not_send_software_or_video_to_the_music_queue() {
+        for name in ["2026-01-05-exampleos-arm64-full.img.xz", "Example Artist Interview 1080p AAC.mp4"] {
+            guessed_album_goes_to_misc(name).await;
+        }
+    }
+
+    async fn guessed_album_goes_to_misc(name: &str) {
         let dir = tempfile::tempdir().unwrap();
         let config = ConfigManager::load_or_init(dir.path().join("config.json")).await.unwrap();
         let db = Database::init(dir.path().join("db.sqlite").to_str().unwrap(), None).unwrap();
-        let name = "2026-01-05-exampleos-arm64-full.img.xz";
         let hash = "ab".repeat(20);
         let now = chrono::Utc::now();
         let mut grab = crate::db::ArrGrabRecord {
@@ -1861,7 +1952,7 @@ mod software_routing_tests {
             created_at: now,
             updated_at: now,
         };
-        let classify = |db: Database| {
+        let classify = |db: Database, tracker: &'static str| {
             let (config, hash) = (config.clone(), hash.clone());
             async move {
                 let auth = RequireSync(crate::auth::middleware::AuthContext {
@@ -1873,19 +1964,21 @@ mod software_routing_tests {
                     is_api_token: true,
                     session: None,
                 });
-                let payload = serde_json::from_value(serde_json::json!({ "name": name, "hash": hash, "dry_run": true })).unwrap();
+                let payload = serde_json::from_value(serde_json::json!({ "name": name, "hash": hash, "tracker": tracker, "dry_run": true })).unwrap();
                 classify_file(auth, State(config), State(db), Json(payload)).await.0
             }
         };
 
         db.save_arr_grab(&grab).unwrap();
-        let guessed = classify(db.clone()).await;
+        let guessed = classify(db.clone(), "").await;
         assert_eq!((guessed.media_type.as_str(), guessed.target_dir.as_str()), ("misc", "/media/queue/miscQueue/"));
+
+        assert_eq!(classify(db.clone(), "https://landof.tv/abc/announce").await.media_type, "tv", "the tracker beats a guess");
 
         // What an Arr app itself grabbed still goes where that app expects it.
         let db = Database::init(dir.path().join("db2.sqlite").to_str().unwrap(), None).unwrap();
         grab.event_type = "Grab".into();
         db.save_arr_grab(&grab).unwrap();
-        assert_eq!(classify(db).await.media_type, "music");
+        assert_eq!(classify(db, "https://landof.tv/abc/announce").await.media_type, "music");
     }
 }

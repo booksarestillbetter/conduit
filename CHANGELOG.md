@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.41.4] - 2026-12-25
+
+### Changed
+- Your tracker rules now come before anything Conduit guesses from a name. A saved guess used to win, so a torrent from a movies-only tracker could end up in the music queue. The tracker also decides which app Conduit asks what a torrent is: a TV tracker's torrents are only looked up in Sonarr, a movie tracker's in Radarr and a music tracker's in Lidarr, and torrents from a tracker for something else aren't looked up at all. What an Arr app grabbed itself still comes first, because that app is waiting for the file.
+
+### Fixed
+- Short tracker names in the tracker lists, such as `ab` or `red`, only match whole words. Before, `ab` matched any address with those two letters in it.
+- Videos are never guessed to be music. A video whose name happened to contain an artist or album could be matched to it and copied to the music queue. A match that was already saved no longer decides the queue either. What Lidarr itself grabbed isn't affected.
+- The built-in filename rules for music (`FLAC`, `AAC` and so on) skip videos, whose names often list the audio format. Rules you wrote yourself still apply to everything.
+
 ## [0.41.3] - 2026-12-25
 
 ### Fixed

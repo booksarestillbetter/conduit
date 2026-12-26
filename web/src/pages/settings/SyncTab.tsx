@@ -63,7 +63,7 @@ export default function SyncTab({ s, config }: { s: SettingsState; config: AppCo
               <div>
                 <h2 className="text-base font-bold text-slate-100">Media Type Classification & Routing Engine</h2>
                 <p className="text-xs text-slate-400">
-                  Hierarchical 4-tier routing: 1) Arr Grabs &rarr; 2) Tracker Registry &rarr; 3) Filename Regex &rarr; 4) Default Fallback with Node Folder Overrides.
+                  Checked in this order: 1) what Sonarr, Radarr or Lidarr grabbed &rarr; 2) the tracker &rarr; 3) the name &rarr; 4) the default type. A fetcher's own folders apply last.
                 </p>
               </div>
             </div>

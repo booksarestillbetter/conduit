@@ -243,7 +243,7 @@ pub async fn run_pipeline_loop(
         fetcher_pool.for_each_torrent(|t| {
             let is_recent_or_downloading = (now_ts - t.added_date) < 900 || t.percent_done < 1.0;
             if is_recent_or_downloading && !checked_enrichment_hashes.contains(&t.hash_string) {
-                candidates.push((t.added_date, t.name.clone(), t.hash_string.clone(), t.node.clone(), t.total_size));
+                candidates.push((t.added_date, t.name.clone(), t.hash_string.clone(), t.node.clone(), t.total_size, t.tracker_stats.clone()));
             }
 
             *totals.entry(t.node.clone()).or_default() += 1;
@@ -272,7 +272,7 @@ pub async fn run_pipeline_loop(
             let config_clone = config.clone();
             let db_clone = db.clone();
             tokio::spawn(async move {
-                for (_, name, hash_string, node, total_size) in candidates {
+                for (_, name, hash_string, node, total_size, trackers) in candidates {
                     let exists = db_clone.find_arr_grab_by_hash_or_name(&hash_string, &name).ok().flatten().is_some();
                     if !exists {
                         let _ = crate::api::torrent_routes::perform_enrichment_for_torrent(
@@ -282,6 +282,7 @@ pub async fn run_pipeline_loop(
                             &hash_string,
                             &node,
                             total_size,
+                            crate::api::sync_routes::torrent_media_type(&config_clone.queue_routing, &trackers).as_deref(),
                         ).await;
                     }
                 }

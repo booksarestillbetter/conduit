@@ -1232,7 +1232,7 @@ fn default_queues() -> HashMap<String, QueueTargetConfig> {
     map
 }
 
-fn default_filename_rules() -> HashMap<String, Vec<String>> {
+pub(crate) fn default_filename_rules() -> HashMap<String, Vec<String>> {
     let mut map = HashMap::new();
     map.insert("tv".to_string(), vec![
         r"S\d{2}E\d{2}".to_string(),

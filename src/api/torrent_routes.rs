@@ -1552,10 +1552,11 @@ pub async fn perform_enrichment_for_torrent(
     hash: &str,
     node: &str,
     total_size: i64,
+    tracker_type: Option<&str>,
 ) -> Option<crate::db::ArrGrabRecord> {
     let now = chrono::Utc::now();
     let normalized_name = name.replace('_', " ");
-    let is_likely_series = LIKELY_SERIES_RE.is_match(&normalized_name);
+    let looks_like_series = LIKELY_SERIES_RE.is_match(&normalized_name);
     let hint_year = extract_hint_year(name);
     let (parsed_season, parsed_episodes, parsed_quality) = parse_media_metadata_from_name(name);
 
@@ -1751,6 +1752,14 @@ pub async fn perform_enrichment_for_torrent(
         return None;
     }
 
+    // A tracker with one kind of content settles which app to ask; none for books and the like.
+    let tracker_app = match tracker_type {
+        Some(t) => Some(crate::api::sync_routes::app_for_media_type(t)?),
+        None => None,
+    };
+    let is_likely_series = tracker_app.map_or(looks_like_series, |a| a == ArrApp::Sonarr);
+    let ask = |app: ArrApp| tracker_app.is_none_or(|a| a == app);
+
     // ── Priority 3: Fallback Heuristic Enrichment (Lookup by Clean Title) ──
     let spaced_name = name.replace(['.', '_', '-'], " ");
     let stripped = RELEASE_TAGS_RE.replace(&spaced_name, "");
@@ -1771,11 +1780,11 @@ pub async fn perform_enrichment_for_torrent(
         _ => None,
     };
     let movie = match radarr {
-        Some(i) if !is_likely_series => lookup_radarr(i.node, &query, hint_year).await.map(|v| (v, i.zone_id())),
+        Some(i) if !is_likely_series && ask(ArrApp::Radarr) => lookup_radarr(i.node, &query, hint_year).await.map(|v| (v, i.zone_id())),
         _ => None,
     };
     let music = match lidarr {
-        Some(i) if !is_likely_series && movie.is_none() => lookup_lidarr(i.node, &query).await.filter(|hit| music_hit_fits(hit, name)).map(|v| (v, i.zone_id())),
+        Some(i) if !is_likely_series && ask(ArrApp::Lidarr) && movie.is_none() && !crate::api::sync_routes::is_video(name) => lookup_lidarr(i.node, &query).await.filter(|hit| music_hit_fits(hit, name)).map(|v| (v, i.zone_id())),
         _ => None,
     };
 
@@ -2132,6 +2141,7 @@ pub async fn enrich_torrent(
         &torrent.unified.hash_string,
         &torrent.unified.node,
         torrent.unified.total_size,
+        crate::api::sync_routes::torrent_media_type(&config.queue_routing, &torrent.unified.tracker_stats).as_deref(),
     ).await {
         torrent.arr_grab = Some(grab);
     }
@@ -2183,7 +2193,8 @@ pub async fn enrich_all_torrents(
             let config = config.clone();
             let db = db.clone();
             async move {
-                perform_enrichment_for_torrent(&config, &db, &t.name, &t.hash_string, &t.node, t.total_size)
+                let tracker_type = crate::api::sync_routes::torrent_media_type(&config.queue_routing, &t.tracker_stats);
+                perform_enrichment_for_torrent(&config, &db, &t.name, &t.hash_string, &t.node, t.total_size, tracker_type.as_deref())
                     .await
                     .is_some()
             }
