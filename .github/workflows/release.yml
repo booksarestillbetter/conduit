@@ -35,13 +35,17 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             arch: x86_64
             runner: ubuntu-22.04
+            protoc: linux-x86_64
+            protoc_sha256: 8970e3d8bbd67d53768fe8c2e3971bdd71e51cfe2001ca06dacad17258a7dae3
           - target: aarch64-unknown-linux-gnu
             arch: aarch64
             runner: ubuntu-22.04-arm
+            protoc: linux-aarch_64
+            protoc_sha256: 8809c2ec85368c6b6e9af161b6771a153aa92670a24adbe46dd34fa02a04df2f
     runs-on: ${{ matrix.runner }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG }}
 
@@ -54,12 +58,17 @@ jobs:
         # Ubuntu 22.04's apt-get protobuf-compiler (3.12) predates proto3 `optional` field
         # support without --experimental_allow_proto3_optional, which fetcher-synapse's
         # build.rs doesn't pass. Install a modern protoc instead of apt's.
-        uses: arduino/setup-protoc@v3
-        with:
-          version: '27.1'
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          PROTOC_VERSION: '27.1'
+        run: |
+          zip="$RUNNER_TEMP/protoc.zip"
+          curl -fsSL --retry 3 -o "$zip" "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-${{ matrix.protoc }}.zip"
+          echo "${{ matrix.protoc_sha256 }}  $zip" | sha256sum -c -
+          unzip -q "$zip" -d "$RUNNER_TEMP/protoc"
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/protoc/bin/protoc" --version
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -89,7 +98,7 @@ jobs:
           tar czf "$name.tar.gz" "$name"
           "./$name/conduit" --version || true
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.arch }}
           path: conduit-*.tar.gz
@@ -100,11 +109,11 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG }}
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: dist-*
           merge-multiple: true
