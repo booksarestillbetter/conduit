@@ -1470,6 +1470,22 @@ async fn lookup_radarr(primary: &ArrNodeConfig, query_str: &str, hint_year: Opti
     pick_best_arr_lookup_match(&results, query_str, hint_year)
 }
 
+/// Whether the release name mentions the artist or the album of a Lidarr search hit. The search
+/// always returns something, however unrelated ("2026.12" in a file name is enough).
+fn music_hit_fits(hit: &serde_json::Value, name: &str) -> bool {
+    let words = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+    };
+    let in_name = words(name);
+    let mentioned = |title: Option<&str>| {
+        let title = words(title.unwrap_or_default());
+        title.iter().any(|w| w.chars().any(char::is_alphabetic)) && in_name.windows(title.len()).any(|w| w == title)
+    };
+    mentioned(hit["album"]["artist"]["artistName"].as_str())
+        || mentioned(hit["artist"]["artistName"].as_str())
+        || mentioned(hit["album"]["title"].as_str())
+}
+
 async fn lookup_lidarr(primary: &ArrNodeConfig, query_str: &str) -> Option<serde_json::Value> {
     let url = format!("{}/api/v1/search", primary.base_url.trim_end_matches('/'));
     let resp = crate::api::shared_http_client()
@@ -1730,6 +1746,11 @@ pub async fn perform_enrichment_for_torrent(
         return Some(grab_record);
     }
 
+    // Looking software up by name only finds something unrelated.
+    if crate::api::sync_routes::is_software(name) {
+        return None;
+    }
+
     // ── Priority 3: Fallback Heuristic Enrichment (Lookup by Clean Title) ──
     let spaced_name = name.replace(['.', '_', '-'], " ");
     let stripped = RELEASE_TAGS_RE.replace(&spaced_name, "");
@@ -1754,7 +1775,7 @@ pub async fn perform_enrichment_for_torrent(
         _ => None,
     };
     let music = match lidarr {
-        Some(i) if !is_likely_series && movie.is_none() => lookup_lidarr(i.node, &query).await.map(|v| (v, i.zone_id())),
+        Some(i) if !is_likely_series && movie.is_none() => lookup_lidarr(i.node, &query).await.filter(|hit| music_hit_fits(hit, name)).map(|v| (v, i.zone_id())),
         _ => None,
     };
 
@@ -2659,5 +2680,21 @@ mod replace_tests {
             super::replace_ignore_ascii_case("https://Tracker.Example.org/a?pk=1", "tracker.example.org", "new.example.net"),
             "https://new.example.net/a?pk=1"
         );
+    }
+}
+
+#[cfg(test)]
+mod music_hit_tests {
+    use super::music_hit_fits;
+
+    #[test]
+    fn an_album_must_be_mentioned_in_the_name() {
+        let hit = |artist: &str, album: &str| serde_json::json!({ "album": { "title": album, "artist": { "artistName": artist } } });
+        assert!(!music_hit_fits(&hit("Example Artist", "Composition 2026.12"), "2026-12-23-some-download"));
+        assert!(!music_hit_fits(&hit("Example Artist", "2026"), "2026-12-23-some-download"));
+        assert!(music_hit_fits(&hit("Example Artist", "First Album"), "Example.Artist-Something.Else-2024-GRP"));
+        assert!(music_hit_fits(&hit("Example Artist", "First Album"), "VA_First_Album_2024"));
+        assert!(music_hit_fits(&serde_json::json!({ "artist": { "artistName": "Example Artist" } }), "example artist discography"));
+        assert!(!music_hit_fits(&serde_json::json!({}), "anything"));
     }
 }

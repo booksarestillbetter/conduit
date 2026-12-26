@@ -17,6 +17,16 @@ use utoipa::{IntoParams, ToSchema};
 // Compiled once at first use rather than per-call — these are the static built-in heuristic
 // patterns; user-configured pipeline regex rules remain compiled per-rule since their source
 // text can change at runtime.
+/// Disk images, installers and builds for a processor type. `.iso`, `.zip` and the like aren't
+/// here: films, games and books come in those too.
+static SOFTWARE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(\.(img|dmg|exe|msi|pkg|deb|rpm|apk|ipa|appimage|qcow2|vmdk|vhdx?|vdi)(\.(xz|gz|bz2|zst|zip|7z))?$|(^|[-._ ])(amd64|x86[-_]64|aarch64|arm64|armhf|i[36]86|64[-_]?bit)([-._ ]|$))").unwrap());
+static MEDIA_QUALITY_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(2160p|1080p|720p|480p|bluray|web-dl|webrip|remux|dvdrip|FLAC|MP3)\b").unwrap());
+
+/// Whether a release name is plainly software and not something an Arr app would want.
+pub(crate) fn is_software(name: &str) -> bool {
+    SOFTWARE_RE.is_match(name) && !MEDIA_QUALITY_RE.is_match(name)
+}
+
 static TIER1_MUSIC_CORRECTION_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(FLAC|MP3|320kbps|V0|ALAC|AAC|WAV|Lossless|24bit)\b").unwrap());
 static TIER1_TV_CORRECTION_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(\bS\d{1,2}E\d{1,3}\b|\b\d{1,2}x\d{1,2}\b|\bSeason\s*\d+\b|\bS\d{1,2}\b)").unwrap());
 pub(crate) static BUILTIN_TV_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(\bS\d{1,2}E\d{1,3}\b|\b\d{1,2}x\d{1,2}\b|\bSeason\s*\d+\b|\bS\d{1,2}\b|\b\d{4}\.\d{2}\.\d{2}\b|\.S\d{2}\.|\bE\d{2,3}\b)").unwrap());
@@ -324,7 +334,13 @@ pub async fn classify_file(
 
     // ── Tier 1: Exact Arr Grab Lookup in SQLite Database ──
     let hash_str = payload.hash.as_deref().unwrap_or("");
-    let grab_opt = db.find_arr_grab_by_hash_or_name(hash_str, &payload.name).ok().flatten();
+    // A record Conduit guessed from the name alone doesn't decide where software goes.
+    let software = is_software(&payload.name);
+    let grab_opt = db
+        .find_arr_grab_by_hash_or_name(hash_str, &payload.name)
+        .ok()
+        .flatten()
+        .filter(|g| !(software && g.event_type == "AutoEnrich"));
 
     if let Some(ref grab) = grab_opt {
         let is_unknown_series = (grab.item_type == "series" || grab.item_type == "tv") && grab.title.as_deref() == Some("Unknown Series");
@@ -441,7 +457,11 @@ pub async fn classify_file(
 
         // 3b. Built-in High-Accuracy Media Heuristics (if user regex didn't trigger)
         if media_type.is_empty() {
-            if BUILTIN_TV_RE.is_match(&payload.name) {
+            if software {
+                media_type = "misc".to_string();
+                match_source = "builtin_heuristic:software".to_string();
+                decision_trace.push("Tier 3 (Built-in Heuristic): Recognized a disk image or software -> media_type = 'misc'".to_string());
+            } else if BUILTIN_TV_RE.is_match(&payload.name) {
                 media_type = "tv".to_string();
                 match_source = "builtin_heuristic:tv".to_string();
                 decision_trace.push("Tier 3 (Built-in Heuristic): Recognized TV episode/season pattern -> media_type = 'tv'".to_string());
@@ -1766,5 +1786,106 @@ mod hook_script_tests {
             assert!(!hook_value_ok(bad, " ._-()"), "{bad}");
             assert!(!hook_value_ok(bad, ":/.-_[]%~"), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod software_routing_tests {
+    use super::*;
+
+    #[test]
+    fn software_is_told_apart_from_media() {
+        for name in [
+            "2026-01-05-exampleos-arm64-full.img.xz",
+            "ExampleOffice_1.2.3_MacOS_aarch64.dmg",
+            "exampleos-12.1-amd64-netinst.iso",
+            "example-tool_1.0_x86_64.AppImage",
+            "exampleos-22.3-desktop-64bit.iso",
+        ] {
+            assert!(is_software(name), "{name}");
+        }
+        for name in [
+            "Example.Movie.2024.1080p.BluRay.x264-GRP.mkv",
+            "Example.Movie.1999.PAL.DVD.iso",
+            "Example.Show.S01E02.720p.WEB-DL",
+            "Example Artist - Example Album (2024) [FLAC]",
+            "Example.Album.zip",
+            "Example Artist - Example Album 24bit",
+        ] {
+            assert!(!is_software(name), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_guessed_album_does_not_send_a_disk_image_to_the_music_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ConfigManager::load_or_init(dir.path().join("config.json")).await.unwrap();
+        let db = Database::init(dir.path().join("db.sqlite").to_str().unwrap(), None).unwrap();
+        let name = "2026-01-05-exampleos-arm64-full.img.xz";
+        let hash = "ab".repeat(20);
+        let now = chrono::Utc::now();
+        let mut grab = crate::db::ArrGrabRecord {
+            id: "g1".into(),
+            scene_name: name.into(),
+            release_title: name.into(),
+            event_type: "AutoEnrich".into(),
+            item_type: "music".into(),
+            series_id: None,
+            movie_id: None,
+            artist_id: None,
+            album_id: None,
+            zone_id: None,
+            season_number: None,
+            episode_numbers: None,
+            episode_ids: None,
+            indexer: Some("Direct Intake".into()),
+            download_client: Some("seedbox".into()),
+            download_id: Some(hash.clone()),
+            status: "fetched".into(),
+            re_searched: false,
+            re_search_count: 0,
+            title: Some("Example Artist - Composition 2026.01".into()),
+            year: None,
+            overview: None,
+            poster_url: None,
+            genres: None,
+            quality: None,
+            size_bytes: None,
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            runtime_mins: None,
+            rating: None,
+            mattermost_post_id: None,
+            payload_json: "{}".into(),
+            created_at: now,
+            updated_at: now,
+        };
+        let classify = |db: Database| {
+            let (config, hash) = (config.clone(), hash.clone());
+            async move {
+                let auth = RequireSync(crate::auth::middleware::AuthContext {
+                    user_id: "u".into(),
+                    username: "u".into(),
+                    is_admin: false,
+                    role: "member".into(),
+                    scopes: vec![],
+                    is_api_token: true,
+                    session: None,
+                });
+                let payload = serde_json::from_value(serde_json::json!({ "name": name, "hash": hash, "dry_run": true })).unwrap();
+                classify_file(auth, State(config), State(db), Json(payload)).await.0
+            }
+        };
+
+        db.save_arr_grab(&grab).unwrap();
+        let guessed = classify(db.clone()).await;
+        assert_eq!((guessed.media_type.as_str(), guessed.target_dir.as_str()), ("misc", "/media/queue/miscQueue/"));
+
+        // What an Arr app itself grabbed still goes where that app expects it.
+        let db = Database::init(dir.path().join("db2.sqlite").to_str().unwrap(), None).unwrap();
+        grab.event_type = "Grab".into();
+        db.save_arr_grab(&grab).unwrap();
+        assert_eq!(classify(db).await.media_type, "music");
     }
 }

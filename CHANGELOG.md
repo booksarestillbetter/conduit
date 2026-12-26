@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.41.3] - 2026-12-25
+
+### Fixed
+- Disk images and software go to the misc queue. Conduit used to look them up by name like any other download, so an operating system image with a date in its name could be taken for an album and copied to the music queue. Your own tracker and filename rules still come first.
+- A download added by hand is only taken for music when its name mentions the artist or the album. Before, the first search result was used, however unrelated.
+
 ## [0.41.2] - 2026-12-25
 
 ### Fixed
