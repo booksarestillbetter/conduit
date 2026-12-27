@@ -55,6 +55,7 @@ interface DashboardProps {
   onViewDetails?: (compoundId: string) => void;
   pendingFetches: PendingFetches;
   onViewPending: () => void;
+  onViewErrors: () => void;
 }
 
 const PENDING_STATES: { id: PendingState; label: string; color: string; hint: string }[] = [
@@ -63,7 +64,7 @@ const PENDING_STATES: { id: PendingState; label: string; color: string; hint: st
   { id: 'queued', label: 'Queued', color: 'text-amber-300', hint: 'Waiting for a download slot' },
   { id: 'checking', label: 'Checking', color: 'text-sky-400', hint: 'Verifying existing data' },
   { id: 'paused', label: 'Paused', color: 'text-slate-300', hint: 'Stopped before finishing' },
-  { id: 'error', label: 'Errors', color: 'text-rose-400', hint: 'Unfinished, with an error' },
+  { id: 'error', label: 'Errors', color: 'text-rose-400', hint: 'With an error, finished or not. Click to see them' },
 ];
 
 
@@ -85,6 +86,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   onViewDetails,
   pendingFetches,
   onViewPending,
+  onViewErrors,
 }) => {
   const attention = useNotices().data.open.filter((n) => !zone || !n.zone_id || n.zone_id === zone);
   const [events, setEvents] = useState<EventLogRecord[]>([]);
@@ -357,13 +359,9 @@ export const Dashboard: React.FC<DashboardProps> = ({
       )}
 
       {/* Pending Fetches */}
-      <button
-        type="button"
-        onClick={onViewPending}
-        className="block w-full rounded-2xl border border-slate-800 bg-slate-900/60 p-5 text-left shadow-lg hover:border-slate-700 transition-colors"
-      >
+      <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5 shadow-lg">
         <div className="flex flex-col gap-5 lg:flex-row lg:items-center">
-          <div className="flex items-center space-x-4 lg:w-64 shrink-0">
+          <button type="button" onClick={onViewPending} className="flex items-center space-x-4 rounded-xl text-left hover:opacity-80 transition-opacity lg:w-64 shrink-0">
             <div className="rounded-xl bg-amber-500/10 p-2.5 text-amber-400 border border-amber-500/20">
               <Clock className="h-5 w-5" />
             </div>
@@ -374,20 +372,27 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 {pendingFetches.total === 0 ? 'Nothing waiting' : `${formatBytes(pendingFetches.bytesLeft)} left to download`}
               </div>
             </div>
-          </div>
+          </button>
           <div className="grid flex-1 grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6">
             {PENDING_STATES.map((s) => {
-              const count = pendingFetches.counts[s.id];
+              const isErrors = s.id === 'error';
+              const count = isErrors ? pendingFetches.errors : pendingFetches.counts[s.id];
               return (
-                <div key={s.id} title={s.hint} className="rounded-lg bg-slate-800/60 p-2 text-center">
+                <button
+                  key={s.id}
+                  type="button"
+                  title={s.hint}
+                  onClick={isErrors ? onViewErrors : onViewPending}
+                  className="rounded-lg bg-slate-800/60 p-2 text-center hover:bg-slate-800 transition-colors"
+                >
                   <div className="text-xs text-slate-400">{s.label}</div>
                   <div className={`mt-0.5 text-lg font-bold font-mono ${count > 0 ? s.color : 'text-slate-500'}`}>{count}</div>
-                </div>
+                </button>
               );
             })}
           </div>
         </div>
-      </button>
+      </div>
 
       {/* Sub-tabs */}
       <div className="flex flex-wrap items-center gap-1 border-b border-slate-800" role="tablist">

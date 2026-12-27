@@ -16,7 +16,8 @@ pub struct Notice {
     pub key: String,
     /// `match`, `import`, `stage`, `visible`, `held`, `queue`, `file`, `watch`, `service`,
     /// `incomplete` (a grab that didn't make it to the library or Plex),
-    /// `quality` (a grab in a quality nobody expects) or `info`.
+    /// `quality` (a grab in a quality nobody expects),
+    /// `removals` (unregistered torrents left in place, or removed slowly) or `info`.
     pub kind: String,
     pub status: String,
     pub title: String,

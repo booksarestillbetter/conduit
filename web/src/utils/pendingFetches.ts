@@ -7,6 +7,8 @@ export interface PendingFetches {
   total: number;
   bytesLeft: number;
   counts: Record<PendingState, number>;
+  /** Every torrent with an error, finished ones included. */
+  errors: number;
 }
 
 /** Where an unfinished fetch stands, or null once it has finished downloading. */
@@ -39,12 +41,14 @@ export function summarizePending(torrents: UnifiedTorrent[]): PendingFetches {
   const counts: Record<PendingState, number> = { downloading: 0, stalled: 0, queued: 0, checking: 0, paused: 0, error: 0 };
   let total = 0;
   let bytesLeft = 0;
+  let errors = 0;
   for (const t of torrents) {
+    if (t.status === 'error' || t.error > 0) errors += 1;
     const state = pendingState(t);
     if (!state) continue;
     counts[state] += 1;
     total += 1;
     bytesLeft += Math.max(t.left_until_done || 0, 0);
   }
-  return { total, bytesLeft, counts };
+  return { total, bytesLeft, counts, errors };
 }

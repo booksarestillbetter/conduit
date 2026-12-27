@@ -354,10 +354,10 @@ export const App: React.FC = () => {
   };
 
   // Clears the other filters so the list matches the dashboard's count.
-  const handleViewPending = () => {
+  const viewTorrentsWith = (status: string) => {
     setSearch('');
     setTrackerFilter('all');
-    setStatusFilter('pending');
+    setStatusFilter(status);
     handleNodeSelect('all');
   };
 
@@ -453,7 +453,8 @@ export const App: React.FC = () => {
               onNavigate={navigate}
               onViewDetails={(id) => setInspectCompoundId(id)}
               pendingFetches={pendingFetches}
-              onViewPending={handleViewPending}
+              onViewPending={() => viewTorrentsWith('pending')}
+              onViewErrors={() => viewTorrentsWith('error')}
             />
           )}
 

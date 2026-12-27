@@ -1,5 +1,6 @@
 // src/engines/pipeline.rs
 use crate::config::{ArrApp, ConfigManager};
+use crate::db::notices::NewNotice;
 use crate::db::{ArrGrabRecord, Database};
 use crate::engines::registry::{heartbeat_sleep, TaskHandle};
 use crate::notify::NotificationManager;
@@ -15,10 +16,15 @@ use tracing::{error, info, warn};
 /// disk, unmounted drive, missing files, ...). Never grounds for removing anything.
 const LOCAL_ERROR: i64 = 3;
 
-/// Above this many unregistered torrents on one node in a single pass (and above
-/// `MASS_FAILURE_SHARE` of its library), the tracker is the more likely problem, not the torrents.
+/// Above this many unregistered torrents at once, and above `MASS_FAILURE_SHARE` of a node's library
+/// or `TRACKER_FAILURE_SHARE` of what one tracker has there, something else is the more likely
+/// problem, not the torrents.
 const MASS_FAILURE_MIN: usize = 5;
-const MASS_FAILURE_SHARE: f64 = 0.02;
+const MASS_FAILURE_SHARE: f64 = 0.05;
+const TRACKER_FAILURE_SHARE: f64 = 0.5;
+
+/// Start of the keys of this engine's notices in the bell.
+const NOTICE_PREFIX: &str = "pipeline:";
 
 /// Most torrents this engine may remove per node within `REMOVAL_WINDOW`. Catches faults that
 /// trickle in slowly enough to stay under the mass-failure check.
@@ -47,6 +53,90 @@ fn unregistered_reason<'a>(
 
 fn is_mass_failure(faulty: usize, total: usize) -> bool {
     faulty > MASS_FAILURE_MIN && faulty as f64 > total as f64 * MASS_FAILURE_SHARE
+}
+
+/// Most of what a tracker has on a node is unregistered at once: the tracker is having problems. A
+/// tracker that dropped some torrents while serving the rest really dropped them.
+fn is_tracker_failure(faulty: usize, total: usize) -> bool {
+    faulty > MASS_FAILURE_MIN && faulty as f64 > total as f64 * TRACKER_FAILURE_SHARE
+}
+
+/// Each tracker of a torrent once, by host.
+fn tracker_hosts(trackers: &[fetcher_core::TrackerStat]) -> Vec<String> {
+    let mut hosts: Vec<String> = trackers.iter().map(|t| t.host.to_lowercase()).filter(|h| !h.is_empty()).collect();
+    hosts.sort_unstable();
+    hosts.dedup();
+    hosts
+}
+
+/// Nodes, and trackers on a node, where nothing may be removed right now, each with the reason.
+#[derive(Default)]
+struct Paused {
+    nodes: HashMap<String, String>,
+    trackers: HashMap<(String, String), String>,
+}
+
+impl Paused {
+    /// `faulty` lists the unregistered torrents as (node, tracker hosts).
+    fn assess<'a>(
+        faulty: impl IntoIterator<Item = (&'a str, &'a [String])>,
+        node_totals: &HashMap<String, usize>,
+        tracker_totals: &HashMap<(String, String), usize>,
+    ) -> Self {
+        let mut nodes: HashMap<&str, usize> = HashMap::new();
+        let mut trackers: HashMap<(String, String), usize> = HashMap::new();
+        for (node, hosts) in faulty {
+            *nodes.entry(node).or_default() += 1;
+            for host in hosts {
+                *trackers.entry((node.to_string(), host.clone())).or_default() += 1;
+            }
+        }
+        let mut paused = Self::default();
+        for (node, count) in nodes {
+            let total = node_totals.get(node).copied().unwrap_or(0);
+            if is_mass_failure(count, total) {
+                paused.nodes.insert(node.to_string(), format!("{count} of its {total} torrents were reported unregistered at once"));
+            }
+        }
+        for (key, count) in trackers {
+            let total = tracker_totals.get(&key).copied().unwrap_or(0);
+            if is_tracker_failure(count, total) {
+                paused.trackers.insert(key, format!("{count} of its {total} torrents were reported unregistered at once"));
+            }
+        }
+        paused
+    }
+
+    fn covers(&self, node: &str, hosts: &[String]) -> bool {
+        self.nodes.contains_key(node) || hosts.iter().any(|h| self.trackers.contains_key(&(node.to_string(), h.clone())))
+    }
+
+    /// What the bell says. `waiting` counts the torrents per node that are over the hourly limit.
+    fn notices(&self, waiting: &HashMap<String, usize>) -> Vec<NewNotice> {
+        let notice = |key: String, title: String, message: String| NewNotice { key, kind: "removals".into(), title, message, ..Default::default() };
+        let check = "Conduit won't remove any of them until this clears. Check whether the tracker is having problems; if it really dropped them, remove them on the Fetchers page under Errors.";
+        let mut out: Vec<NewNotice> = Vec::new();
+        for (node, why) in &self.nodes {
+            out.push(notice(format!("{NOTICE_PREFIX}node:{node}"), format!("Unregistered torrents aren't being removed from {node}"), format!("{why}. {check}")));
+        }
+        for ((node, host), why) in self.trackers.iter().filter(|((node, _), _)| !self.nodes.contains_key(node)) {
+            out.push(notice(
+                format!("{NOTICE_PREFIX}tracker:{node}:{host}"),
+                format!("{host} says most of its torrents on {node} are unregistered"),
+                format!("{why}. {check}"),
+            ));
+        }
+        for (node, count) in waiting {
+            let left = if *count == 1 { "1 more is waiting".to_string() } else { format!("{count} more are waiting") };
+            out.push(notice(
+                format!("{NOTICE_PREFIX}slow:{node}"),
+                format!("Removing unregistered torrents from {node} slowly"),
+                format!("Conduit removes at most {MAX_REMOVALS_PER_WINDOW} an hour, in case the tracker is wrong. {left}, and will be handled on its own as the hour passes."),
+            ));
+        }
+        out.sort_by(|a, b| a.key.cmp(&b.key));
+        out
+    }
 }
 
 /// Records a removal if the node still has budget for one; `false` means hands off.
@@ -186,8 +276,6 @@ pub async fn run_pipeline_loop(
     let _ = db.log_event("pipeline", "info", "🐕 Error Pipeline & MediaReplacer Engine started", None);
 
     let mut recent_removals: HashMap<String, Vec<Instant>> = HashMap::new();
-    // Nodes already reported as halted, so each incident alerts once rather than every tick.
-    let mut halted_nodes: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut checked_enrichment_hashes: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Torrents already dealt with ("node:hash"), so one that stays in place (auto-remove off)
     // isn't re-searched every 30 s. Entries go once the torrent is gone.
@@ -207,6 +295,7 @@ pub async fn run_pipeline_loop(
 
         let config = config_mgr.get().await;
         if !config.rule_pipeline.enabled {
+            let _ = db.notices_sync(NOTICE_PREFIX, &[]);
             continue;
         }
 
@@ -236,7 +325,6 @@ pub async fn run_pipeline_loop(
         let now_ts = chrono::Utc::now().timestamp();
         let mut candidates = Vec::new();
         let mut totals: HashMap<String, usize> = HashMap::new();
-        let mut unregistered: HashMap<String, usize> = HashMap::new();
         let mut matched = Vec::new();
         let mut name_counts: HashMap<String, usize> = HashMap::new();
 
@@ -254,8 +342,7 @@ pub async fn run_pipeline_loop(
                 return;
             }
             if let Some(reason) = unregistered_reason(t.error, &t.error_string, announces, regex) {
-                *unregistered.entry(t.node.clone()).or_default() += 1;
-                matched.push((t.clone(), reason));
+                matched.push((t.clone(), reason, tracker_hosts(&t.tracker_stats)));
             }
         });
 
@@ -289,23 +376,22 @@ pub async fn run_pipeline_loop(
             });
         }
 
-        let mut halted_now: HashMap<String, String> = HashMap::new();
-        for (node, count) in &unregistered {
-            let total = totals.get(node).copied().unwrap_or(0);
-            if is_mass_failure(*count, total) {
-                let sample = matched
-                    .iter()
-                    .find(|(t, _)| &t.node == node)
-                    .map(|(_, reason)| reason.clone())
-                    .unwrap_or_default();
-                halted_now.insert(node.clone(), format!("{count} of {total} torrents were reported unregistered at once (e.g. _{sample}_)"));
-            }
+        let mut tracker_totals: HashMap<(String, String), usize> = HashMap::new();
+        if !matched.is_empty() {
+            fetcher_pool.for_each_torrent(|t| {
+                for host in tracker_hosts(&t.tracker_stats) {
+                    *tracker_totals.entry((t.node.clone(), host)).or_default() += 1;
+                }
+            });
         }
+        let paused = Paused::assess(matched.iter().map(|(t, _, hosts)| (t.node.as_str(), hosts.as_slice())), &totals, &tracker_totals);
+        // Torrents left for later because the node's hourly limit is used up.
+        let mut waiting: HashMap<String, usize> = HashMap::new();
 
-        let present: std::collections::HashSet<String> = matched.iter().map(|(t, _)| format!("{}:{}", t.node, t.hash_string)).collect();
+        let present: std::collections::HashSet<String> = matched.iter().map(|(t, _, _)| format!("{}:{}", t.node, t.hash_string)).collect();
         handled.retain(|k| present.contains(k));
-        for (t, error_reason) in matched {
-            if halted_now.contains_key(&t.node) {
+        for (t, error_reason, hosts) in matched {
+            if paused.covers(&t.node, &hosts) {
                 continue;
             }
             let key = format!("{}:{}", t.node, t.hash_string);
@@ -313,10 +399,7 @@ pub async fn run_pipeline_loop(
                 continue;
             }
             if !take_removal_slot(recent_removals.entry(t.node.clone()).or_default(), Instant::now()) {
-                halted_now.insert(
-                    t.node.clone(),
-                    format!("{MAX_REMOVALS_PER_WINDOW} torrents were already removed in the last hour"),
-                );
+                *waiting.entry(t.node.clone()).or_default() += 1;
                 continue;
             }
 
@@ -408,17 +491,18 @@ pub async fn run_pipeline_loop(
             }
         }
 
-        for (node, why) in &halted_now {
-            if halted_nodes.insert(node.clone()) {
-                warn!("Error pipeline halted for node '{}': {}", node, why);
-                let msg = format!(
-                    "🛑 **Error Pipeline Halted**: node `{node}`: {why}.\nNothing more will be removed there until this clears. Check whether the tracker is having problems."
-                );
-                NotificationManager::dispatch(&config.notifications, "torrent.error_fixed", None, "Conduit Self-Healing Halted", &msg, Some("#e63946")).await;
-                let _ = db.log_event("pipeline_halted", "error", &format!("Error pipeline halted for '{node}': {why}"), None);
-            }
+        // Nothing listed yet (just started): a pause that is still going on isn't over.
+        if totals.is_empty() {
+            continue;
         }
-        halted_nodes.retain(|n| halted_now.contains_key(n));
+        // Each one alerts once, when it opens in the bell.
+        for n in db.notices_sync(NOTICE_PREFIX, &paused.notices(&waiting)).unwrap_or_default() {
+            let slow = n.key.starts_with("pipeline:slow:");
+            warn!("{}: {}", n.title, n.message);
+            let (title, icon) = if slow { ("Conduit Self-Healing Slowed", "⏳") } else { ("Conduit Self-Healing Paused", "🛑") };
+            NotificationManager::dispatch(&config.notifications, "torrent.error_fixed", None, title, &format!("{icon} **{}**: {}", n.title, n.message), Some("#e63946")).await;
+            let _ = db.log_event("pipeline_halted", if slow { "warn" } else { "error" }, &format!("{}: {}", n.title, n.message), None);
+        }
     }
 }
 
@@ -480,9 +564,61 @@ mod tests {
     fn many_failures_at_once_halt_the_node() {
         assert!(is_mass_failure(957, 957));
         assert!(is_mass_failure(50, 50));
-        assert!(is_mass_failure(40, 1349));
+        assert!(is_mass_failure(80, 1349));
+        assert!(!is_mass_failure(40, 1349), "3% can be one season replaced by a pack");
         assert!(!is_mass_failure(3, 3), "a tiny library can legitimately lose a few");
         assert!(!is_mass_failure(10, 1349));
+    }
+
+    fn assess(faulty: &[(&str, &[&str], usize)], nodes: &[(&str, usize)], trackers: &[(&str, &str, usize)]) -> Paused {
+        let rows: Vec<(&str, Vec<String>)> = faulty
+            .iter()
+            .flat_map(|(node, hosts, n)| std::iter::repeat_n((*node, hosts.iter().map(|h| h.to_string()).collect()), *n))
+            .collect();
+        Paused::assess(
+            rows.iter().map(|(n, h)| (*n, h.as_slice())),
+            &nodes.iter().map(|(n, c)| (n.to_string(), *c)).collect(),
+            &trackers.iter().map(|(n, h, c)| ((n.to_string(), h.to_string()), *c)).collect(),
+        )
+    }
+
+    #[test]
+    fn a_working_tracker_that_dropped_some_torrents_isnt_paused() {
+        let p = assess(&[("main", &["tv.example"], 35)], &[("main", 1505)], &[("main", "tv.example", 676)]);
+        assert!(!p.covers("main", &["tv.example".into()]));
+        assert!(p.notices(&HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn a_failing_tracker_pauses_only_its_own_torrents() {
+        let p = assess(
+            &[("main", &["broken.example"], 30), ("main", &["tv.example"], 2)],
+            &[("main", 1505)],
+            &[("main", "broken.example", 40), ("main", "tv.example", 676)],
+        );
+        assert!(p.covers("main", &["broken.example".into()]));
+        assert!(!p.covers("main", &["tv.example".into()]));
+        assert!(!p.covers("other", &["broken.example".into()]), "another fetcher is judged by itself");
+        let n = p.notices(&HashMap::new());
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].key, "pipeline:tracker:main:broken.example");
+        assert!(n[0].message.starts_with("30 of its 40 torrents"));
+    }
+
+    #[test]
+    fn above_the_limit_the_whole_fetcher_is_paused_and_says_so_once() {
+        let p = assess(&[("main", &["tv.example"], 60)], &[("main", 1000)], &[("main", "tv.example", 100)]);
+        assert!(p.covers("main", &["anything.example".into()]));
+        let keys: Vec<_> = p.notices(&HashMap::new()).into_iter().map(|n| n.key).collect();
+        assert_eq!(keys, ["pipeline:node:main"]);
+    }
+
+    #[test]
+    fn torrents_over_the_hourly_limit_are_announced() {
+        let n = Paused::default().notices(&HashMap::from([("main".to_string(), 25)]));
+        assert_eq!(n.len(), 1);
+        assert!(n[0].key.starts_with("pipeline:slow:"));
+        assert!(n[0].message.contains("25 more are waiting"));
     }
 
     #[test]

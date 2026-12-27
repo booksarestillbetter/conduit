@@ -81,6 +81,7 @@ once, and a message that can't be delivered is tried again for about 15 minutes.
 ### 🩹 Fixes what it safely can
 - **Unregistered torrents:** removed from the fetcher, blocklisted in the Arr app, and replaced by a search for
   just that movie, episode or season. Never a whole-series search, and never anything else a tracker complains about.
+  At most 10 an hour per fetcher, and none while a tracker or fetcher looks broken; the bell tells you when.
 - **Tracker outages:** when a tracker starts failing, Conduit pauses its torrents except one "canary", and
   resumes them all when the canary gets through. Torrents you paused stay paused.
 - **Space:** when a fetcher's disk runs low, Conduit removes the torrents with the longest seed time and highest

@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.41.5] - 2026-12-27
+
+### Changed
+- Unregistered torrents are now judged per tracker. If a tracker dropped some torrents but still serves the rest, Conduit keeps removing the dropped ones, at most 10 an hour. If more than half of what a tracker has on a fetcher is unregistered at once, only that tracker's torrents are left alone. The limit that stops all removals on a fetcher went from 2% to 5% of its torrents.
+- The dashboard's **Errors** number now includes finished torrents, like the mobile app's, and clicking it lists them.
+
+### Added
+- The bell now says when unregistered torrents aren't being removed, or are being removed slowly, and why. Before, only a chat message did, once.
+
+### Fixed
+- Removals could stop on a fetcher for good. When a season's episodes were dropped together and came to more than 2% of the fetcher, nothing there was removed any more, not even other unregistered torrents.
+
 ## [0.41.4] - 2026-12-25
 
 ### Changed

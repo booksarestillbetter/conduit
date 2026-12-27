@@ -216,6 +216,14 @@ Unchanged: when a tracker says a torrent is unregistered, the pipeline blocklist
 Arr app (found by infohash), removes the torrent from the fetcher, and searches for a replacement for
 just that movie, episode or season. Conduit never deletes library files.
 
+It goes carefully, because a broken tracker can call everything unregistered:
+
+- At most 10 torrents an hour are removed from each fetcher. The rest wait their turn.
+- If more than half of what one tracker has on a fetcher is unregistered at once, that tracker's torrents are left alone.
+- If more than 5% of a fetcher's torrents are, nothing is removed there.
+
+The last two only apply above 5 torrents. The bell shows any of these while it lasts.
+
 ## What Conduit doesn't do
 
 Seeding limits, pausing, queue order, tags and "force start" from the Arr app are accepted and ignored:

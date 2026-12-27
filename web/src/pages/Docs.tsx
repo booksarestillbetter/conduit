@@ -281,7 +281,7 @@ export const Docs: React.FC = () => {
                   <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-purple-500/20 text-purple-400 font-bold text-xs">3</div>
                   <div>
                     <h4 className="font-bold text-slate-200">Dead Torrent Blocklisted & Removed</h4>
-                    <p className="text-slate-400 mt-0.5">The release is blocklisted in the Arr app so it isn't grabbed again. The dead download and its data are removed from the fetcher node only (never from your media library; Sonarr/Radarr replace the library file when the new download imports), and an alert is sent to your Mattermost/Discord channels.</p>
+                    <p className="text-slate-400 mt-0.5">The release is blocklisted in the Arr app so it isn't grabbed again. The dead download and its data are removed from the fetcher node only (never from your media library; Sonarr/Radarr replace the library file when the new download imports), and an alert is sent to your Mattermost/Discord channels. Conduit removes at most 10 an hour from each fetcher. It leaves them all in place while more than half of a tracker's torrents, or more than 5% of a fetcher's, are unregistered at once, because then the tracker is probably at fault. The bell tells you when that happens.</p>
                   </div>
                 </div>
 
