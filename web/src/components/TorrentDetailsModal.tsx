@@ -262,13 +262,14 @@ export const TorrentDetailsModal: React.FC<TorrentDetailsModalProps> = ({ compou
     if (!compoundId || !torrent?.hash_string || !migrateTarget) return;
     setMigrating(true);
     try {
-      await migrateTorrent({
+      const moved = await migrateTorrent({
         source_node: compoundId.split(':')[0],
         target_node: migrateTarget,
         hash: torrent.hash_string,
         delete_source_torrent: migrateDeleteSource,
         delete_source_data: migrateDeleteSource && migrateDeleteData,
       });
+      if (moved.note) notify(moved.note);
       setShowMigrate(false);
       onClose();
     } catch (e: any) {
@@ -1486,6 +1487,7 @@ export const TorrentDetailsModal: React.FC<TorrentDetailsModalProps> = ({ compou
               Adds this torrent to the target node (from its magnet link) and optionally removes it from{' '}
               <strong className="text-slate-300">{compoundId?.split(':')[0]}</strong>. Any existing downloaded data
               is not copied automatically — the target node will re-fetch or re-verify it.
+              If you remove it from here and the target belongs to another zone, it also moves to that zone's Sonarr, Radarr or Lidarr queue.
             </p>
 
             <div className="space-y-1.5">

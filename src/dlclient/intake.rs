@@ -500,6 +500,10 @@ pub async fn watch_pass(config: &AppConfig, pool: &Arc<FetcherPool>, db: &Databa
             let label = inst.label(config);
             let hash = rel.hash.clone();
             let name = rel.name.clone();
+            if let Some(msg) = claim(config, db, &inst, &hash, matched.as_ref()) {
+                let _ = db.log_event("dlclient", "info", &msg, None);
+                continue;
+            }
             match submit(db, pool, config, &inst, rel, Added { category: category(config, &inst), paused: false, origin: Some("watch"), needs_match: matched.is_none() }).await {
                 Ok(false) => {
                     let _ = db.log_event("dlclient", "info", &format!("'{name}' from {shown} was already being downloaded"), None);
@@ -965,11 +969,21 @@ pub async fn match_download(config: &AppConfig, db: &Database, hash: &str, pick:
         return Err("That download is already finished with".into());
     }
     let (inst, m) = picked(config, pick, &item.name).await?;
+    item.release_title = Some(readable_title(&m, &item.name));
+    refile(config, db, &mut item, &inst, Some(&m))?;
+    let msg = format!("'{}' is '{}' now, and in {}'s queue", item.name, m.title, inst.label(config));
+    let _ = db.log_event("dlclient", "info", &msg, None);
+    Ok(msg)
+}
+
+/// Puts a download in an instance's queue, and takes it out of the one it was in. Without a
+/// match, it waits there for someone to say what it is.
+fn refile(config: &AppConfig, db: &Database, item: &mut DlItem, inst: &Instance, m: Option<&Match>) -> Result<(), String> {
+    let elsewhere = item.app != inst.app.key() || item.zone_id != inst.zone;
     item.app = inst.app.key().into();
     item.zone_id = inst.zone.clone();
-    item.category = category(config, &inst);
-    item.release_title = Some(readable_title(&m, &item.name));
-    item.needs_match = false;
+    item.category = category(config, inst);
+    item.needs_match = m.is_none();
     item.message = None;
     item.can_replace = false;
     item.import_attempts = 0;
@@ -980,13 +994,76 @@ pub async fn match_download(config: &AppConfig, db: &Database, hash: &str, pick:
         item.staged_at = Some(Utc::now());
         item.ready_at = None;
     }
-    db.dl_save(&item).map_err(|e| e.to_string())?;
-    add_grab(db, &inst, &item);
-    record_match(db, &inst, &item, &m);
+    db.dl_save(item).map_err(|e| e.to_string())?;
+    if elsewhere {
+        // The instance it left won't import it, so nobody should wait for that.
+        let _ = db.grab_watch_update_open(|w| {
+            if w.is_download(&item.hash) && (w.app != item.app || w.zone_id != item.zone_id) {
+                w.closed = true;
+            }
+        });
+        db.grab_changes_zone(&item.hash, item.zone_id.as_deref()).map_err(|e| e.to_string())?;
+    }
+    add_grab(db, inst, item);
+    if let Some(m) = m {
+        record_match(db, inst, item, m);
+    }
     super::engine::wake();
-    let msg = format!("'{}' is '{}' now, and in {}'s queue", item.name, m.title, inst.label(config));
+    Ok(())
+}
+
+fn uses(config: &AppConfig, inst: &Instance, node: &str) -> bool {
+    route(config, inst).is_ok_and(|(f, _)| f.iter().any(|n| n == node))
+}
+
+/// Someone moved a torrent to another fetcher. If that fetcher works for another zone's Arr app,
+/// the download joins that app's queue. Says what happened, when there's something to say.
+pub async fn moved(config: &AppConfig, db: &Database, hash: &str, node: &str) -> Option<String> {
+    let mut item = db.dl_get(hash).ok().flatten().filter(|i| i.status == "added")?;
+    let app = ArrApp::from_key(&item.app)?;
+    let from = Instance { app, zone: item.zone_id.clone() };
+    item.node = Some(node.to_string());
+    if uses(config, &from, node) {
+        let _ = db.dl_save(&item);
+        return None;
+    }
+    let from = from.label(config);
+    let Some(inst) = instances_on(config, app, node).into_iter().next() else {
+        let _ = db.dl_save(&item);
+        let msg = format!("'{}' is still in {from}'s queue: no {} instance sends its downloads to {node}", item.name, app.label());
+        let _ = db.log_event("dlclient", "warn", &msg, None);
+        return Some(msg);
+    };
+    let to = inst.label(config);
+    // If the app can't answer now, the bell asks what it is instead.
+    let m = look_up(config, &inst, &item.name).await.unwrap_or_else(|e| {
+        warn!("Couldn't match '{}': {e}", item.name);
+        None
+    });
+    let msg = match refile(config, db, &mut item, &inst, m.as_ref()) {
+        Ok(()) if m.is_some() => format!("'{}' moved from {from}'s queue to {to}'s", item.name),
+        Ok(()) => format!("'{}' left {from}'s queue, but {to} doesn't recognise it. Pick what it is from the bell.", item.name),
+        Err(e) => format!("'{}' is still in {from}'s queue: {e}", item.name),
+    };
     let _ = db.log_event("dlclient", "info", &msg, None);
-    Ok(msg)
+    Some(msg)
+}
+
+/// A file dropped in a watch folder is for a download another instance has. If its fetcher works
+/// for this folder's instance, the download changes hands instead of being ignored.
+fn claim(config: &AppConfig, db: &Database, inst: &Instance, hash: &str, m: Option<&Match>) -> Option<String> {
+    let mut item = db.dl_get(hash).ok().flatten()?;
+    let active = matches!(item.status.as_str(), "added" | "staged" | "ready");
+    let theirs = item.app != inst.app.key() || item.zone_id != inst.zone;
+    if !active || !theirs || !item.node.as_deref().is_some_and(|n| uses(config, inst, n)) {
+        return None;
+    }
+    let from = Instance { app: ArrApp::from_key(&item.app)?, zone: item.zone_id.clone() };
+    if item.node.as_deref().is_some_and(|n| uses(config, &from, n)) {
+        return None; // both use that fetcher: it's where it belongs
+    }
+    refile(config, db, &mut item, inst, m).ok()?;
+    Some(format!("'{}' moved from {}'s queue to {}'s", item.name, from.label(config), inst.label(config)))
 }
 
 #[cfg(test)]
@@ -1001,6 +1078,137 @@ mod tests {
         assert_eq!(guess_app("Barkfast.Club.1985.2160p.UHD.BluRay.REMUX.FLAC.2.0"), Some(ArrApp::Radarr));
         assert_eq!(guess_app("The Howlers - Moonlight [FLAC]"), Some(ArrApp::Lidarr));
         assert_eq!(guess_app("some-linux-distro.iso"), None);
+    }
+
+    /// A global Radarr on `Kennel` and a 4K one on `Kennel 4K`, which answers `/parse` with `answer`.
+    async fn two_radarrs(answer: serde_json::Value) -> (tempfile::TempDir, Database, AppConfig) {
+        use axum::{routing::get, Json, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route("/api/v3/parse", get(move || async move { Json(answer) }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let node = json!({"name": "Radarr", "base_url": url, "api_key": "k"});
+        let mut c = AppConfig::default();
+        c.radarr.primary = Some(serde_json::from_value(node.clone()).unwrap());
+        c.radarr.enabled = true;
+        c.zones.push(crate::config::ZoneConfig {
+            id: "4K".into(),
+            name: "4K Library".into(),
+            radarr: Some(serde_json::from_value(node).unwrap()),
+            fetcher_node_names: vec!["Kennel 4K".into()],
+            ..Default::default()
+        });
+        for n in ["Kennel", "Kennel 4K"] {
+            let node = json!({"client_type": "transmission", "name": n, "host": "127.0.0.1", "port": 1, "rpc_path": "/", "use_ssl": false, "enabled": true});
+            c.nodes.insert(n.into(), serde_json::from_value(node).unwrap());
+        }
+        for (zone, fetcher, to) in [(None, "Kennel", "/queue"), (Some("4K".to_string()), "Kennel 4K", "/queue4k")] {
+            c.download_clients.push(crate::config::DownloadClientConfig {
+                app: "radarr".into(),
+                zone,
+                fetchers: vec![fetcher.into()],
+                path_from: "/media/queue".into(),
+                path_to: to.into(),
+                arr_client_id: Some(1),
+                ..Default::default()
+            });
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::init(dir.path().join("t.db"), Some("secret")).unwrap();
+        (dir, db, c)
+    }
+
+    /// Barkfast Club, matched in the global Radarr as movie 7 and downloading on `node`.
+    fn downloading(db: &Database, c: &AppConfig, node: &str) -> String {
+        let hash = "ab".repeat(20);
+        let now = Utc::now();
+        let mut item = DlItem {
+            hash: hash.clone(),
+            name: "Barkfast.Club.1985.2160p.WEB-DL.mkv".into(),
+            node: Some(node.into()),
+            status: "added".into(),
+            origin: Some("watch".into()),
+            added_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        let m = Match { title: "Barkfast Club".into(), movie_id: Some(7), ..Default::default() };
+        refile(c, db, &mut item, &Instance { app: ArrApp::Radarr, zone: None }, Some(&m)).unwrap();
+        hash
+    }
+
+    #[tokio::test]
+    async fn a_moved_download_changes_queues() {
+        let (_dir, db, c) = two_radarrs(json!({"movie": {"id": 70, "title": "Barkfast Club", "year": 1985}})).await;
+        let hash = downloading(&db, &c, "Kennel");
+        // Still a fetcher of the same Radarr: nothing changes hands.
+        assert_eq!(moved(&c, &db, &hash, "Kennel").await, None);
+        assert_eq!(db.dl_list_for_instance("radarr", None).unwrap().len(), 1);
+
+        let said = moved(&c, &db, &hash, "Kennel 4K").await.unwrap();
+        assert!(said.contains("moved from"), "{said}");
+        assert!(db.dl_list_for_instance("radarr", None).unwrap().is_empty());
+        let item = db.dl_list_for_instance("radarr", Some("4K")).unwrap().remove(0);
+        assert_eq!((item.node.as_deref(), item.needs_match, item.origin.as_deref()), (Some("Kennel 4K"), false, Some("watch")));
+        let g = db.find_arr_grab_by_hash_or_name(&hash, "").unwrap().unwrap();
+        assert_eq!((g.zone_id.as_deref(), g.movie_id), (Some("4K"), Some(70)));
+        // Only the 4K library is waited for now.
+        let open = db.grab_watch_open().unwrap();
+        assert_eq!(open.iter().map(|w| w.zone_id.as_deref()).collect::<Vec<_>>(), [Some("4K")]);
+    }
+
+    #[tokio::test]
+    async fn a_moved_download_nobody_knows_waits_for_a_match() {
+        let (_dir, db, c) = two_radarrs(json!({"movie": null})).await;
+        let hash = downloading(&db, &c, "Kennel");
+        let said = moved(&c, &db, &hash, "Kennel 4K").await.unwrap();
+        assert!(said.contains("doesn't recognise it"), "{said}");
+        let item = db.dl_get(&hash).unwrap().unwrap();
+        assert_eq!((item.zone_id.as_deref(), item.needs_match), (Some("4K"), true));
+        let g = db.find_arr_grab_by_hash_or_name(&hash, "").unwrap().unwrap();
+        assert_eq!((g.zone_id.as_deref(), g.movie_id), (Some("4K"), None));
+        assert!(db.grab_watch_open().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_first_library_keeps_its_own_history() {
+        let (_dir, db, c) = two_radarrs(json!({"movie": {"id": 70, "title": "Barkfast Club"}})).await;
+        // An older copy, imported in the global Radarr, whose record the new grab went into.
+        let old = "cd".repeat(20);
+        let global = Instance { app: ArrApp::Radarr, zone: None };
+        add_grab(&db, &global, &DlItem { hash: old.clone(), name: "Barkfast.Club.1985.1080p".into(), ..Default::default() });
+        let mut g = db.find_arr_grab_by_hash_or_name(&old, "").unwrap().unwrap();
+        (g.movie_id, g.status) = (Some(7), "imported".into());
+        db.save_arr_grab(&g).unwrap();
+        let hash = downloading(&db, &c, "Kennel");
+        assert_eq!(db.find_arr_grab_by_hash_or_name(&hash, "").unwrap().unwrap().id, old, "one record per movie");
+
+        moved(&c, &db, &hash, "Kennel 4K").await.unwrap();
+        let g = db.find_arr_grab_by_hash_or_name(&hash, "").unwrap().unwrap();
+        assert_eq!((g.zone_id.as_deref(), g.movie_id, g.status.as_str()), (Some("4K"), Some(70), "fetched"));
+        let g = db.find_arr_grab_by_hash_or_name(&old, "").unwrap().unwrap();
+        assert_eq!((g.zone_id.as_deref(), g.movie_id, g.status.as_str()), (None, Some(7), "imported"));
+    }
+
+    #[tokio::test]
+    async fn a_watch_folder_claims_a_download_filed_under_the_wrong_zone() {
+        let (_dir, db, c) = two_radarrs(json!({})).await;
+        let uhd = Instance { app: ArrApp::Radarr, zone: Some("4K".into()) };
+        let m = Match { title: "Barkfast Club".into(), movie_id: Some(70), ..Default::default() };
+        // On the global Radarr's own fetcher, it stays where it is.
+        let hash = downloading(&db, &c, "Kennel");
+        assert_eq!(claim(&c, &db, &uhd, &hash, Some(&m)), None);
+        // On the 4K fetcher and already finished: the 4K Radarr looks for it where it sees that folder.
+        let mut item = db.dl_get(&hash).unwrap().unwrap();
+        item.node = Some("Kennel 4K".into());
+        item.status = "staged".into();
+        item.fetcher_path = Some("/media/queue/movieUHDqueue/bc".into());
+        item.content_path = Some("/queue/movieUHDqueue/bc".into());
+        db.dl_save(&item).unwrap();
+        assert!(claim(&c, &db, &uhd, &hash, Some(&m)).is_some());
+        let item = db.dl_get(&hash).unwrap().unwrap();
+        assert_eq!((item.zone_id.as_deref(), item.content_path.as_deref(), item.status.as_str()), (Some("4K"), Some("/queue4k/movieUHDqueue/bc"), "staged"));
+        assert_eq!(claim(&c, &db, &uhd, &hash, Some(&m)), None, "already there");
     }
 
     #[test]

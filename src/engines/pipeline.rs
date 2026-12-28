@@ -3,6 +3,7 @@ use crate::config::{ArrApp, ConfigManager};
 use crate::db::notices::NewNotice;
 use crate::db::{ArrGrabRecord, Database};
 use crate::engines::registry::{heartbeat_sleep, TaskHandle};
+use crate::engines::sonarr_search::{self, Replacement, SeasonGap};
 use crate::notify::NotificationManager;
 use crate::fetcher::FetcherPool;
 use regex::Regex;
@@ -173,6 +174,40 @@ fn another_tracker_works(trackers: &[fetcher_core::TrackerStat], unregistered: &
         && trackers.iter().any(|t| t.last_announce_succeeded && !unregistered.is_match(&t.last_announce_result))
 }
 
+/// What came of looking for a replacement.
+enum Searched {
+    No,
+    Yes,
+    /// Not needed: the library has the whole finished season.
+    HaveSeason(i64),
+    /// A finished season with episodes missing: a season pack is looked for.
+    Gap(SeasonGap),
+}
+
+/// Seasons a pack was looked for lately, so ten dropped episodes don't ask for the same one ten times.
+fn season_asked(base: &str, gap: &SeasonGap) -> bool {
+    type Asked = HashMap<(String, i64, i64), Instant>;
+    static ASKED: std::sync::LazyLock<parking_lot::Mutex<Asked>> = std::sync::LazyLock::new(Default::default);
+    let mut asked = ASKED.lock();
+    asked.retain(|_, at| at.elapsed() < Duration::from_secs(24 * 3600));
+    asked.insert((base.to_string(), gap.series_id, gap.season), Instant::now()).is_some()
+}
+
+/// Asking every indexer takes a while, so it doesn't hold up the pipeline.
+fn fill_season(db: &Database, base: String, api_key: String, gap: SeasonGap, name: String, hash: String) {
+    let db = db.clone();
+    tokio::spawn(async move {
+        let client = crate::net::pooled(Duration::from_secs(180));
+        let (level, said) = match sonarr_search::complete_season(&client, &base, &api_key, &gap).await {
+            Ok(said) => ("info", said),
+            Err(why) => ("warn", format!("Couldn't look for a season pack: {why}")),
+        };
+        info!("After '{name}' was dropped: {said}");
+        let _ = db.log_event("season_pack", level, &format!("After '{name}' was dropped: {said}"), None);
+        db.notice_info(&format!("Season {}: {name}", gap.season), &format!("{said}."), Some(&hash));
+    });
+}
+
 /// The Arr instance a grab belongs to, with what's needed to blocklist and re-search it.
 struct ArrTarget<'a> {
     app_name: &'static str,
@@ -230,13 +265,15 @@ impl<'a> ArrTarget<'a> {
         }
     }
 
-    async fn search(&self, client: &reqwest::Client, grab: &ArrGrabRecord, torrent_name: &str) -> bool {
+    async fn search(&self, client: &reqwest::Client, grab: &ArrGrabRecord, torrent_name: &str) -> Searched {
         let body = if self.app_name == "Sonarr" {
-            match crate::engines::sonarr_search::command_for_grab(client, &self.base, self.api_key, grab, torrent_name).await {
-                Ok(cmd) => cmd,
+            match sonarr_search::replacement_for(client, &self.base, self.api_key, grab, torrent_name).await {
+                Ok(Replacement::Search(cmd)) => cmd,
+                Ok(Replacement::HaveSeason(season)) => return Searched::HaveSeason(season),
+                Ok(Replacement::CompleteSeason(gap)) => return Searched::Gap(gap),
                 Err(why) => {
                     info!("Not asking Sonarr to search for a replacement for '{}': {why}", grab.release_title);
-                    return false;
+                    return Searched::No;
                 }
             }
         } else {
@@ -244,23 +281,23 @@ impl<'a> ArrTarget<'a> {
                 Some(cmd) => cmd.clone(),
                 None => {
                     info!("Not asking {} to search for a replacement for '{}': no album or movie is recorded", self.app_name, grab.release_title);
-                    return false;
+                    return Searched::No;
                 }
             }
         };
         let url = format!("{}{}/command", self.base, self.api);
         match client.post(&url).header("X-Api-Key", self.api_key).json(&body).send().await {
             Ok(res) if res.status().is_success() => {
-                info!("Asked {} to search for a replacement for '{}'", self.app_name, grab.release_title);
-                true
+                info!("Asked {} to search for a replacement for '{torrent_name}'", self.app_name);
+                Searched::Yes
             }
             Ok(res) => {
                 warn!("{} search command returned status {}", self.app_name, res.status());
-                false
+                Searched::No
             }
             Err(e) => {
                 error!("Failed to contact {} for MediaReplacer: {}", self.app_name, crate::net::error_text(&e));
-                false
+                Searched::No
             }
         }
     }
@@ -452,9 +489,22 @@ pub async fn run_pipeline_loop(
 
             // 4. Then search for a replacement, once.
             let mut re_searched = false;
+            let mut note = String::new();
             if let (Some(arr), Some(grab)) = (&arr, &grab) {
-                re_searched = arr.search(&client, grab, &t.name).await;
-                if re_searched {
+                match arr.search(&client, grab, &t.name).await {
+                    Searched::No => {}
+                    Searched::Yes => re_searched = true,
+                    Searched::HaveSeason(season) => note = format!(" Your library has all of season {season}, so nothing was searched."),
+                    Searched::Gap(gap) => {
+                        re_searched = true;
+                        note = format!(" Season {} is over and your library lacks some of it, so it's looking for those episodes or a season pack.", gap.season);
+                        if !season_asked(&arr.base, &gap) {
+                            fill_season(&db, arr.base.clone(), arr.api_key.to_string(), gap, t.name.clone(), t.hash_string.clone());
+                        }
+                    }
+                }
+                // A record that is about another episode isn't this one's to change.
+                if re_searched && !(arr.app_name == "Sonarr" && sonarr_search::is_about_another(grab, &t.name)) {
                     let _ = db.mark_grab_status(&grab.id, "replaced", true);
                 }
             }
@@ -473,7 +523,7 @@ pub async fn run_pipeline_loop(
                         "🔎 **MediaReplacer**: Torrent `{}` on `{}` is unregistered (_{}_). Asked {} to search for a replacement; the torrent was left in place (auto-remove is off).",
                         t.name, t.node, error_reason, arr.as_ref().map(|a| a.app_name).unwrap_or("the Arr app")
                     ),
-                };
+                } + &note;
 
                 NotificationManager::dispatch(&config.notifications, "torrent.error_fixed", None, "Conduit Self-Healing Alert", &msg, Some("#e63946")).await;
                 let _ = db.log_event(
@@ -487,7 +537,7 @@ pub async fn run_pipeline_loop(
                     (true, false) => "Its tracker no longer has it. Removed it from the fetcher.",
                     _ => "Its tracker no longer has it. Searched for a replacement.",
                 };
-                db.notice_info(&format!("Unregistered: {}", t.name), what, Some(&t.hash_string));
+                db.notice_info(&format!("Unregistered: {}", t.name), &format!("{what}{note}"), Some(&t.hash_string));
             }
         }
 

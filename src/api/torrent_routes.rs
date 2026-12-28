@@ -920,6 +920,7 @@ pub async fn migrate_torrent(
     _auth: RequireTorrentsWrite,
     State(pool): State<Arc<FetcherPool>>,
     State(db): State<Database>,
+    State(config_mgr): State<crate::config::ConfigManager>,
     Json(payload): Json<MigrateTorrentPayload>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     // Moving a torrent onto the node it's already on would add it again and then (optionally)
@@ -969,8 +970,17 @@ pub async fn migrate_torrent(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Failed to add torrent to target node '{}': {}", payload.target_node, e)}))))?;
 
     // 5. Optionally remove from source node
+    let mut note = None;
     if payload.delete_source_torrent {
-        let _ = source_client.remove_torrents(&[torrent.id], payload.delete_source_data).await;
+        note = match source_client.remove_torrents(&[torrent.id], payload.delete_source_data).await {
+            // Its Arr app may be another one now: each zone has its own fetchers.
+            Ok(()) => crate::dlclient::intake::moved(config_mgr.get().await.as_ref(), &db, &torrent.hash_string, &payload.target_node).await,
+            Err(e) => {
+                let msg = format!("'{}' was added to {}, but {} didn't remove it: {e}", torrent.name, payload.target_node, payload.source_node);
+                let _ = db.log_event("torrent_migration", "warn", &msg, None);
+                Some(msg)
+            }
+        };
     }
 
     let log_msg = format!("Migrated torrent '{}' ({}) from node '{}' to node '{}'", torrent.name, torrent.hash_string, payload.source_node, payload.target_node);
@@ -981,7 +991,8 @@ pub async fn migrate_torrent(
         "name": torrent.name,
         "hash": torrent.hash_string,
         "source_node": payload.source_node,
-        "target_node": payload.target_node
+        "target_node": payload.target_node,
+        "note": note
     })))
 }
 

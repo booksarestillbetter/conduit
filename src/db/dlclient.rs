@@ -197,6 +197,47 @@ impl Database {
         })
     }
 
+    /// A download leaves one Arr instance for another: its grab record goes to `zone` without the
+    /// first instance's ids. A record that also tells of other downloads stays with that instance,
+    /// as it was before this one.
+    pub fn grab_changes_zone(&self, hash: &str, zone: Option<&str>) -> anyhow::Result<()> {
+        let hash = hash.to_ascii_lowercase();
+        self.with_write(|conn| {
+            let tx = conn.transaction()?;
+            let ids = tx
+                .prepare("SELECT id FROM arr_grabs WHERE LOWER(download_id) = ?1")?
+                .query_map(params![hash], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for id in ids {
+                let before: Option<(String, Option<String>)> = tx
+                    .query_row(
+                        "SELECT status, download_id FROM arr_grab_history WHERE grab_id = ?1 AND LOWER(COALESCE(download_id, '')) != ?2 \
+                         ORDER BY created_at DESC, id DESC LIMIT 1",
+                        params![id, hash],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                match before.filter(|_| id != hash) {
+                    Some((status, download)) => {
+                        tx.execute("UPDATE arr_grabs SET status = ?2, download_id = ?3 WHERE id = ?1", params![id, status, download])?;
+                    }
+                    None => {
+                        tx.execute(
+                            "UPDATE arr_grabs SET id = ?2, zone_id = ?3, movie_id = NULL, series_id = NULL, artist_id = NULL, album_id = NULL, \
+                             season_number = NULL, episode_numbers = NULL, episode_ids = NULL WHERE id = ?1",
+                            params![id, hash, zone],
+                        )?;
+                        tx.execute("UPDATE arr_grab_history SET grab_id = ?2 WHERE grab_id = ?1", params![id, hash])?;
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })?;
+        self.invalidate_grab_cache();
+        Ok(())
+    }
+
     /// Forgets finished items after `days`.
     pub fn dl_prune(&self, days: i64) -> anyhow::Result<usize> {
         let cutoff = (Utc::now() - chrono::Duration::days(days)).to_rfc3339();

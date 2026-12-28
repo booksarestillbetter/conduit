@@ -96,7 +96,9 @@ async fn tick(config: &AppConfig, pool: &FetcherPool, db: &Database) {
     }
     let live = live_map(pool, &items);
     let now = Utc::now();
-    for mut item in items {
+    for listed in items {
+        // As it is now: it may have changed hands while the ones before it were being checked.
+        let Ok(Some(mut item)) = db.dl_get(&listed.hash) else { continue };
         let before = item.clone();
         let label = instance(&item).label(config);
         if item.release_title.is_none() {

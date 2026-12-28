@@ -76,6 +76,16 @@ set **Per-Node Media Folder Overrides** for the 4K fetcher (Settings → Node Me
 `/media/queue/movieUHDqueue/`, TV → `/media/queue/tvUHDqueue/`. Everything from that fetcher then goes to the
 4K folders, and Check lists only those.
 
+## Moving a download to another zone's fetcher
+
+Migrating a torrent (torrent details → Migrate) and removing it from its old fetcher also moves an unfinished
+download to the Arr app that uses the new fetcher, for example from Radarr to Radarr 4K. If that app doesn't
+recognise it, the bell asks what it is. If you moved the torrent some other way, drop its `.torrent` file in the
+other zone's watch folder: Conduit moves the download it already has instead of adding it again.
+
+In the Arr app itself, *Ignore Download* only hides an entry there. Conduit isn't told, and keeps the download
+filed under that app.
+
 ## Torrents you add yourself
 
 Settings → Arr Stack → **Torrents you add yourself** covers what didn't come from an Arr app. Both parts are
@@ -215,6 +225,14 @@ Lidarr imports that need help have to be finished in Lidarr (Activity → Queue)
 Unchanged: when a tracker says a torrent is unregistered, the pipeline blocklists the release in the
 Arr app (found by infohash), removes the torrent from the fetcher, and searches for a replacement for
 just that movie, episode or season. Conduit never deletes library files.
+
+Episodes of a finished season (its finale has aired, or nothing new for 30 days) are different, because trackers
+often drop them for a season pack. If the library has the whole season, nothing is searched. If episodes are missing,
+Conduit has Sonarr get them by themselves, monitored or not. When no indexer has them any more, it picks the first
+season pack that has them all and that Sonarr objects to only because the library already has the other episodes, and
+Sonarr replaces the season with it. A file Sonarr scores higher than the pack's (a proper, or by custom formats) stays.
+If every pack is lower quality than what the library has, one is grabbed for the missing episodes only. This is done at
+most once a day per season.
 
 It goes carefully, because a broken tracker can call everything unregistered:
 

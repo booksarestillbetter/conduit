@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.41.6] - 2026-12-28
+
+### Changed
+- **Dropped episodes of a finished season are handled as a season.** Trackers often remove single episodes once a season
+  pack is out. If your library has the whole season, Conduit removes the torrent and searches for nothing. If episodes
+  are missing, it has Sonarr get them by themselves, or, when no indexer has them any more, a season pack to replace the
+  whole season. A pack of lower quality than what you have only fills the gap. This happens at most once a day per
+  season. Seasons still airing work as before.
+
+### Fixed
+- **Migrating a torrent to another zone's fetcher now moves it to that zone's Sonarr, Radarr or Lidarr too.** Only the
+  torrent moved before: the old app kept tracking it, and the new one never heard of it, so it wouldn't have been
+  imported. If the new app doesn't recognise it, the bell asks what it is. This needs "Remove torrent from source node".
+- Dropping a torrent in a zone's watch folder now also takes over a download that is already on that zone's fetcher but
+  filed under another zone. It used to be ignored as "already being downloaded".
+- A replacement search could be for the wrong episode when the saved record of a download was about another one. The
+  episode in the torrent's own name now decides.
+- Migrating says so when the old fetcher didn't remove the torrent, instead of leaving it there silently.
+- Picking a different zone for a download in the bell no longer leaves Conduit waiting for the first one to import it,
+  and its record no longer keeps the first app's movie or show number.
+
 ## [0.41.5] - 2026-12-27
 
 ### Changed

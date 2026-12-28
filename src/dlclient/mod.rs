@@ -705,7 +705,7 @@ pub struct ReplacePreview {
 }
 
 /// Where a quality stands in a profile (higher is better). `id` may also be a group's.
-fn quality_rank(profile: &serde_json::Value, id: i64) -> Option<usize> {
+pub(crate) fn quality_rank(profile: &serde_json::Value, id: i64) -> Option<usize> {
     profile["items"].as_array()?.iter().position(|i| {
         i["quality"]["id"].as_i64() == Some(id) || i["id"].as_i64() == Some(id) || i["items"].as_array().is_some_and(|g| g.iter().any(|q| q["quality"]["id"].as_i64() == Some(id)))
     })
