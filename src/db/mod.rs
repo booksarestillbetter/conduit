@@ -911,6 +911,20 @@ impl Database {
             tx.commit()?;
             tracing::info!("Database data fixes applied (schema version 3): removed the raw webhook data from {cleared} grab history row(s)");
         }
+        if version < 4 {
+            // Shows were once filed on the record of a movie with a similar title. The movie kept the
+            // show's season, episode and TVDB id, and was shown as an episode.
+            let tx = conn.unchecked_transaction()?;
+            let cleared = tx.execute(
+                "UPDATE arr_grabs SET season_number = NULL, episode_numbers = NULL, episode_ids = NULL, series_id = NULL, tvdb_id = NULL
+                 WHERE item_type = 'movie' AND movie_id IS NOT NULL
+                   AND (season_number IS NOT NULL OR episode_numbers IS NOT NULL OR episode_ids IS NOT NULL)",
+                [],
+            )?;
+            tx.execute_batch("PRAGMA user_version = 4")?;
+            tx.commit()?;
+            tracing::info!("Database data fixes applied (schema version 4): removed a show's episode from {cleared} movie record(s)");
+        }
         // Start with an empty -wal file (it keeps its old size otherwise).
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
         // Give the space back when at least a quarter of the file is unused (after the cleanup
@@ -1691,9 +1705,9 @@ impl Database {
                     indexer = COALESCE(excluded.indexer, arr_grabs.indexer),
                     movie_id = COALESCE(arr_grabs.movie_id, excluded.movie_id),
                     series_id = COALESCE(arr_grabs.series_id, excluded.series_id),
-                    season_number = COALESCE(excluded.season_number, arr_grabs.season_number),
-                    episode_numbers = COALESCE(excluded.episode_numbers, arr_grabs.episode_numbers),
-                    episode_ids = COALESCE(excluded.episode_ids, arr_grabs.episode_ids),
+                    season_number = CASE WHEN excluded.item_type = 'movie' THEN NULL ELSE COALESCE(excluded.season_number, arr_grabs.season_number) END,
+                    episode_numbers = CASE WHEN excluded.item_type = 'movie' THEN NULL ELSE COALESCE(excluded.episode_numbers, arr_grabs.episode_numbers) END,
+                    episode_ids = CASE WHEN excluded.item_type = 'movie' THEN NULL ELSE COALESCE(excluded.episode_ids, arr_grabs.episode_ids) END,
                     title = COALESCE(excluded.title, arr_grabs.title),
                     year = COALESCE(excluded.year, arr_grabs.year),
                     overview = COALESCE(excluded.overview, arr_grabs.overview),
@@ -2449,7 +2463,13 @@ impl Database {
                     OR (tmdb_id IS NOT NULL AND ?4 IS NOT NULL AND tmdb_id = ?4)
                     OR (tvdb_id IS NOT NULL AND ?5 IS NOT NULL AND tvdb_id = ?5)
                     OR (?6 != '' AND COALESCE(title, '') != ''
-                        AND (LOWER(title) = LOWER(?6) OR instr(LOWER(?6), LOWER(title)) > 0 OR instr(LOWER(title), LOWER(?6)) > 0)))
+                        AND (LOWER(title) = LOWER(?6)
+                             -- One title inside the other: whole words only (\"Fetch\" isn't \"Fetching\"),
+                             -- and never when an id says they're different.
+                             OR ((instr(' ' || REPLACE(REPLACE(LOWER(?6), ':', ''), ',', '') || ' ', ' ' || REPLACE(REPLACE(LOWER(title), ':', ''), ',', '') || ' ') > 0
+                                  OR instr(' ' || REPLACE(REPLACE(LOWER(title), ':', ''), ',', '') || ' ', ' ' || REPLACE(REPLACE(LOWER(?6), ':', ''), ',', '') || ' ') > 0)
+                                 AND (?4 IS NULL OR tmdb_id IS NULL OR tmdb_id = ?4)
+                                 AND (?5 IS NULL OR tvdb_id IS NULL OR tvdb_id = ?5)))))
                    AND (?9 = 'any'
                         OR (?9 = 'movie' AND item_type = 'movie')
                         OR (?9 = 'music' AND item_type IN ('music', 'album', 'artist'))

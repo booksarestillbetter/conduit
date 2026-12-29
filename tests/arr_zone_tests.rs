@@ -309,6 +309,50 @@ fn new_episode_grab_matches_only_series_level_records_of_that_show() {
     assert_eq!(found.map(|g| g.id).as_deref(), Some("del_radarr_1"));
 }
 
+/// Part of a word isn't a match, and neither is a title inside another when an id says otherwise.
+#[test]
+fn similar_titles_are_not_the_same_item() {
+    let dir = TempDir::new().unwrap();
+    let db = Database::init(dir.path().join("t.db"), Some("secret")).unwrap();
+    db.save_arr_grab(&record("fetchin", "movie", "Fetching", json!({"movie_id": 5, "tmdb_id": 50}))).unwrap();
+    db.save_arr_grab(&record("bark2", "movie", "Bark: The Sequel", json!({"movie_id": 6, "tmdb_id": 60}))).unwrap();
+    let find = |tmdb, title| db.find_arr_grab_by_ids_or_title(ZoneScope::Only(None), GrabKind::Movie, None, None, None, tmdb, None, Some(title)).unwrap().map(|g| g.id);
+    assert_eq!(find(None, "Fetch"), None);
+    assert_eq!(find(None, "Fetching"), Some("fetchin".into()));
+    assert_eq!(find(None, "Bark"), Some("bark2".into()), "whole words, and no id to tell them apart");
+    assert_eq!(find(Some(61), "Bark"), None, "another movie's id");
+    assert_eq!(find(Some(60), "Something Else"), Some("bark2".into()));
+}
+
+/// A movie record that a show's episode was once filed on loses the episode: at the first start,
+/// and whenever the movie is grabbed again.
+#[test]
+fn a_movie_never_keeps_a_season_or_episode() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("t.db");
+    let spoiled = json!({"movie_id": 5, "season_number": 1, "episode_numbers": "[1]", "episode_ids": "[9]", "tvdb_id": 77});
+    let bare = |g: ArrGrabRecord| (g.season_number, g.episode_numbers, g.episode_ids);
+    {
+        let db = Database::init(&path, None).unwrap();
+        db.save_arr_grab(&record("m", "movie", "Fetching", spoiled.clone())).unwrap();
+        db.save_arr_grab(&record("m", "movie", "Fetching", json!({"movie_id": 5}))).unwrap();
+        assert_eq!(bare(db.get_arr_grab_by_id("m").unwrap().unwrap()), (None, None, None));
+
+        let mut other = spoiled;
+        other["movie_id"] = json!(8);
+        db.save_arr_grab(&record("old", "movie", "Old Dog", other)).unwrap();
+        db.save_arr_grab(&record("ep", "series", "Barking", json!({"series_id": 3, "season_number": 2, "episode_numbers": "[4]"}))).unwrap();
+    }
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("PRAGMA user_version = 3").unwrap();
+    drop(conn);
+    let db = Database::init(&path, None).unwrap();
+    let old = db.get_arr_grab_by_id("old").unwrap().unwrap();
+    assert_eq!((old.movie_id, old.tvdb_id), (Some(8), None));
+    assert_eq!(bare(old), (None, None, None));
+    assert_eq!(db.get_arr_grab_by_id("ep").unwrap().unwrap().season_number, Some(2), "shows keep theirs");
+}
+
 /// Saving the same event twice in a row (handlers re-save to store the notification's post id)
 /// must not show up twice in the item's timeline; a different event still does.
 #[test]

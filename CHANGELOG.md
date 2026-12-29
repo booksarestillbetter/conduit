@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.43.1] - 2026-12-29
+
+### Fixed
+- **A movie is no longer shown as an episode of a show with a similar name.** Older versions could file a show's episode
+  on the movie's record, and the movie kept that season and episode. Those records are cleaned up once, at the first
+  start. The download itself was always filed as a movie.
+- Two titles are only taken for the same one if one contains the other as whole words, and never when their TMDB or TVDB
+  ids differ. A title that was merely part of another word could match before.
+
 ## [0.43.0] - 2026-12-29
 
 ### Added

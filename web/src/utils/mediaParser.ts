@@ -20,13 +20,15 @@ export interface ParsedMediaInfo {
  */
 export function parseMediaRelease(rawName: string, arrGrab?: ArrGrabRecord): ParsedMediaInfo {
   const name = rawName || '';
-  let seasonNumber = arrGrab?.season_number || undefined;
+  // A movie never has a season or episode, whatever its name or record says.
+  const isMovie = arrGrab?.item_type === 'movie';
+  let seasonNumber = (!isMovie && arrGrab?.season_number) || undefined;
   let episodeNumbers: number[] = [];
   let isSeasonPack = false;
   let isCompleteSeries = false;
 
   // Parse episode numbers from arrGrab if present
-  if (arrGrab?.episode_numbers) {
+  if (!isMovie && arrGrab?.episode_numbers) {
     try {
       const parsed = JSON.parse(arrGrab.episode_numbers);
       if (Array.isArray(parsed) && parsed.length > 0) {
@@ -38,13 +40,13 @@ export function parseMediaRelease(rawName: string, arrGrab?: ArrGrabRecord): Par
   }
 
   // 1. Detect Complete Series
-  if (/\b(complete\.series|the\.complete\.series|all\.seasons|s\d{1,2}-s\d{1,2})\b/i.test(name)) {
+  if (!isMovie && /\b(complete\.series|the\.complete\.series|all\.seasons|s\d{1,2}-s\d{1,2})\b/i.test(name)) {
     isCompleteSeries = true;
   }
 
   // 2. Parse Season & Episode from filename if not already in ArrGrab
   // Pattern: S01E02-E04 or S01E02
-  const sEpMatch = name.match(/\bS(\d{1,2})E(\d{1,2})(?:[-~E](\d{1,2}))?\b/i);
+  const sEpMatch = isMovie ? null : name.match(/\bS(\d{1,2})E(\d{1,2})(?:[-~E](\d{1,2}))?\b/i);
   if (sEpMatch) {
     if (seasonNumber === undefined) {
       seasonNumber = parseInt(sEpMatch[1], 10);
@@ -60,7 +62,7 @@ export function parseMediaRelease(rawName: string, arrGrab?: ArrGrabRecord): Par
         episodeNumbers.push(startEp);
       }
     }
-  } else {
+  } else if (!isMovie) {
     // Pattern: 1x05
     const xEpMatch = name.match(/\b(\d{1,2})x(\d{1,2})\b/i);
     if (xEpMatch) {
