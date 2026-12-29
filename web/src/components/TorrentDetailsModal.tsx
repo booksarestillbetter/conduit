@@ -32,6 +32,7 @@ import {
 } from 'lucide-react';
 import { DetailedTorrent, TorrentStatus } from '../types';
 import { openTitle } from '../utils/openTitle';
+import { TorrentErrorBanner } from './TorrentErrorBanner';
 import { fetchTorrentDetails, enrichTorrent, setSequentialDownload, renameTorrentPath, fetchNodes, migrateTorrent } from '../services/api';
 import { useNodeCapabilities } from '../hooks/useNodeCapabilities';
 import { BandwidthChart, BandwidthDataPoint } from './BandwidthChart';
@@ -372,6 +373,8 @@ export const TorrentDetailsModal: React.FC<TorrentDetailsModalProps> = ({ compou
             </button>
           </div>
         </div>
+
+        {torrent && <TorrentErrorBanner torrent={torrent} onChanged={loadDetails} />}
 
         {/* Modal Body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-6">

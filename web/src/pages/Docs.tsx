@@ -621,6 +621,19 @@ export const Docs: React.FC = () => {
             </div>
 
             <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-3">
+              <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">Damaged downloads</h3>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                Data can go bad on a disk after it was downloaded. Transmission, and Synapse from 2.5.0, notice when a peer asks for a bad piece. Conduit then has them verify the torrent, they download the bad pieces again,
+                and Radarr or Sonarr replaces the library's copy if it's still the file from that download. The torrent's Scent Trail shows each step, and the bell says if something needs you.
+                Turn it off in Settings → Rules → <strong>Repair damaged downloads</strong>.
+              </p>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                qBittorrent and Deluge upload whatever is on the disk without noticing. Settings → Rules → <strong>Scheduled data check</strong> verifies their finished torrents, one at a time. It's off by default, because every
+                file is read in full and a torrent doesn't seed meanwhile. Choose the hours, how much may be read a day, and how often each torrent has its turn. If a torrent's files are gone altogether, it's stopped instead of downloaded again.
+              </p>
+            </div>
+
+            <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-3">
               <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider">Blocklists</h3>
               <p className="text-xs text-slate-400 leading-relaxed">
                 Settings → Blocklists merges any number of public blocklists into one, hosts it and gives it to your fetchers. Fill in an address where the fetchers can reach Conduit, because Transmission and Deluge download the list from there.

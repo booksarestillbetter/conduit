@@ -966,7 +966,26 @@ impl FetcherPool {
                     BulkActionType::Start => client.start_torrents(&ids, false).await,
                     BulkActionType::StartNow => client.start_torrents(&ids, true).await,
                     BulkActionType::Stop => client.stop_torrents(&ids).await,
-                    BulkActionType::Verify => client.verify_torrents(&ids).await,
+                    BulkActionType::Verify => {
+                        let mut finished = Vec::new();
+                        self.for_each_torrent(|t| {
+                            if t.node == node && ids.contains(&t.id) && t.percent_done >= 1.0 {
+                                crate::engines::repair::note_verify(&t.hash_string);
+                                finished.push((t.id, t.hash_string.clone()));
+                            }
+                        });
+                        finished.truncate(20);
+                        for (id, _) in &finished {
+                            crate::engines::repair::learn_files(client.as_ref(), *id).await;
+                        }
+                        let res = client.verify_torrents(&ids).await;
+                        if res.is_ok() {
+                            for (_, hash) in finished {
+                                crate::engines::repair::watch(client.clone(), hash);
+                            }
+                        }
+                        res
+                    }
                     BulkActionType::Reannounce => client.reannounce_torrents(&ids).await,
                     BulkActionType::Delete => client.remove_torrents(&ids, payload.delete_local_data).await,
                     BulkActionType::SetLocation => {

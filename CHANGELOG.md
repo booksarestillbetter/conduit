@@ -9,6 +9,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.43.0] - 2026-12-29
+
+### Added
+- **A scheduled data check for qBittorrent and Deluge.** Transmission, and Synapse from 2.5.0, report damaged data by
+  themselves. These two don't: they upload whatever is on the disk. Conduit can now have them verify their finished
+  torrents, one at a time, and repairs what's damaged the same way. You choose the hours, how much may be read a day and
+  how often each torrent has its turn. It's off until you turn it on under Settings → Rules, because every file is read
+  in full and a torrent doesn't seed meanwhile.
+- If the check finds none of a torrent's data, it stops that torrent instead of downloading everything again, pauses, and
+  the bell says so: that's usually a disk that isn't connected. It also pauses after three damaged torrents in a day.
+- **Repairs show in the torrent's Scent Trail:** when bad pieces were found, when they were downloaded again, and when
+  the library's copy was replaced, or why it wasn't.
+
+### Fixed
+- After a repair, the bell could name much less damage than there was, because Conduit only looked every two minutes.
+
+## [0.42.0] - 2026-12-29
+
+### Added
+- **Damaged downloads repair themselves.** When Transmission reports a corrupt piece, Conduit has it verify the torrent,
+  so every bad piece is found and downloaded again. One at a time per fetcher. If the damage comes back, or more than
+  three downloads on one fetcher are damaged in a day, it stops and the bell says to check the disk. Missing files and
+  other errors are left alone. Turn it off under Settings → Rules.
+- **The library gets the repaired file too.** Its copy was made from the same damaged data, so Radarr or Sonarr replaces
+  it with the good one. Only a file of exactly the same size is replaced; an upgrade you've added since is left alone.
+  The bell says when it couldn't be done.
+- **A torrent's error is shown at the top of its details,** on the web and in the app, with what it means and a button
+  to verify damaged data. Before, you only saw the word "Error". (App 1.5.1.)
+
+### Fixed
+- Verifying a finished torrent that turned out to have bad pieces copied it into the import queue a second time once they
+  were downloaded again.
+
 ## [0.41.6] - 2026-12-28
 
 ### Changed

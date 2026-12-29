@@ -1,13 +1,14 @@
 //! Finds what needs a person and keeps the bell's list of it current: downloads that are stuck,
 //! downloads an Arr app won't import, files left in the queue folders that nothing tracks, and grabs
 //! that never made it to the library or Plex (`grab_watch`).
-//! Problems close themselves once they're gone. Nothing here changes or deletes anything.
+//! Problems close themselves once they're gone. Nothing here changes or deletes anything, except that
+//! `repair` has a fetcher verify damaged data.
 
 use crate::config::{AppConfig, ArrApp, ConfigManager};
 use crate::db::{Database, NewNotice};
 use crate::dlclient::{is_hidden, is_hidden_entry, setup, Instance};
 use crate::engines::arr_sync::api_base;
-use crate::engines::grab_watch;
+use crate::engines::{data_check, grab_watch, repair};
 use crate::engines::registry::{heartbeat_sleep, TaskHandle};
 use crate::fetcher::FetcherPool;
 use crate::notify::NotificationManager;
@@ -178,18 +179,23 @@ fn folder_entries(listing: &Value, dir: &str) -> Vec<(String, String, bool)> {
 pub async fn run_attention_loop(config_mgr: ConfigManager, pool: Arc<FetcherPool>, db: Database, handle: TaskHandle) {
     let mut first_seen: HashMap<String, DateTime<Utc>> = HashMap::new();
     let mut grabs = grab_watch::Memory::default();
+    let mut repairs = repair::Memory::default();
     let mut passes: u64 = 0;
     loop {
         heartbeat_sleep(&handle, INTERVAL).await;
         let config = config_mgr.get().await;
         pass(&config, &db, &mut first_seen).await;
+        tell(&config, repair::pass(&config, &pool, &db, &mut repairs).await);
+        tell(&config, data_check::pass(&config, &pool, &db).await);
         // After the others, so nothing is reported twice.
         tell(&config, grab_watch::pass(&config, &pool, &db, &mut grabs).await);
         passes += 1;
         if passes.is_multiple_of(700) {
             let _ = db.notices_prune(60);
             let _ = db.grab_watch_prune(30);
+            let _ = db.data_checks_prune(800);
             let _ = db.notices_expire(super::quality_watch::PREFIX, 14);
+            let _ = db.notices_expire(repair::DONE_PREFIX, 30);
         }
     }
 }

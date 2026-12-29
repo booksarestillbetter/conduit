@@ -1,4 +1,5 @@
 import { Sliders, CheckCircle2, XCircle, Gauge, Terminal } from 'lucide-react';
+import { DataCheckPanel } from '../../components/DataCheckPanel';
 import type { AppConfig } from '../../types';
 import type { SettingsState } from './state';
 
@@ -68,6 +69,19 @@ export default function RulesTab({ s, config }: { s: SettingsState; config: AppC
                 />
                 <span>Ask Sonarr/Radarr to search for a replacement</span>
               </label>
+
+              <label className="flex items-center space-x-2.5 text-sm text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={config.rule_pipeline.auto_verify_corrupt ?? true}
+                  onChange={(e) => setConfig({
+                    ...config,
+                    rule_pipeline: { ...config.rule_pipeline, auto_verify_corrupt: e.target.checked },
+                  })}
+                  className="rounded border-slate-700 bg-slate-800 text-brand-600 focus:ring-brand-500"
+                />
+                <span>Repair damaged downloads: verify them, so the fetcher downloads the bad pieces again, then replace the library's copy</span>
+              </label>
             </div>
 
             <div>
@@ -132,6 +146,8 @@ export default function RulesTab({ s, config }: { s: SettingsState; config: AppC
             </div>
           </div>
         </div>
+
+        <DataCheckPanel config={config} setConfig={setConfig} />
 
         {/* Space Management & Auto-Purge Engine */}
         <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-5">

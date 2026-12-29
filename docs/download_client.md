@@ -220,6 +220,30 @@ objection; a sample or a file without audio is still refused.
 
 Lidarr imports that need help have to be finished in Lidarr (Activity → Queue).
 
+## Damaged downloads
+
+When a fetcher reports a corrupt piece (Transmission: "Please Verify Local Data! Piece #… is corrupt"), Conduit has it
+verify the torrent, one at a time per fetcher. A torrent that was running downloads its bad pieces again. The fetcher
+then calls the done script a second time.
+
+The library's copy was made from the same damaged data. If Radarr or Sonarr still has a file of exactly the same size as
+one in the download, the script copies the good files to the queue folder again and the Arr app replaces its own with
+them (its recycling bin applies). Conduit waits up to a day for that copy to arrive. A library file of any other size is
+left alone, and then nothing is copied: the script is told to copy the download onto itself, which does nothing.
+
+A torrent is verified by itself once a week at most, and three a day per fetcher; after that the bell asks for a look at
+the disk. "No data found" and other local errors never start this. The setting is `rule_pipeline.auto_verify_corrupt`.
+
+Transmission, and Synapse from 2.5.0, notice a damaged piece when a peer asks for it. qBittorrent and Deluge don't, so
+**Settings → Rules → Scheduled data check** can have those two verify their finished torrents in turn. It's off by default:
+every file is read in full, and a torrent doesn't seed while it's checked. Pick the hours, the most that may be read per
+fetcher in 24 hours, and how many days until a torrent's next turn. Paused torrents are left alone. If none of a torrent's
+data is there, it's stopped rather than downloaded again, and the check pauses for a day, as it does after three damaged
+torrents.
+
+Each step also shows in the Scent Trail on the torrent's page. If Conduit restarts during a repair, the fetcher still
+finishes it, but Conduit no longer knows it was one, so replacing the library's copy may be up to you.
+
 ## Unregistered torrents
 
 Unchanged: when a tracker says a torrent is unregistered, the pipeline blocklists the release in the

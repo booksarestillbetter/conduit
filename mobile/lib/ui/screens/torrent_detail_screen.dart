@@ -12,6 +12,7 @@ import '../../providers/torrents_provider.dart';
 import '../widgets/status_badge.dart';
 import '../widgets/piece_map_grid.dart';
 import '../widgets/poster_image.dart';
+import '../widgets/torrent_error_banner.dart';
 
 class TorrentDetailScreen extends StatefulWidget {
   final String compoundId;
@@ -230,14 +231,21 @@ class _TorrentDetailScreenState extends State<TorrentDetailScreen> with SingleTi
           ],
         ),
       ),
-      body: TabBarView(
-        controller: _tabController,
+      body: Column(
         children: [
-          _buildOverviewTab(t),
-          _buildFilesTab(t),
-          _buildTrackersTab(t),
-          _buildPeersAndHeatmapTab(t),
-          _buildTimelineTab(t),
+          TorrentErrorBanner(torrent: t, onVerify: () => ApiClient.recheck(t.compoundId)),
+          Expanded(
+            child: TabBarView(
+              controller: _tabController,
+              children: [
+                _buildOverviewTab(t),
+                _buildFilesTab(t),
+                _buildTrackersTab(t),
+                _buildPeersAndHeatmapTab(t),
+                _buildTimelineTab(t),
+              ],
+            ),
+          ),
         ],
       ),
     );

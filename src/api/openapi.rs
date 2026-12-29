@@ -274,6 +274,7 @@ use utoipa::OpenApi;
             crate::config::GrabWatchConfig,
             crate::config::QualityWatchConfig,
             crate::config::WeeklySummaryConfig,
+            crate::config::DataCheckConfig,
             crate::config::WatchFolder,
             crate::config::DownloadClientConfig,
             super::fetcher_setup_routes::FetcherSetupStatus,

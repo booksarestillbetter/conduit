@@ -12,6 +12,7 @@
 
 pub mod engine;
 pub mod intake;
+pub mod reimport;
 pub mod qbit;
 pub mod setup;
 pub mod torrent_meta;

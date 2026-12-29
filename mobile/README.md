@@ -51,7 +51,8 @@ and keep it (and its passwords) somewhere safe: an app signed with a lost key ca
   another copy). Imports can be retried, a download can replace the library's better copy after you've compared the two, and problems that have to be settled in an Arr app link to its queue.
 - **Search:** torrents and Sonarr's and Radarr's catalogs, like the web app's search. Admins can add a new movie or
   show right there: library, quality profile, folder and which episodes, with or without searching for it.
-- **Torrents:** every torrent on every fetcher, with details, peers, files and actions.
+- **Torrents:** every torrent on every fetcher, with details, peers, files and actions. A torrent's error is shown in full at
+  the top, and damaged data can be verified from there.
 - **Pipeline:** each grab from grab to import, the archive, and a **Needs attention** view. A download Conduit
   handled can be imported from its details.
 - **Tablets and wide screens:** a sidebar replaces the bottom bar. With enough room it opens up to show the current

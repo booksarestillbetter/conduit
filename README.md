@@ -82,6 +82,9 @@ once, and a message that can't be delivered is tried again for about 15 minutes.
 - **Unregistered torrents:** removed from the fetcher, blocklisted in the Arr app, and replaced by a search for
   just that movie, episode or season. Never a whole-series search, and never anything else a tracker complains about.
   At most 10 an hour per fetcher, and none while a tracker or fetcher looks broken; the bell tells you when.
+- **Damaged downloads:** when Transmission or Synapse (2.5+) reports a corrupt piece, Conduit has it verify the torrent and
+  download the bad pieces again, then Radarr or Sonarr replaces the library's copy. qBittorrent and Deluge don't notice
+  damage themselves, so an optional schedule verifies their torrents in turn. If it keeps happening, the bell says to check the disk.
 - **Tracker outages:** when a tracker starts failing, Conduit pauses its torrents except one "canary", and
   resumes them all when the canary gets through. Torrents you paused stay paused.
 - **Space:** when a fetcher's disk runs low, Conduit removes the torrents with the longest seed time and highest
@@ -91,7 +94,8 @@ once, and a message that can't be delivered is tried again for about 15 minutes.
 ### 🗂️ Every torrent, every client, one place
 - Every torrent on every fetcher in one list, filtered by fetcher, tracker, status or media, with posters,
   quality and the grab it came from.
-- Details for any torrent: speed, peers, files, trackers with their announce times, and its timeline.
+- Details for any torrent: speed, peers, files, trackers with their announce times, any error in full, and its Scent Trail:
+  grabbed, fetched, imported, and repaired if its data went bad.
 - Start, pause, delete, move, re-announce or reorder, one at a time or in bulk, the same way on every backend
   (where the daemon supports it). Move a torrent from
   one fetcher to another. Turtle mode for every fetcher at once.

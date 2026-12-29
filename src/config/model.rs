@@ -74,6 +74,9 @@ pub struct AppConfig {
     pub quality_watch: QualityWatchConfig,
     #[serde(default)]
     pub weekly_summary: WeeklySummaryConfig,
+    /// Verifies finished torrents in clients that don't notice damaged data themselves.
+    #[serde(default)]
+    pub data_check: DataCheckConfig,
     /// Blocklists merged into one for every fetcher.
     #[serde(default)]
     pub blocklists: BlocklistsConfig,
@@ -397,6 +400,28 @@ pub struct WeeklySummaryConfig {
 impl Default for WeeklySummaryConfig {
     fn default() -> Self {
         Self { enabled: true, weekday: 0, hour: 9 }
+    }
+}
+
+/// A schedule for verifying finished torrents on qBittorrent and Deluge. Transmission and Synapse
+/// report damaged data by themselves.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
+#[serde(default)]
+pub struct DataCheckConfig {
+    pub enabled: bool,
+    /// Checks start from this hour until `to_hour`, in the server's own time zone. The same hour
+    /// twice means all day.
+    pub from_hour: u32,
+    pub to_hour: u32,
+    /// How much may be read per fetcher in 24 hours.
+    pub max_gb_per_day: u32,
+    /// How long until a torrent is checked again.
+    pub every_days: u32,
+}
+
+impl Default for DataCheckConfig {
+    fn default() -> Self {
+        Self { enabled: false, from_hour: 1, to_hour: 7, max_gb_per_day: 200, every_days: 90 }
     }
 }
 
@@ -1328,6 +1353,9 @@ pub struct RulePipelineConfig {
     pub unregistered_pattern: String,
     #[serde(default = "default_true")]
     pub auto_trigger_media_replacer: bool,
+    /// Has a fetcher verify a torrent it reports a corrupt piece for, which downloads that again.
+    #[serde(default = "default_true")]
+    pub auto_verify_corrupt: bool,
 }
 
 fn default_unregistered_pattern() -> String {
@@ -1341,6 +1369,7 @@ impl Default for RulePipelineConfig {
             auto_delete_unregistered: true,
             unregistered_pattern: default_unregistered_pattern(),
             auto_trigger_media_replacer: true,
+            auto_verify_corrupt: true,
         }
     }
 }
@@ -1529,6 +1558,10 @@ impl AppConfig {
         }
         if self.weekly_summary.weekday > 6 || self.weekly_summary.hour > 23 {
             problems.push("Weekly summary: pick a day of the week and an hour from 0 to 23.".into());
+        }
+        let c = &self.data_check;
+        if c.from_hour > 23 || c.to_hour > 23 || !(1..=100_000).contains(&c.max_gb_per_day) || !(7..=730).contains(&c.every_days) {
+            problems.push("Scheduled data check: hours go from 0 to 23, the limit from 1 to 100000 GB a day, and each torrent's turn comes every 7 to 730 days.".into());
         }
         let b = &self.blocklists;
         if !(1..=720).contains(&b.refresh_hours) {

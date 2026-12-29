@@ -680,11 +680,13 @@ export interface AppConfig {
     auto_delete_unregistered: boolean;
     unregistered_pattern: string;
     auto_trigger_media_replacer: boolean;
+    auto_verify_corrupt?: boolean;
   };
   tracker_circuit_breaker?: TrackerCircuitBreakerConfig;
   grab_watch?: GrabWatchConfig;
   quality_watch?: QualityWatchConfig;
   weekly_summary?: WeeklySummaryConfig;
+  data_check?: DataCheckConfig;
   blocklists?: BlocklistsConfig;
   zones?: ZoneConfig[];
   influx: InfluxConfig;
@@ -1152,6 +1154,16 @@ export interface QualityWatchConfig {
   odd_profile: boolean;
   /** Times bigger than usual; 0 is off. */
   size_factor: number;
+}
+
+/** When finished torrents on qBittorrent and Deluge are verified. */
+export interface DataCheckConfig {
+  enabled: boolean;
+  /** The same hour twice means all day. */
+  from_hour: number;
+  to_hour: number;
+  max_gb_per_day: number;
+  every_days: number;
 }
 
 export interface WeeklySummaryConfig {

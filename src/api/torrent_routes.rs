@@ -145,6 +145,15 @@ pub async fn get_bandwidth_history(
     Ok(Json(history))
 }
 
+/// A log message about a torrent, for its own page: without the (long) name.
+fn about_it(message: &str, name: &str) -> String {
+    let quoted = format!("'{name}'");
+    match message.strip_prefix(&quoted) {
+        Some(rest) => rest.strip_prefix(": ").map_or_else(|| format!("It{rest}"), str::to_string),
+        None => message.replace(&quoted, "it"),
+    }
+}
+
 #[utoipa::path(
     get,
     path = "/api/torrents/{compound_id}",
@@ -586,6 +595,26 @@ pub async fn get_torrent(
         formatted_time: dt.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
         status: ratio_status.to_string(),
     });
+
+    // Damaged data that was found, downloaded again and put in the library
+    for (step, message, at) in db.repair_steps(&raw_torrent.hash_string, &raw_torrent.name).unwrap_or_default() {
+        let (title, status) = match step.as_str() {
+            "damaged" => ("🩹 Bad Pieces Found", "warning"),
+            "missing" => ("🚨 Its Data Is Gone", "error"),
+            "repaired" => ("🩺 Repaired: Bad Pieces Downloaded Again", "success"),
+            "replaced" => ("🏠 Library Copy Replaced", "success"),
+            "not_replaced" => ("⚠️ Library Copy Not Replaced", "warning"),
+            _ => ("⚠️ Repair Didn't Start", "warning"),
+        };
+        timeline.push(TorrentTimelineEvent {
+            stage: "repair".to_string(),
+            title: title.to_string(),
+            description: about_it(&message, &raw_torrent.name),
+            timestamp: at.timestamp(),
+            formatted_time: at.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+            status: status.to_string(),
+        });
+    }
 
     // 5. Space Management / Circuit Breaker / Tracker Health Status
     if let Some(ref b) = breaker_hit {
@@ -2718,5 +2747,17 @@ mod music_hit_tests {
         assert!(music_hit_fits(&hit("Example Artist", "First Album"), "VA_First_Album_2024"));
         assert!(music_hit_fits(&serde_json::json!({ "artist": { "artistName": "Example Artist" } }), "example artist discography"));
         assert!(!music_hit_fits(&serde_json::json!({}), "anything"));
+    }
+}
+
+#[cfg(test)]
+mod trail_tests {
+    use super::about_it;
+
+    #[test]
+    fn a_torrents_own_history_does_not_repeat_its_name() {
+        assert_eq!(about_it("'Barkfast' is repaired. 5 MB.", "Barkfast"), "It is repaired. 5 MB.");
+        assert_eq!(about_it("'Barkfast': Radarr replaced it", "Barkfast"), "Radarr replaced it");
+        assert_eq!(about_it("The check found damage in 'Barkfast' on box.", "Barkfast"), "The check found damage in it on box.");
     }
 }

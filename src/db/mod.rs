@@ -62,6 +62,7 @@ impl ReadPool {
 /// Runs blocking database work without holding up the async runtime: on a multi-threaded Tokio
 /// runtime the worker hands its other tasks to the rest of the pool first (`block_in_place`),
 /// which does for every database call what `spawn_blocking` would, without changing callers.
+mod data_checks;
 pub mod devices;
 mod dlclient;
 pub mod grab_watch;
@@ -70,6 +71,7 @@ pub mod notices;
 pub use dlclient::DlItem;
 pub use grab_watch::{GrabWatch, WatchItem};
 pub use insights::PastGrab;
+pub use data_checks::{Damage, DataCheck};
 pub use notices::{NewNotice, Notice};
 
 fn blocking<R>(f: impl FnOnce() -> R) -> R {
@@ -595,6 +597,7 @@ impl Database {
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_event_logs_created ON event_logs(created_at);
+            CREATE INDEX IF NOT EXISTS idx_event_logs_repair ON event_logs(created_at) WHERE event_type = 'repair';
 
             CREATE TABLE IF NOT EXISTS circuit_breakers (
                 tracker_host TEXT PRIMARY KEY,
@@ -817,6 +820,7 @@ impl Database {
         // `PRAGMA user_version` forward. (The fixes in step 1 used to run on every start, which
         // put in-progress upgrade grabs back to "imported" after each restart.)
         conn.execute_batch(devices::SCHEMA)?;
+        conn.execute_batch(data_checks::SCHEMA)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap_or(0);
         if version < 1 {
             let tx = conn.unchecked_transaction()?;
@@ -3170,6 +3174,36 @@ impl Database {
         });
 
         Ok(())
+    }
+
+    /// A step in a torrent's repair, for the System Log and the torrent's own history.
+    pub fn log_repair(&self, hash: &str, step: &str, level: &str, message: &str) {
+        let details = serde_json::json!({ "hash": hash.to_ascii_lowercase(), "step": step }).to_string();
+        let _ = self.log_event("repair", level, message, Some(&details));
+    }
+
+    /// The last steps logged with `log_repair` for one torrent, oldest first: step, message, time.
+    /// 0.42.0 logged only a message, which starts with the name.
+    pub fn repair_steps(&self, hash: &str, name: &str) -> anyhow::Result<Vec<(String, String, DateTime<Utc>)>> {
+        self.with_read(|conn| -> anyhow::Result<_> {
+            let mut stmt = conn.prepare_cached(
+                "SELECT json_extract(details_json, '$.step'), message, created_at FROM event_logs WHERE event_type = 'repair' \
+                 AND (json_extract(details_json, '$.hash') = ?1 OR (details_json IS NULL AND substr(message, 1, length(?2)) = ?2)) \
+                 ORDER BY created_at DESC, id DESC LIMIT 12",
+            )?;
+            let rows = stmt.query_map(params![hash.to_ascii_lowercase(), format!("'{name}'")], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (step, message, at) = row?;
+                let step = step.unwrap_or_else(|| {
+                    let guess = [("has damaged data", "damaged"), ("not in the library", "not_replaced"), ("is repaired", "repaired")];
+                    guess.iter().find(|(m, _)| message.contains(m)).map_or("replaced", |(_, s)| s).to_string()
+                });
+                out.extend(insights::time(&at).map(|at| (step, message, at)));
+            }
+            out.reverse();
+            Ok(out)
+        })
     }
 
     pub fn get_event_logs(&self, limit: usize) -> anyhow::Result<Vec<EventLogRecord>> {

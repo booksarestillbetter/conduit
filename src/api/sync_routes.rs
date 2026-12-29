@@ -608,6 +608,26 @@ pub async fn classify_file(
         }
     }
 
+    // Damaged data was downloaded again, and this was filed the first time. It's only copied again if
+    // the library still has the damaged file. Every version of the done script copies somewhere, so
+    // otherwise it's told to "copy" the download onto itself, which does nothing.
+    let own_dir = payload.dir.as_deref().map(str::trim).filter(|d| d.starts_with('/') && !d.contains(".."));
+    let repaired = !payload.dry_run && crate::engines::repair::is_repair(hash_str);
+    let reimport = repaired && crate::engines::repair::should_reimport(&config, &db, hash_str, &payload.name).await;
+    if let Some(dir) = own_dir.filter(|_| repaired && !reimport) {
+        decision_trace.push("Repair: Damaged data was replaced; the library has no file from this download, so nothing is copied".to_string());
+        return Json(ClassifyFileResponse {
+            media_type: media_type.clone(),
+            media: media_type,
+            queue: resolved_queue,
+            target_dir: dir.to_string(),
+            post_cmd: "cp -n".to_string(),
+            notify: false,
+            match_source: "repair".to_string(),
+            decision_trace,
+        });
+    }
+
     let notify = qr.queues.get(&resolved_queue).map(|t| t.notify).unwrap_or(true);
     // A fetcher can have its own copy command (hard links when its queue shares the download disk).
     let post_cmd = payload
@@ -657,7 +677,11 @@ pub async fn notify_download(
     if name_str.is_empty() {
         return Json(json!({"status": "error", "message": "name is required"}));
     }
-    let _hash_str = payload.hash.clone().unwrap_or_else(|| "none".to_string());
+    if crate::engines::repair::is_repair(payload.hash.as_deref().unwrap_or("")) {
+        let target = payload.target_dir.as_deref().unwrap_or("");
+        crate::engines::repair::on_repaired(&*config_mgr.get().await, &db, payload.hash.as_deref().unwrap_or(""), &name_str, target, payload.copy_ok.unwrap_or(true));
+        return Json(json!({"status": "ok", "message": "repaired; it was filed before"}));
+    }
     let node_str = payload.node.clone().unwrap_or_else(|| "Transmission".to_string());
     let queue_str = payload.queue.clone().unwrap_or_else(|| "Queue".to_string());
     let target_str = payload.target_dir.clone().unwrap_or_else(|| "/media/queue".to_string());
@@ -1979,6 +2003,24 @@ mod software_routing_tests {
         let db = Database::init(dir.path().join("db2.sqlite").to_str().unwrap(), None).unwrap();
         grab.event_type = "Grab".into();
         db.save_arr_grab(&grab).unwrap();
-        assert_eq!(classify(db, "https://landof.tv/abc/announce").await.media_type, "music");
+        assert_eq!(classify(db.clone(), "https://landof.tv/abc/announce").await.media_type, "music");
+
+        // Finishing again after a repair must not file it a second time.
+        let auth = || RequireSync(crate::auth::middleware::AuthContext {
+            user_id: "u".into(),
+            username: "u".into(),
+            is_admin: false,
+            role: "member".into(),
+            scopes: vec![],
+            is_api_token: true,
+            session: None,
+        });
+        let repaired = format!("repaired-{name}");
+        let finished = || Json(serde_json::from_value(serde_json::json!({ "name": name, "hash": repaired, "dir": "/media/downloads" })).unwrap());
+        let first = classify_file(auth(), State(config.clone()), State(db.clone()), finished()).await.0;
+        assert_ne!(first.target_dir, "/media/downloads");
+        crate::engines::repair::note_verify(&repaired.to_uppercase());
+        let again = classify_file(auth(), State(config.clone()), State(db), finished()).await.0;
+        assert_eq!((again.target_dir.as_str(), again.post_cmd.as_str(), again.notify), ("/media/downloads", "cp -n", false));
     }
 }
