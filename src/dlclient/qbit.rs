@@ -4,7 +4,7 @@
 //! shapes qBittorrent returns. See `QBittorrentProxyV2.cs` / `QBittorrent.cs` in the Arr sources.
 
 use super::{add_release, AddRequest, Instance};
-use crate::auth::{hash_api_token, AppState};
+use crate::auth::{hash_api_token, AppState, ClientIp};
 use crate::db::DlItem;
 use crate::fetcher::models::{TorrentStatus, UnifiedTorrent};
 use axum::{
@@ -28,11 +28,25 @@ pub const API_VERSION: &str = "2.11.4";
 pub const APP_VERSION: &str = "v5.1.0";
 
 const SESSION_TTL: Duration = Duration::from_secs(24 * 3600);
+const MAX_SESSIONS: usize = 512;
 const TOKEN_CACHE_TTL: Duration = Duration::from_secs(60);
 
 fn sessions() -> &'static Mutex<HashMap<String, (Instance, Instant)>> {
     static S: OnceLock<Mutex<HashMap<String, (Instance, Instant)>>> = OnceLock::new();
     S.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn insert_session(map: &mut HashMap<String, (Instance, Instant)>, sid: String, inst: Instance, now: Instant) {
+    map.retain(|_, (_, at)| now.saturating_duration_since(*at) < SESSION_TTL);
+    if map.len() >= MAX_SESSIONS {
+        let mut by_age: Vec<(String, Instant)> = map.iter().map(|(k, (_, at))| (k.clone(), *at)).collect();
+        by_age.sort_by_key(|(_, at)| *at);
+        let drop_count = map.len() - MAX_SESSIONS / 2;
+        for (k, _) in by_age.into_iter().take(drop_count) {
+            map.remove(&k);
+        }
+    }
+    map.insert(sid, (inst, now));
 }
 
 type TokenCache = Mutex<HashMap<String, (Option<Instance>, Instant)>>;
@@ -348,7 +362,12 @@ fn wanted_hashes(p: &Params) -> Option<Vec<String>> {
 }
 
 /// `/api/dlclient/{zone}/api/v2/{*call}`: every qBittorrent call, any method.
-pub async fn api(State(state): State<AppState>, Path((zone, call)): Path<(String, String)>, req: Request) -> Response {
+pub async fn api(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    Path((zone, call)): Path<(String, String)>,
+    req: Request,
+) -> Response {
     let headers = req.headers().clone();
     let params = match read_params(&state, req).await {
         Ok(p) => p,
@@ -362,14 +381,23 @@ pub async fn api(State(state): State<AppState>, Path((zone, call)): Path<(String
             Some(inst) => {
                 super::touch(&inst);
                 let sid = crate::auth::oidc::random_urlsafe_token(24);
-                sessions().lock().insert(sid.clone(), (inst, Instant::now()));
+                insert_session(&mut sessions().lock(), sid.clone(), inst, Instant::now());
+                let secure = if crate::auth::middleware::is_https_request(&headers) { " Secure;" } else { "" };
                 (
-                    [(header::SET_COOKIE, format!("SID={sid}; HttpOnly; SameSite=Strict; path=/")), (header::CONTENT_TYPE, "text/plain; charset=UTF-8".into())],
+                    [(header::SET_COOKIE, format!("SID={sid}; HttpOnly; SameSite=Strict;{secure} path=/")), (header::CONTENT_TYPE, "text/plain; charset=UTF-8".into())],
                     "Ok.",
                 )
                     .into_response()
             }
-            None => text("Fails."),
+            // Only wrong passwords are slowed down: several Arr apps often share one address, and one
+            // with an old token must not lock the others out.
+            None if state.rate_limiter.check_action("qbit_login", &client_ip).is_err() => {
+                (StatusCode::TOO_MANY_REQUESTS, [(header::CONTENT_TYPE, "text/plain; charset=UTF-8")], "Fails.").into_response()
+            }
+            None => {
+                state.rate_limiter.record_action_failure("qbit_login", &client_ip);
+                text("Fails.")
+            }
         };
     }
     if call == "auth/logout" {
@@ -672,5 +700,16 @@ mod tests {
         assert_eq!(m["category"], "tv sonarr");
         assert_eq!(parent_dir("/queue/movieQueue/x.mkv"), "/queue/movieQueue");
         assert_eq!(parent_dir("/x"), "/");
+    }
+
+    #[test]
+    fn sessions_map_is_bounded() {
+        let mut map = HashMap::new();
+        let inst = Instance { app: crate::config::ArrApp::Radarr, zone: None };
+        let base = Instant::now();
+        for i in 0..(MAX_SESSIONS + 20) {
+            insert_session(&mut map, format!("sid-{i}"), inst.clone(), base);
+        }
+        assert!(map.len() <= MAX_SESSIONS);
     }
 }

@@ -238,14 +238,24 @@ impl Database {
         Ok(())
     }
 
-    /// Forgets finished items after `days`.
-    pub fn dl_prune(&self, days: i64) -> anyhow::Result<usize> {
+    /// Forgets finished items after `days`, except those whose torrent is still on a fetcher
+    /// (`present`, lower-case hashes): it would look like a new one. A download someone chose to
+    /// leave alone (`removed` while it still needed a match) is never forgotten, because its files
+    /// can stay in a queue folder for any length of time.
+    pub fn dl_prune(&self, days: i64, present: &std::collections::HashSet<String>) -> anyhow::Result<usize> {
         let cutoff = (Utc::now() - chrono::Duration::days(days)).to_rfc3339();
         self.with_write(|conn| {
-            Ok(conn.execute(
-                "DELETE FROM dlclient_items WHERE status IN ('removed','gone','imported') AND updated_at < ?1",
-                params![cutoff],
-            )?)
+            let tx = conn.transaction()?;
+            let old: Vec<String> = tx
+                .prepare("SELECT hash FROM dlclient_items WHERE status IN ('removed','gone','imported') AND NOT (status = 'removed' AND needs_match = 1) AND updated_at < ?1")?
+                .query_map(params![cutoff], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            let mut n = 0;
+            for hash in old.iter().filter(|h| !present.contains(*h)) {
+                n += tx.execute("DELETE FROM dlclient_items WHERE hash = ?1", params![hash])?;
+            }
+            tx.commit()?;
+            Ok(n)
         })
     }
 }
@@ -285,5 +295,27 @@ mod tests {
         db.dl_save(&item).unwrap();
         assert!(db.dl_list_for_instance("radarr", Some("4K")).unwrap().is_empty());
         assert_eq!(db.dl_list_by_status(&["removed"]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_download_is_remembered_while_its_torrent_exists() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Database::init(tmp.path(), None).unwrap();
+        let old = Utc::now() - chrono::Duration::days(40);
+        let save = |c: char, status: &str, needs_match: bool, updated_at| {
+            let hash = c.to_string().repeat(40);
+            db.dl_save(&DlItem { hash, app: "radarr".into(), status: status.into(), needs_match, added_at: old, updated_at, ..Default::default() }).unwrap();
+        };
+        save('a', "imported", false, old);
+        save('b', "imported", false, old); // still seeding
+        save('c', "removed", true, old); // left alone on purpose
+        save('d', "removed", false, old);
+        save('e', "imported", false, Utc::now());
+        save('f', "added", false, old);
+        // Saving stamps the time, so set it back.
+        db.with_write(|c| c.execute("UPDATE dlclient_items SET updated_at = ?1 WHERE hash NOT LIKE 'e%'", params![old.to_rfc3339()])).unwrap();
+        assert_eq!(db.dl_prune(30, &["b".repeat(40)].into()).unwrap(), 2);
+        let left: Vec<bool> = "abcdef".chars().map(|c| db.dl_get(&c.to_string().repeat(40)).unwrap().is_some()).collect();
+        assert_eq!(left, [false, true, true, false, true, true]);
     }
 }

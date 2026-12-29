@@ -6,7 +6,7 @@ use crate::config::ConfigManager;
 use axum::{
     extract::{Path, Query, State},
     http::{header, StatusCode},
-    response::{IntoResponse, Response},
+    response::Response,
     Json,
 };
 use chrono::{DateTime, Utc};
@@ -115,10 +115,33 @@ pub async fn hosted_blocklist(State(config): State<ConfigManager>, Path((key, fi
         "ipv4.p2p" => true,
         _ => return Err(status_only(StatusCode::NOT_FOUND)),
     };
-    if !config.blocklists.enabled || key != blocklists::key(&config.system.jwt_secret) {
+    let expected = blocklists::key(&config.system.jwt_secret);
+    let key_ok: bool = subtle::ConstantTimeEq::ct_eq(key.as_bytes(), expected.as_bytes()).into();
+    if !config.blocklists.enabled || !key_ok {
         return Err(status_only(StatusCode::NOT_FOUND));
     }
     let path = blocklists::combined(&blocklists::dir(&config.system.data_dir), v4_only);
-    let body = tokio::fs::read(path).await.map_err(|_| status_only(StatusCode::NOT_FOUND))?;
-    Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], body).into_response())
+    let file = tokio::fs::File::open(path).await.map_err(|_| status_only(StatusCode::NOT_FOUND))?;
+    let content_length = file.metadata().await.ok().map(|m| m.len());
+    let stream = futures_util::stream::try_unfold(file, |mut f| async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; 64 * 1024];
+        match f.read(&mut buf).await {
+            Ok(0) => Ok(None),
+            Ok(n) => {
+                buf.truncate(n);
+                Ok(Some((bytes::Bytes::from(buf), f)))
+            }
+            Err(e) => Err(e),
+        }
+    });
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8");
+    if let Some(len) = content_length {
+        builder = builder.header(header::CONTENT_LENGTH, len);
+    }
+    builder
+        .body(axum::body::Body::from_stream(stream))
+        .map_err(|_| status_only(StatusCode::INTERNAL_SERVER_ERROR))
 }

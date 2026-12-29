@@ -24,19 +24,17 @@ use utoipa::ToSchema;
 /// that sets X-Forwarded-Proto), so session cookies aren't marked Secure on a plain-HTTP-only
 /// deployment — which would otherwise make the browser silently refuse to send them back.
 fn secure_cookie_attr(headers: &HeaderMap) -> &'static str {
-    let is_https = crate::auth::middleware::native_tls()
-        || headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.eq_ignore_ascii_case("https"))
-        .unwrap_or(false)
-        || headers
-            .get("x-forwarded-ssl")
-            .and_then(|v| v.to_str().ok())
-            .map(|v| v.eq_ignore_ascii_case("on"))
-            .unwrap_or(false);
+    if crate::auth::middleware::is_https_request(headers) { " Secure;" } else { "" }
+}
 
-    if is_https { " Secure;" } else { "" }
+fn require_user_session(auth: &crate::auth::AuthContext) -> Result<(), (StatusCode, Json<Value>)> {
+    if auth.is_api_token {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "This action requires a signed-in user session, not an API token"})),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -418,6 +416,7 @@ pub async fn update_profile(
     State(db): State<Database>,
     Json(payload): Json<UpdateProfileRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    require_user_session(&auth.0)?;
     let username_clean = payload.username.trim();
     if username_clean.is_empty() {
         return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "Username cannot be empty"}))));
@@ -448,6 +447,7 @@ pub async fn change_password(
     State(rate_limiter): State<RateLimiter>,
     Json(payload): Json<ChangePasswordRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    require_user_session(&auth.0)?;
     rate_limiter.check_action("password", &auth.0.user_id).map_err(|secs| (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": format!("Too many attempts. Try again in {} minutes.", secs.div_ceil(60).max(1))}))))?;
     let user = db.get_user_by_id(&auth.0.user_id)
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "Database error"}))))?
@@ -487,6 +487,7 @@ pub async fn setup_2fa(
     auth: RequireAuth,
     State(db): State<Database>,
 ) -> Result<Json<Setup2FaResponse>, (StatusCode, Json<serde_json::Value>)> {
+    require_user_session(&auth.0)?;
     let user = db
         .get_user_by_id(&auth.0.user_id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?
@@ -530,6 +531,7 @@ pub async fn verify_and_enable_2fa(
     State(rate_limiter): State<RateLimiter>,
     Json(payload): Json<Verify2FaRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    require_user_session(&auth.0)?;
     rate_limiter.check_action("2fa", &auth.0.user_id).map_err(|secs| (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": format!("Too many attempts. Try again in {} minutes.", secs.div_ceil(60).max(1))}))))?;
     let user = db.get_user_by_id(&auth.0.user_id)
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "Database error"}))))?
@@ -576,6 +578,7 @@ pub async fn disable_2fa(
     State(rate_limiter): State<RateLimiter>,
     Json(payload): Json<Disable2FaRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    require_user_session(&auth.0)?;
     rate_limiter.check_action("password", &auth.0.user_id).map_err(|secs| (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": format!("Too many attempts. Try again in {} minutes.", secs.div_ceil(60).max(1))}))))?;
     let user = db.get_user_by_id(&auth.0.user_id)
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "Database error"}))))?
@@ -692,6 +695,7 @@ pub async fn create_mobile_pair_token(
     headers: HeaderMap,
     State(state): State<crate::auth::AppState>,
 ) -> Result<Json<crate::auth::CreatePairTokenResponse>, (StatusCode, Json<serde_json::Value>)> {
+    require_user_session(&auth.0)?;
     let session = state.mobile_pairs.create_session(&auth.0.user_id, &auth.0.username, auth.0.is_admin);
 
     let config = state.config.get().await;

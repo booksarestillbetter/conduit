@@ -28,7 +28,8 @@ use utoipa::ToSchema;
 pub const OWN: &str = "own";
 const ALLOWED: &str = "allowed";
 const MAX_DOWNLOAD: usize = 100 * 1024 * 1024;
-const MAX_UNPACKED: u64 = 1024 * 1024 * 1024;
+const MAX_UNPACKED: u64 = 256 * 1024 * 1024;
+const MAX_ENTRIES_PER_SOURCE: usize = 2_000_000;
 /// Fetchers block addresses, not names, so names are looked up. Lists made for ad blockers have
 /// hundreds of thousands, which would take hours and bury the DNS server.
 const MAX_HOSTS: usize = 2000;
@@ -250,8 +251,12 @@ async fn update_sources(cfg: &BlocklistsConfig, dir: &Path, state: &mut State, f
 }
 
 async fn download(url: &str) -> anyhow::Result<Vec<u8>> {
+    let url = reqwest::Url::parse(url).map_err(|_| anyhow::anyhow!("Its address isn't valid."))?;
+    if !crate::net::download_allowed(&url, true) {
+        anyhow::bail!("Conduit can't download from that address.");
+    }
     let explain = |e: reqwest::Error| anyhow::anyhow!("Couldn't download it: {}", crate::net::error_text(&e));
-    let mut resp = crate::net::download_client().get(url).send().await.map_err(explain)?;
+    let mut resp = crate::net::download_client(&url).await.get(url).send().await.map_err(explain)?;
     if !resp.status().is_success() {
         anyhow::bail!("The server answered {}.", resp.status());
     }
@@ -311,6 +316,11 @@ async fn import(bytes: Vec<u8>, dest: PathBuf, must_have_entries: bool) -> anyho
                     if hosts.len() < MAX_HOSTS { hosts.push(h) } else { s.hosts_skipped += 1 }
                 }
                 Line::Entry(e, label) => {
+                    if s.entries >= MAX_ENTRIES_PER_SOURCE {
+                        drop(w);
+                        let _ = std::fs::remove_file(&out);
+                        anyhow::bail!("This blocklist has more entries than Conduit will accept (limit: 2,000,000).");
+                    }
                     s.entries += 1;
                     writeln!(w, "{}\t{label}", ranges::show(&e))?;
                 }
@@ -693,5 +703,17 @@ mod tests {
         unpack(&zip).unwrap().read_to_string(&mut s).unwrap();
         assert_eq!(s, "1.2.3.4\n");
         assert!(unpack(b"7z\xbc\xaf\x27\x1c").is_err());
+    }
+
+    #[tokio::test]
+    async fn lists_can_be_hosted_on_the_home_network() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().route("/list.p2p", axum::routing::get(|| async { "1.2.3.4" }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for host in ["127.0.0.1", "localhost"] {
+            assert_eq!(download(&format!("http://{host}:{port}/list.p2p")).await.unwrap(), b"1.2.3.4", "{host}");
+        }
+        assert!(download("http://169.254.169.254/list.p2p").await.unwrap_err().to_string().contains("can't download"));
     }
 }

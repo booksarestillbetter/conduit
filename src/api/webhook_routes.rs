@@ -722,7 +722,7 @@ pub async fn ombi_inbound(
     )
 )]
 pub async fn list_ombi_requests(
-    _auth: crate::auth::RequireRead,
+    auth: crate::auth::RequireRead,
     State(db): State<Database>,
     Query(params): Query<ListOmbiParams>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
@@ -730,12 +730,19 @@ pub async fn list_ombi_requests(
     let offset = params.offset.unwrap_or(0);
 
     match db.list_ombi_requests(limit, offset, params.media_type.as_deref(), params.status.as_deref()) {
-        Ok((items, total)) => Ok(Json(json!({
-            "items": items,
-            "total": total,
-            "limit": limit,
-            "offset": offset,
-        }))),
+        Ok((mut items, total)) => {
+            if !auth.0.has_any_scope(&["torrents:write"]) {
+                for item in &mut items {
+                    item.raw_json.clear();
+                }
+            }
+            Ok(Json(json!({
+                "items": items,
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+            })))
+        }
         Err(e) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("Failed to list Ombi requests: {}", e) })),

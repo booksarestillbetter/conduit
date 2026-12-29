@@ -299,8 +299,9 @@ fn stopped_at(w: &GrabWatch, c: &GrabWatchConfig, f: &Facts) -> Option<(&'static
 }
 
 /// Asks the Arr app what became of this download, in case its webhook didn't reach Conduit.
+/// `removed`: the Arr app took it off its queue, which it also does after an import or a failure.
 /// `false` when it couldn't be asked.
-async fn check_history(config: &AppConfig, db: &Database, w: &mut GrabWatch, app: ArrApp) -> bool {
+async fn check_history(config: &AppConfig, db: &Database, w: &mut GrabWatch, app: ArrApp, removed: bool) -> bool {
     let Some(id) = w.download_id.clone() else { return true };
     let Some(records) = crate::dlclient::history_of(config, app, w.zone_id.as_deref(), &id).await else { return false };
     let item_key = match app {
@@ -310,7 +311,7 @@ async fn check_history(config: &AppConfig, db: &Database, w: &mut GrabWatch, app
     };
     let mut imported = HashSet::new();
     let mut last: Option<DateTime<Utc>> = None;
-    let mut ignored = false;
+    let (mut ignored, mut failed) = (false, false);
     for r in records.iter().filter(|r| r["date"].as_str().and_then(|d| DateTime::parse_from_rfc3339(d).ok()).is_none_or(|d| d >= w.grabbed_at - Duration::minutes(5))) {
         let event = r["eventType"].as_str().unwrap_or_default().to_ascii_lowercase();
         if event.contains("imported") {
@@ -318,7 +319,10 @@ async fn check_history(config: &AppConfig, db: &Database, w: &mut GrabWatch, app
             last = last.max(r["date"].as_str().and_then(|d| DateTime::parse_from_rfc3339(d).ok()).map(|d| d.with_timezone(&Utc)));
         }
         ignored |= event == "downloadignored";
+        failed |= event == "downloadfailed";
     }
+    // Neither imported nor failed: a person removed it from the queue.
+    ignored |= removed && !failed && imported.is_empty() && w.imported_at.is_none();
     let change = |w: &mut GrabWatch| {
         for i in w.items.iter_mut().filter(|i| !i.imported && imported.contains(&i.id)) {
             i.imported = true;
@@ -487,8 +491,13 @@ async fn pass_at(config: &AppConfig, pool: &FetcherPool, db: &Database, mem: &mu
             };
             let Some((stage, _)) = stopped_at(&w, c, &facts) else { continue };
             let known = db.notice_active(&format!("{PREFIX}{}:{stage}", w.id));
-            if stage != "stalled" && mem.asked_arr.get(&w.id).is_none_or(|t| now - *t >= Duration::minutes(ASK_EVERY_MINS)) {
-                if check_history(config, db, &mut w, app).await {
+            let removed_at = w.download_id.as_deref().and_then(|d| db.dl_get(d).ok().flatten())
+                .filter(|i| i.status == "removed" && i.app == w.app && i.zone_id == w.zone_id)
+                .and_then(|i| i.removed_at)
+                .filter(|at| *at >= w.grabbed_at);
+            let ask = mem.asked_arr.get(&w.id).is_none_or(|t| now - *t >= Duration::minutes(ASK_EVERY_MINS) || removed_at.is_some_and(|at| at > *t));
+            if ask && (stage != "stalled" || removed_at.is_some()) {
+                if check_history(config, db, &mut w, app, removed_at.is_some()).await {
                     mem.asked_arr.insert(w.id, now);
                 } else if !known {
                     // Not sure, so not said. The app being down is reported by itself.
@@ -503,7 +512,10 @@ async fn pass_at(config: &AppConfig, pool: &FetcherPool, db: &Database, mem: &mu
             let covered = elsewhere.iter().any(|(key, title, target)| {
                 target.as_deref().is_some_and(|t| w.is_download(t)) || (key.starts_with("file:") && !w.release.is_empty() && plain(title) == plain(&w.release))
             });
-            if !covered {
+            // Dismissed before: a restart, which forgets how long things took, doesn't bring it back.
+            let key = format!("{PREFIX}{}:{stage}", w.id);
+            let dismissed = stage != "stalled" && !db.notice_active(&key) && db.notice_dismissed(&key);
+            if !covered && !dismissed {
                 problems.push(notice(&w, stage, message));
             }
             continue;
@@ -803,5 +815,50 @@ mod tests {
         s.config.grab_watch.enabled = false;
         assert!(s.stages(7 * 60 + 4).await.is_empty());
         assert!(s.db.grab_watch_open().unwrap().is_empty());
+    }
+
+    /// What the Arr app sent to Conduit's download client, now taken off its queue.
+    fn removed_item(s: &Setup) {
+        let now = s.start + Duration::minutes(1);
+        let item = json!({"hash": HASH, "app": "radarr", "zone_id": null, "category": "radarr", "name": "x", "node": "box", "status": "removed", "size": 1,
+            "fetcher_path": null, "content_path": null, "content_is_dir": false, "paused": false, "message": null, "import_attempts": 0,
+            "added_at": s.start, "last_seen_at": null, "completed_at": null, "staged_at": null, "ready_at": null, "imported_at": null,
+            "removed_at": now, "updated_at": now, "release_title": null, "origin": "watch", "needs_match": false, "can_replace": false});
+        s.db.dl_save(&serde_json::from_value(item).unwrap()).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removing_it_from_the_arr_queue_ends_the_following() {
+        let mut s = setup().await;
+        s.hook(ArrApp::Radarr, "Grab", movie(1));
+        s.torrents(Some(1.0));
+        s.stages(1).await;
+        assert_eq!(s.stages(7 * 60).await, ["import"]);
+        removed_item(&s);
+        assert!(s.stages(7 * 60 + 11).await.is_empty());
+        assert!(s.db.grab_watch_open().unwrap().is_empty());
+
+        // Radarr also removes a download that failed. Nobody decided anything then.
+        let mut s = setup().await;
+        s.hook(ArrApp::Radarr, "Grab", movie(1));
+        s.torrents(Some(1.0));
+        s.stages(1).await;
+        removed_item(&s);
+        s.fake.history.lock().unwrap().push(json!({"eventType": "downloadFailed", "downloadId": HASH.to_uppercase(), "movieId": 1, "date": s.start.to_rfc3339()}));
+        assert_eq!(s.stages(7 * 60).await, ["import"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dismissed_notice_stays_dismissed_after_a_restart() {
+        let mut s = setup().await;
+        s.hook(ArrApp::Radarr, "Grab", movie(1));
+        s.torrents(None);
+        s.stages(60).await;
+        assert_eq!(s.stages(80).await, ["start"]);
+        s.db.notice_dismiss(s.db.notices_open().unwrap()[0].id).unwrap();
+        s.mem = Memory::default();
+        s.after(82).await;
+        s.after(140).await;
+        assert!(s.db.notices_open().unwrap().is_empty());
     }
 }

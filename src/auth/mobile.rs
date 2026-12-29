@@ -34,8 +34,17 @@ impl MobilePairingStore {
         let mut map = self.inner.lock();
         let now = Utc::now();
 
-        // Evict expired sessions
+        // Evict expired sessions and cap total pending codes.
         map.retain(|_, s| s.expires_at > now);
+        const MAX_PENDING_PAIRS: usize = 500;
+        if map.len() >= MAX_PENDING_PAIRS {
+            let mut by_age: Vec<(String, DateTime<Utc>)> = map.iter().map(|(k, s)| (k.clone(), s.created_at)).collect();
+            by_age.sort_by_key(|(_, at)| *at);
+            let drop_count = map.len() - MAX_PENDING_PAIRS / 2;
+            for (k, _) in by_age.into_iter().take(drop_count) {
+                map.remove(&k);
+            }
+        }
 
         let random_part = Alphanumeric.sample_string(&mut rand::rng(), 32);
         let pair_code = format!("conduit_pair_{}", random_part);

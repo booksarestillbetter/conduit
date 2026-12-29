@@ -139,6 +139,14 @@ impl Database {
         .unwrap_or(false)
     }
 
+    /// Whether a person ever dismissed this problem.
+    pub fn notice_dismissed(&self, key: &str) -> bool {
+        self.with_read(|conn| -> anyhow::Result<bool> {
+            Ok(conn.query_row("SELECT 1 FROM notices WHERE key = ?1 AND status = 'dismissed' LIMIT 1", params![key], |_| Ok(true)).optional()?.unwrap_or(false))
+        })
+        .unwrap_or(false)
+    }
+
     /// Adds something that happened to the history.
     pub fn notice_info(&self, title: &str, message: &str, target: Option<&str>) {
         let n = NewNotice { key: "info".into(), kind: "info".into(), title: title.into(), message: message.into(), target: target.map(str::to_string), ..Default::default() };

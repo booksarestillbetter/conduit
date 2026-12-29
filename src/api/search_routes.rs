@@ -107,7 +107,7 @@ pub struct UniversalSearchResponse {
     )
 )]
 pub async fn universal_search(
-    _auth: RequireRead,
+    auth: RequireRead,
     State(state): State<AppState>,
     Query(params): Query<UniversalSearchQuery>,
 ) -> Json<UniversalSearchResponse> {
@@ -120,10 +120,11 @@ pub async fn universal_search(
     }
 
     let config = state.config.get().await;
+    let can_write = auth.0.has_any_scope(&["torrents:write"]);
 
     // Only the active ones — "what's currently fetching X" shouldn't surface a torrent that
     // finished and was removed months ago (that's what the history/archive results are for).
-    let torrents: Vec<_> = state
+    let mut torrents: Vec<_> = state
         .fetcher_pool
         .get_torrents(None, Some(q), None)
         .into_iter()
@@ -138,7 +139,7 @@ pub async fn universal_search(
         .take(TORRENT_LIMIT)
         .collect();
 
-    let grabs = state
+    let mut grabs = state
         .db
         .search_arr_grabs(Some(q), None, None, HISTORY_LIMIT)
         .unwrap_or_default();
@@ -146,10 +147,14 @@ pub async fn universal_search(
         .db
         .search_plex_scrobbles(q, HISTORY_LIMIT)
         .unwrap_or_default();
-    let ombi_requests = state
+    let mut ombi_requests = state
         .db
         .search_ombi_requests(q, HISTORY_LIMIT)
         .unwrap_or_default();
+
+    if !can_write {
+        redact_search_results_for_reader(&mut torrents, &mut grabs, &mut ombi_requests);
+    }
 
     let mut warnings = Vec::new();
 
@@ -367,6 +372,24 @@ fn map_lookup_result(
     }
 }
 
+/// Strips tracker passkeys and raw webhook payloads for callers without `torrents:write`.
+fn redact_search_results_for_reader(
+    torrents: &mut [crate::fetcher::UnifiedTorrent],
+    grabs: &mut [crate::db::ArrGrabRecord],
+    ombi_requests: &mut [crate::db::OmbiRequestRecord],
+) {
+    let mut redact_cache = std::collections::HashMap::new();
+    for t in torrents {
+        t.redact_trackers_cached(&mut redact_cache);
+    }
+    for g in grabs {
+        g.payload_json.clear();
+    }
+    for o in ombi_requests {
+        o.raw_json.clear();
+    }
+}
+
 /// Just enough percent-encoding for a query-string value in a deep link — this is a display
 /// convenience (prefilling Sonarr/Radarr's own add-search box), not a security boundary.
 fn urlencoding_light(s: &str) -> String {
@@ -478,5 +501,34 @@ mod tests {
         let v = serde_json::json!({"id": 0, "title": "A Movie", "tmdbId": 123, "network": "should be ignored"});
         let r = map_lookup_result(&v, &n, ArrKind::Radarr, "http://radarr.local:7878");
         assert_eq!(r.network, None);
+    }
+
+    #[test]
+    fn reader_search_redacts_tracker_passkeys_and_raw_payloads() {
+        let raw: crate::fetcher::models::Torrent = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "name": "Example.2026.1080p",
+            "hashString": "0000000000000000000000000000000000000001",
+            "trackerStats": [{"announce": "https://tracker.example.org/secretpasskey123/announce", "host": "tracker.example.org"}]
+        }))
+        .unwrap();
+        let mut torrents = vec![crate::fetcher::UnifiedTorrent::from_torrent("box", raw)];
+        let now = chrono::Utc::now();
+        let mut grabs: Vec<crate::db::ArrGrabRecord> = vec![serde_json::from_value(serde_json::json!({
+            "id": "g1", "scene_name": "s", "release_title": "r", "event_type": "Grab",
+            "item_type": "movie", "status": "fetched", "re_searched": false, "re_search_count": 0,
+            "payload_json": "{\"secret\":true}", "created_at": now, "updated_at": now
+        })).unwrap()];
+        let mut ombi: Vec<crate::db::OmbiRequestRecord> = vec![serde_json::from_value(serde_json::json!({
+            "id": "o1", "event_type": "NewRequest", "requested_by": "u", "media_type": "movie",
+            "title": "t", "status": "pending", "raw_json": "{\"email\":\"u@example.com\"}",
+            "created_at": now, "updated_at": now
+        })).unwrap()];
+
+        redact_search_results_for_reader(&mut torrents, &mut grabs, &mut ombi);
+
+        assert_eq!(torrents[0].tracker_stats[0].announce, "https://tracker.example.org/hidden/announce");
+        assert!(grabs[0].payload_json.is_empty());
+        assert!(ombi[0].raw_json.is_empty());
     }
 }

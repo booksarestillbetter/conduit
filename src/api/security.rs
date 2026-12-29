@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use crate::auth::AppState;
 
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-img-src * data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; \
+img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; \
 base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
 fn is_docs(path: &str) -> bool {
@@ -87,10 +87,13 @@ pub async fn docs_access(State(state): State<AppState>, req: Request, next: Next
 /// [`WEBHOOK_LIMIT`] requests a minute (well above what an Arr app sends, even during a big
 /// import) to keep a flood from filling the database or setting off notifications.
 const WEBHOOK_LIMIT: u32 = 600;
+const BLOCKLIST_LIMIT: u32 = 60;
 const WEBHOOK_WINDOW: Duration = Duration::from_secs(60);
 
-fn webhook_buckets() -> &'static Mutex<HashMap<IpAddr, (Instant, u32)>> {
-    static B: OnceLock<Mutex<HashMap<IpAddr, (Instant, u32)>>> = OnceLock::new();
+type RateBuckets = Mutex<HashMap<(IpAddr, bool), (Instant, u32)>>;
+
+fn rate_buckets() -> &'static RateBuckets {
+    static B: OnceLock<RateBuckets> = OnceLock::new();
     B.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -98,15 +101,27 @@ fn is_webhook(path: &str) -> bool {
     path.ends_with("/inbound") || path.starts_with("/api/webhooks/") || path.starts_with("/api/webhook/") || path.starts_with("/webhook/")
 }
 
+fn is_hosted_blocklist(path: &str) -> bool {
+    path.starts_with("/api/blocklist/")
+}
+
 pub async fn webhook_rate_limit(req: Request, next: Next) -> Response {
-    if is_webhook(req.uri().path()) {
+    let path = req.uri().path();
+    let (limited, is_blocklist, limit) = if is_webhook(path) {
+        (true, false, WEBHOOK_LIMIT)
+    } else if is_hosted_blocklist(path) {
+        (true, true, BLOCKLIST_LIMIT)
+    } else {
+        (false, false, 0)
+    };
+    if limited {
         // The real sender, not the container's own nginx (which every request passes through).
         let (parts, body) = req.into_parts();
         let ip: Option<IpAddr> = crate::auth::middleware::extract_client_ip(&parts).parse().ok();
         let req = Request::from_parts(parts, body);
         if let Some(ip) = ip {
             let now = Instant::now();
-            let mut map = webhook_buckets().lock();
+            let mut map = rate_buckets().lock();
             if map.len() > 10_000 {
                 map.retain(|_, (start, _)| now.duration_since(*start) < WEBHOOK_WINDOW);
                 // Still full (a burst from many addresses): drop the oldest windows.
@@ -117,13 +132,13 @@ pub async fn webhook_rate_limit(req: Request, next: Next) -> Response {
                     map.retain(|_, (start, _)| *start > cutoff);
                 }
             }
-            let entry = map.entry(ip).or_insert((now, 0));
+            let entry = map.entry((ip, is_blocklist)).or_insert((now, 0));
             if now.duration_since(entry.0) >= WEBHOOK_WINDOW {
                 *entry = (now, 0);
             }
             entry.1 += 1;
-            if entry.1 > WEBHOOK_LIMIT {
-                return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "60")], "Too many webhook requests").into_response();
+            if entry.1 > limit {
+                return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "60")], "Too many requests").into_response();
             }
         }
         return next.run(req).await;
@@ -149,6 +164,8 @@ mod tests {
         for path in ["/api/sonarr/inbound", "/api/webhooks/plex", "/api/webhook/ombi", "/webhook/sonarr"] {
             assert!(super::is_webhook(path), "{path}");
         }
+        assert!(super::is_hosted_blocklist("/api/blocklist/abc/all.p2p"));
+        assert!(!super::is_hosted_blocklist("/api/blocklists"));
         assert!(!super::is_webhook("/api/torrents"));
     }
 }

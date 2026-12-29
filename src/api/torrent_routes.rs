@@ -705,10 +705,14 @@ pub async fn get_torrent(
         timeline,
         arr_grab,
     };
-    // Read-only callers see trackers without passkeys and no magnet link (it carries them too).
+    // Read-only callers see trackers without passkeys, no magnet link (it carries them too) and no
+    // raw webhook data.
     if !auth.0.has_any_scope(&["torrents:write"]) {
         detailed.unified.redact_trackers();
         detailed.magnet_link = String::new();
+        if let Some(g) = &mut detailed.arr_grab {
+            g.payload_json.clear();
+        }
     }
     Ok(Json(detailed))
 }

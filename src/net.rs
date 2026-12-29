@@ -80,14 +80,17 @@ pub fn set_local_hosts(hosts: HashSet<String>) {
 
 struct GuardedResolver {
     allow_private: bool,
+    /// Let the configured Arr and Plex servers through even when private addresses aren't allowed.
+    allow_local_hosts: bool,
 }
 
 impl Resolve for GuardedResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let allow_private = self.allow_private;
+        let allow_local_hosts = self.allow_local_hosts;
         Box::pin(async move {
             let host = name.as_str().to_ascii_lowercase();
-            let private_ok = allow_private || local_hosts().read().contains(&host);
+            let private_ok = allow_private || (allow_local_hosts && local_hosts().read().contains(&host));
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
                 .await?
                 .filter(|a| !is_never_allowed(a.ip()) && (private_ok || !is_private(a.ip())))
@@ -160,27 +163,62 @@ pub fn pooled(timeout: std::time::Duration) -> reqwest::Client {
 /// User-Agent and a 15 s default timeout. Use this instead of `reqwest::Client::builder()`.
 pub fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
-        .dns_resolver(Arc::new(GuardedResolver { allow_private: true }))
+        .dns_resolver(Arc::new(GuardedResolver { allow_private: true, allow_local_hosts: true }))
         .redirect(redirect_policy(true))
         .user_agent(concat!("Conduit/", env!("CARGO_PKG_VERSION")))
         .timeout(std::time::Duration::from_secs(15))
 }
 
-/// For downloading public files such as blocklists. Nothing secret is sent along, so unlike the
-/// others it follows redirects to other hosts, which download sites depend on.
-pub fn download_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        client_builder()
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                let ip = attempt.url().host_str().and_then(|h| h.trim_matches(['[', ']']).parse::<IpAddr>().ok());
-                if attempt.previous().len() >= 8 || ip.is_some_and(is_never_allowed) { attempt.stop() } else { attempt.follow() }
-            }))
-            .timeout(std::time::Duration::from_secs(180))
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .build()
-            .unwrap_or_default()
-    })
+fn literal_ip(url: &reqwest::Url) -> Option<IpAddr> {
+    url.host_str().and_then(|h| h.trim_matches(['[', ']']).parse().ok())
+}
+
+/// Whether a download may go to this address. reqwest never passes an address written as an IP to
+/// the resolver, so those are checked here, for the first request as well as for redirects.
+pub fn download_allowed(url: &reqwest::Url, allow_private: bool) -> bool {
+    matches!(url.scheme(), "http" | "https") && !literal_ip(url).is_some_and(|ip| is_never_allowed(ip) || (!allow_private && is_private(ip)))
+}
+
+/// Whether the address is on the home network, by IP or by name.
+async fn is_local(url: &reqwest::Url) -> bool {
+    if let Some(ip) = literal_ip(url) {
+        return is_private(ip);
+    }
+    let Some(host) = url.host_str() else { return false };
+    let Ok(addrs) = tokio::net::lookup_host((host, 0)).await else { return false };
+    let mut addrs = addrs.peekable();
+    addrs.peek().is_some() && addrs.all(|a| is_private(a.ip()))
+}
+
+fn build_download_client(allow_private: bool) -> reqwest::Client {
+    reqwest::Client::builder()
+        .dns_resolver(Arc::new(GuardedResolver { allow_private, allow_local_hosts: false }))
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 8 || !download_allowed(attempt.url(), allow_private) {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        }))
+        .user_agent(concat!("Conduit/", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(180))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()
+        .expect("failed to build the download HTTP client")
+}
+
+/// The client for downloading a file such as a blocklist from an address an admin entered. Nothing
+/// secret is sent along, so unlike the others it follows redirects to other hosts, which download
+/// sites depend on. An address on the home network is fine, but a public site can't redirect
+/// Conduit into the home network. Check the address with [`download_allowed`] first.
+pub async fn download_client(url: &reqwest::Url) -> &'static reqwest::Client {
+    static PUBLIC: OnceLock<reqwest::Client> = OnceLock::new();
+    static LOCAL: OnceLock<reqwest::Client> = OnceLock::new();
+    if is_local(url).await {
+        LOCAL.get_or_init(|| build_download_client(true))
+    } else {
+        PUBLIC.get_or_init(|| build_download_client(false))
+    }
 }
 
 /// Client for poster images: private addresses only for configured Arr/Plex host names.
@@ -188,7 +226,7 @@ pub fn poster_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            .dns_resolver(Arc::new(GuardedResolver { allow_private: false }))
+            .dns_resolver(Arc::new(GuardedResolver { allow_private: false, allow_local_hosts: true }))
             .redirect(redirect_policy(false))
             .user_agent(concat!("Conduit/", env!("CARGO_PKG_VERSION")))
             .timeout(std::time::Duration::from_secs(8))
@@ -253,6 +291,35 @@ mod tests {
         assert!(is_private("::ffff:127.0.0.1".parse().unwrap()));
         assert!(is_private("100.64.1.1".parse().unwrap()));
         assert!(!is_private("1.1.1.1".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn downloads_may_be_local_but_public_sites_cant_lead_there() {
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+        for public in ["https://mirror.example.org/list.gz", "http://1.1.1.1/list.p2p"] {
+            assert!(download_allowed(&u(public), false) && download_allowed(&u(public), true), "{public}");
+        }
+        for local in ["http://127.0.0.1:42420/list", "http://10.0.0.5/list", "http://192.168.1.5/list", "http://[::ffff:127.0.0.1]/list"] {
+            assert!(download_allowed(&u(local), true) && !download_allowed(&u(local), false), "{local}");
+            assert!(is_local(&u(local)).await, "{local}");
+        }
+        for never in ["file:///etc/passwd", "http://169.254.169.254/latest/meta-data", "http://0.0.0.0/list"] {
+            assert!(!download_allowed(&u(never), true), "{never}");
+        }
+        assert!(is_local(&u("http://localhost/list")).await);
+        assert!(!is_local(&u("http://1.1.1.1/list")).await);
+    }
+
+    /// The client for public lists never connects to a local name either, which is where a redirect could point.
+    #[tokio::test]
+    async fn the_public_client_refuses_local_names() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().route("/l", axum::routing::get(|| async { "hi" }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let url = format!("http://localhost:{port}/l");
+        assert!(build_download_client(true).get(&url).send().await.unwrap().status().is_success());
+        assert!(build_download_client(false).get(&url).send().await.is_err());
     }
 
     #[test]

@@ -3230,13 +3230,18 @@ pub struct ArrGrabsQueryParams {
     )
 )]
 pub async fn list_grabs(
-    _auth: RequireRead,
+    auth: RequireRead,
     State(state): State<AppState>,
     Query(params): Query<ArrGrabsQueryParams>,
 ) -> Result<Json<Vec<crate::db::ArrGrabRecord>>, StatusCode> {
     let limit = params.limit.unwrap_or(200).min(1000);
-    let grabs = state.db.search_arr_grabs(params.q.as_deref(), params.status.as_deref(), params.zone.as_deref(), limit)
+    let mut grabs = state.db.search_arr_grabs(params.q.as_deref(), params.status.as_deref(), params.zone.as_deref(), limit)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if !auth.0.has_any_scope(&["torrents:write"]) {
+        for g in &mut grabs {
+            g.payload_json.clear();
+        }
+    }
     Ok(Json(grabs))
 }
 
@@ -3264,18 +3269,23 @@ pub struct PipelineQueryParams {
     )
 )]
 pub async fn list_pipeline(
-    _auth: RequireRead,
+    auth: RequireRead,
     State(state): State<AppState>,
     Query(params): Query<PipelineQueryParams>,
 ) -> Result<Json<Vec<crate::db::ArrGrabRecord>>, StatusCode> {
     let limit = params.limit.unwrap_or(100).min(1000);
-    let items = state.db.list_pipeline_items_async(
+    let mut items = state.db.list_pipeline_items_async(
         limit,
         params.app,
         params.status,
         params.q,
         params.zone,
     ).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if !auth.0.has_any_scope(&["torrents:write"]) {
+        for g in &mut items {
+            g.payload_json.clear();
+        }
+    }
     Ok(Json(items))
 }
 

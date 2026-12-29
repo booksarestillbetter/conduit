@@ -83,8 +83,8 @@ download to the Arr app that uses the new fetcher, for example from Radarr to Ra
 recognise it, the bell asks what it is. If you moved the torrent some other way, drop its `.torrent` file in the
 other zone's watch folder: Conduit moves the download it already has instead of adding it again.
 
-In the Arr app itself, *Ignore Download* only hides an entry there. Conduit isn't told, and keeps the download
-filed under that app.
+In the Arr app itself, *Ignore Download* only hides an entry there. Conduit keeps the download filed under
+that app, and stops waiting for its import.
 
 ## Torrents you add yourself
 
@@ -135,7 +135,8 @@ operators see it.
 | A grab in a surprising quality | Remove it from the app's queue if you don't want it, or dismiss it. |
 | A fetcher or app can't be reached | It clears itself when it's back. |
 
-A dismissed problem comes back only if it goes away and happens again. New problems with downloads are also sent
+A dismissed problem comes back only if it goes away and happens again. A grab that
+never arrived stays dismissed for good, and removing or ignoring a download in the Arr app's queue ends its notices too. New problems with downloads are also sent
 to your notification channels once, together in one message.
 
 When a leftover file's name says nothing at all, Radarr and Sonarr can't run their checks on it. Conduit then

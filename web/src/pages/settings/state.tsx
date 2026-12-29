@@ -250,7 +250,7 @@ export function useSettingsState(guide?: SettingsGuide) {
       if (popup) {
         popup.location.href = pin.signin_url;
       } else {
-        window.open(pin.signin_url, '_blank');
+        window.open(pin.signin_url, '_blank', 'noopener,noreferrer');
       }
 
       const deadline = Date.now() + 5 * 60 * 1000; // give up after 5 minutes

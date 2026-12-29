@@ -96,6 +96,19 @@ pub fn native_tls() -> bool {
     NATIVE_TLS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// True when the request arrived over HTTPS (natively or via a trusted reverse proxy).
+pub fn is_https_request(headers: &axum::http::HeaderMap) -> bool {
+    native_tls()
+        || headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("https"))
+        || headers
+            .get("x-forwarded-ssl")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("on"))
+}
+
 /// Configured trusted proxies (`system.trusted_proxies`), as (network, prefix length).
 static TRUSTED_PROXIES: std::sync::OnceLock<parking_lot::RwLock<Vec<(std::net::IpAddr, u8)>>> = std::sync::OnceLock::new();
 

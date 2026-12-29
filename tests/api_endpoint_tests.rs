@@ -1299,3 +1299,42 @@ async fn the_done_hook_understands_every_fetchers_way_of_calling_it() {
         }
     }
 }
+
+async fn call_as(ctx: &TestContext, uri: &str, token: Option<&str>, form: Option<String>) -> (StatusCode, String) {
+    let mut b = Request::builder().uri(uri).method(if form.is_some() { Method::POST } else { Method::GET });
+    if let Some(t) = token { b = b.header(header::AUTHORIZATION, format!("Bearer {t}")); }
+    if form.is_some() { b = b.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded"); }
+    let r = ctx.router.clone().oneshot(b.body(Body::from(form.unwrap_or_default())).unwrap()).await.unwrap();
+    let st = r.status();
+    (st, String::from_utf8_lossy(&to_bytes(r.into_body(), 9_000_000).await.unwrap()).into_owned())
+}
+#[tokio::test]
+async fn read_only_accounts_never_get_raw_webhook_data() {
+    let ctx = setup_test_context().await;
+    let v = ctx.db.create_user("viewer1", &hash_password("ViewerPass123").unwrap(), false).unwrap();
+    let t = create_jwt(&v.id, &v.username, false, v.token_version, &ctx.jwt_secret, 7).unwrap();
+    let now = Utc::now();
+    let g: conduit::db::ArrGrabRecord = serde_json::from_value(json!({"id":"g1","scene_name":"Test.Release.2026.1080p.WEB-DL","release_title":"Test.Release.2026.1080p.WEB-DL","event_type":"Grab","item_type":"movie","status":"fetched","re_searched":false,"re_search_count":0,"download_id":"abcdef1234567890abcdef1234567890abcdef12","payload_json":"{\"marker\":\"RAWPAYLOAD\"}","created_at":now,"updated_at":now})).unwrap();
+    ctx.db.save_arr_grab(&g).unwrap();
+    let mut seen = vec![];
+    for u in ["/api/arr/grabs", "/api/arr/pipeline", "/api/search?q=Test", "/api/torrents", "/api/torrents/test_node:42", "/api/torrents/test_node:abcdef1234567890abcdef1234567890abcdef12"] {
+        let (st, b) = call_as(&ctx, u, Some(&t), None).await;
+        assert_eq!(st, StatusCode::OK, "{u}");
+        if b.contains("RAWPAYLOAD") { seen.push(u); }
+    }
+    assert!(seen.is_empty(), "raw payload still sent by {seen:?}");
+}
+#[tokio::test]
+async fn one_bad_token_does_not_lock_out_a_good_one() {
+    let ctx = setup_test_context().await;
+    let raw = "made-up-client-token";
+    ctx.db.create_api_token("t", &conduit::auth::hash_api_token(raw), &["dlclient:radarr:global".to_string()], None).unwrap();
+    let u = "/api/dlclient/global/api/v2/auth/login";
+    let good = || Some(format!("username=x&password={raw}"));
+    assert_eq!(call_as(&ctx, u, None, good()).await.0, StatusCode::OK);
+    for _ in 0..5 { call_as(&ctx, u, None, Some("username=x&password=old".into())).await; }
+    let bad = call_as(&ctx, u, None, Some("username=x&password=old".into())).await;
+    assert_eq!(bad.0, StatusCode::TOO_MANY_REQUESTS);
+    let r = call_as(&ctx, u, None, good()).await;
+    assert_eq!(r.0, StatusCode::OK);
+}

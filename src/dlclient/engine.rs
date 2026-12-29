@@ -48,7 +48,7 @@ pub async fn run_loop(config_mgr: ConfigManager, pool: Arc<FetcherPool>, db: Dat
         crate::engines::attention::tell(&config, opened);
         passes += 1;
         if passes.is_multiple_of(120) {
-            let _ = db.dl_prune(30);
+            prune(&pool, &db);
         }
         if passes.is_multiple_of(10) {
             super::setup::handover_pass(&config_mgr, &db).await;
@@ -59,6 +59,19 @@ pub async fn run_loop(config_mgr: ConfigManager, pool: Arc<FetcherPool>, db: Dat
             _ = notify().notified() => {}
         }
     }
+}
+
+/// Forgets downloads finished a month ago. Not while a fetcher is out of reach: its torrents would
+/// look gone.
+fn prune(pool: &FetcherPool, db: &Database) {
+    if !pool.list_clients().iter().all(|c| pool.is_node_connected(c.node_name())) {
+        return;
+    }
+    let mut present = std::collections::HashSet::new();
+    pool.for_each_torrent(|t| {
+        present.insert(t.hash_string.to_ascii_lowercase());
+    });
+    let _ = db.dl_prune(30, &present);
 }
 
 fn instance(item: &DlItem) -> Instance {

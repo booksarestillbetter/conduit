@@ -130,6 +130,7 @@ pub async fn dismiss(_auth: RequireTorrentsWrite, State(state): State<AppState>,
             item.status = "removed".into();
             item.removed_at = Some(chrono::Utc::now());
             item.message = None;
+            (item.torrent_b64, item.magnet) = (None, None);
             state.db.dl_save(&item).map_err(|e| bad_request(e.to_string()))?;
             // Its pipeline entry was only a placeholder.
             if let Ok(Some(g)) = state.db.find_arr_grab_by_hash_or_name(&item.hash, "") {

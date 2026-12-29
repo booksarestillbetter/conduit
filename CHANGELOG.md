@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.43.3] - 2026-12-29
+
+### Security
+- **Search hides tracker passkeys from read-only accounts.** Universal search now strips private tracker passkeys for viewers and requesters, matching the main Torrents list and live updates. Read-only accounts also no longer receive raw webhook payloads in search, a torrent's details, or the grab, pipeline and request lists.
+- **Safer blocklist downloads and hosting.** A public blocklist can no longer redirect Conduit to an address on your own network. Lists you host yourself still work. Conduit also caps unpacked size at 256 MB and 2,000,000 entries per list, streams the combined file instead of buffering it in memory, checks its key in constant time, and rate-limits requests.
+- **Hardened download-client sign-ins and account routes.** The qBittorrent-compatible `auth/login` endpoint now slows down repeated wrong passwords (a correct one always gets through), caps active sessions, and marks its cookie `Secure` over HTTPS. Account settings, 2FA, and mobile pairing now require a signed-in user session rather than an API token, and pending pairing codes are capped.
+- **Tighter web image policy and links.** External image loads in the web UI are restricted to HTTPS (posters are already proxied through Conduit), and the Plex sign-in popup link uses `noopener,noreferrer`.
+
+### Changed
+- **Updated dependencies:** Refreshed compatible Rust crates (including TLS and HTTP libraries), web packages, mobile app packages, and the Docker Rust builder image (`rust:1.99-slim-bookworm`). Tests and builds use the same Rust version.
+
+## [0.43.2] - 2026-12-29
+
+### Fixed
+- **Removing a download from Radarr's, Sonarr's or Lidarr's queue ends its notices.** Conduit took "remove from download
+  client" as a removal, but kept waiting for the import and said later that it never came. Only *Ignore Download* was
+  understood. A download that failed is still reported.
+- **A dismissed notice about a grab stays dismissed.** It came back after every restart of Conduit.
+- **A download you chose to leave alone is left alone for good.** Conduit forgot that after 30 days, so a file still in a
+  queue folder was listed again. Downloads whose torrent is still on a fetcher aren't forgotten either; with adoption
+  turned on, they could be picked up as new.
+
 ## [0.43.1] - 2026-12-29
 
 ### Fixed
