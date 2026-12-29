@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.43.4] - 2026-12-29
+
+### Changed
+- **Mobile app 1.5.2**, built with the updated packages from 0.43.3. Nothing in the app works differently.
+
 ## [0.43.3] - 2026-12-29
 
 ### Security

@@ -487,7 +487,7 @@ checksum = "2ebdda89edc534bf8d5dd2857562633b6495557e5846552ade994b99ed13c36a"
 
 [[package]]
 name = "conduit"
-version = "0.43.3"
+version = "0.43.4"
 dependencies = [
  "aes-gcm",
  "anyhow",
